@@ -41,6 +41,8 @@ for arch in $WANTED; do
   #  - bin/ console scripts other than the interpreter: their shebangs hold this machine's
   #    path (the app runs `python -c`, never these).
   #  - direct_url.json: pip's record of the local folder a package was installed from.
+  #  - __pycache__: bytecode compiled on this Mac records each source file's full path here
+  #    (the user's home folder), and the sandboxed app can't use or update it anyway.
   #  - Tcl/Tk and everything that loads it: CADVERT never opens a Tk window, and Tk's macOS
   #    backend uses private AppKit notifications (NSWindowDid/WillOrderOnScreenNotification),
   #    which App Review rejects.
@@ -52,6 +54,7 @@ for arch in $WANTED; do
     --include '/bin/python*' \
     --exclude '/bin/*' \
     --exclude 'direct_url.json' \
+    --exclude '__pycache__/' \
     --exclude '/lib/libtcl*' --exclude '/lib/tcl9*' --exclude '/lib/tk9*' \
     --exclude '/lib/itcl*' --exclude '/lib/thread[0-9]*' \
     --exclude '/lib/python3*/lib-dynload/_tkinter*' \
@@ -76,7 +79,8 @@ for arch in $WANTED; do
   # Any engine can run it — it only edits text — so use the one native to this Mac.
   HOSTPY="${SRCROOT}/Engine/engine-$(uname -m)/bin/python3"
   [ -x "$HOSTPY" ] || HOSTPY="$SRC/bin/python3"
-  "$HOSTPY" -I "${SRCROOT}/scripts/strip-citations.py" "$PY"
+  # -B: write no bytecode, or the next build would copy this run's into the app.
+  "$HOSTPY" -I -B "${SRCROOT}/scripts/strip-citations.py" "$PY"
 
   # Release builds are what App Review sees: refuse to ship if either kind of text is back,
   # e.g. after an engine rebuild picks up a new library version.
@@ -84,6 +88,12 @@ for arch in $WANTED; do
     hits="$(LC_ALL=C grep -rlaE "itms-services|https?://[A-Za-z0-9.-]+\.(ir|cu|sy|kp)([/:\"' <>)]|$)" "$DST" || true)"
     if [ -n "$hits" ]; then
       echo "error: copy-engine: $arch engine contains text App Review rejects:"; echo "$hits"
+      exit 1
+    fi
+    # Nor this Mac's home folder, which would reach every buyer.
+    hits="$(LC_ALL=C grep -rlaF "$HOME/" "$DST" || true)"
+    if [ -n "$hits" ]; then
+      echo "error: copy-engine: $arch engine contains this Mac's home folder path:"; echo "$hits" | head -20
       exit 1
     fi
   fi
