@@ -7,62 +7,26 @@ App Review Information → Notes. The rest is background for you.
 
 ## FOR THE REVIEW NOTES FIELD
 
-CADVERT analyses CAD files (STEP, IGES, BREP, STL, OBJ) and reports exact engineering
-geometry — dimensions, holes, fillets, wall thicknesses — read directly from the file's
-analytical definitions rather than measured from a rendering.
+CADVERT analyses CAD files (STEP, IGES, BREP, STL, OBJ) and reports exact engineering geometry — dimensions, holes, fillets, wall thicknesses — read directly from the file's analytical definitions rather than measured from a rendering.
 
-**No account, no sign-in, no subscription.** The app is a one-time purchase and has no
-server of ours behind it. Nothing is uploaded to us and we operate no backend.
+No account, no sign-in, no subscription. The app is a one-time purchase and has no server of ours behind it. Nothing is uploaded to us and we operate no backend.
 
-**About the bundled interpreter — please read before testing.**
-The app contains a Python interpreter and the OpenCASCADE geometry kernel at
-`CADVERT.app/Contents/Resources/engine-<architecture>/`. This is the geometry engine, not
-downloaded or executed code from the internet. On launch the app starts it as a child
-process bound to `127.0.0.1` on a randomly chosen free port, and communicates with it over
-local HTTP. It is not reachable from outside the machine. The interpreter is shipped inside
-the bundle, is code-signed with the app's identity, and no code is downloaded or updated at
-runtime. This accounts for the app's size.
+About the bundled interpreter — please read before testing.
+The app contains a Python interpreter and the OpenCASCADE geometry kernel at CADVERT.app/Contents/Resources/engine-<architecture>/. This is the geometry engine, not downloaded or executed code from the internet. It is shipped inside the bundle, code-signed with the app's identity, sandboxed (com.apple.security.inherit), and no code is downloaded or updated at runtime. This accounts for the app's size.
 
-**How to test it in under two minutes.**
-1. Launch the app. The status pill in the top right reads "Local engine · ready" after a
-   few seconds.
-2. Drag the enclosed `test_block_with_holes.step` onto the drop zone (or use ⌘O).
-3. Analysis completes in about two seconds. Seven rendered views appear along the top and
-   the sidebar fills with exact values: 8 faces, 18 edges, 2 through holes, 1 pattern.
-4. Click "View HSD →" to see the full geometry document.
+Why the app has com.apple.security.network.server. On launch, CADVERT starts its bundled engine (engine-<architecture>/bin/python3.12) as a child process. The engine opens a listening socket on 127.0.0.1 only, on a random free port, and the app's interface sends every analysis request to it over HTTP. It never listens on an external interface and cannot be reached from another machine. The socket is created by the bundled engine, not the main executable, which is why automated analysis does not find it there. Without this entitlement the sandbox blocks the engine and no file can be analysed.
 
-Steps 1–4 need no AI, no API key and no network connection. **You can disconnect the
-machine from the internet and the entire analysis still works.**
+How to test it in under two minutes.
+1. Launch the app. The main window opens immediately; the status pill at the top right reads "Local engine · ready" a few seconds later. On first launch a welcome sheet offers optional AI setup — click "Not now — just analyse files".
+2. Drag the enclosed test_block_with_holes.step onto the drop zone (or use ⌘O).
+3. Analysis takes a few seconds. An interactive 3D view of the part appears above the chat (drag to rotate, click a face to identify it), and the sidebar shows exact values: 8 faces, 18 edges, 2 through holes, 1 pattern.
+4. Export (top left of the 3D view, or File > Export Part) saves the part as STL, 3MF, OBJ or GLB, or a feature table as CSV, through the standard save panel.
 
-**About the optional AI.**
-Asking questions about a part is optional and never required to use the app. There are
-three choices in Settings:
-- **Apple Intelligence** (default where supported) — runs on device, needs no key, sends
-  nothing anywhere.
-- **OpenAI** or **Anthropic** — only if the user enters their own API key, which is stored
-  in the macOS Keychain and sent only to that provider. We have no API keys in the app and
-  receive no data.
+Steps 1–4 need no AI, no API key and no network connection.
 
-If you are testing on a Mac with Apple Intelligence enabled, you can ask a question with no
-setup at all. If not, the app explains why and offers the key field; the analysis features
-above remain fully usable.
+About the optional AI. Asking questions is optional. Apple Intelligence (default where supported) runs on device and sends nothing anywhere. OpenAI or Anthropic are used only if the user enters their own API key, which is stored in the macOS Keychain; questions and text about the part's geometry go only to that provider. We have no API keys in the app and receive no data. There is no telemetry and no analytics.
 
-**Why the app has com.apple.security.network.server.** The geometry engine runs as a
-local HTTP service inside the app. On launch, CADVERT starts its bundled engine
-(CADVERT.app/Contents/Resources/engine-<architecture>/bin/python3.12 — sandboxed, signed
-with com.apple.security.inherit) as a child process. The engine opens a listening socket
-on 127.0.0.1 only, on a random free port, and the app's interface sends every analysis
-request to it over HTTP. It never listens on any external network interface and cannot
-be reached from another machine. The listening socket is created by the bundled engine,
-not the main executable, which is why automated analysis does not find it there. Without
-this entitlement the sandbox blocks the engine from listening and no file can be analysed.
-
-**Network use.** Only two things ever leave the machine, both optional and user-initiated:
-a request to OpenAI or Anthropic when the user has entered their own key and asks a
-question, and a request to that provider listing which models the key can use. There is no
-telemetry, no analytics and no server of ours.
-
-**Contact.** admin@conviviumllc.com — happy to walk through the engine architecture if useful.
+Contact: admin@conviviumllc.com — happy to walk through the engine architecture if useful.
 
 ---
 
