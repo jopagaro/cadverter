@@ -128,13 +128,20 @@ final class AppModel {
     func connectIfNeeded() async {
         guard !didAutoConnect else { return }
         didAutoConnect = true
-        #if os(macOS)
-        // First run: hosted providers need the user's key; Apple's on-device model needs nothing.
-        if settings.engineMode == .local, settings.provider.needsKey, settings.currentKey == nil, !settings.hasSeenWelcome {
-            settings.hasSeenWelcome = true
-            sheet = .keyNeeded
-        }
+        #if DEBUG && os(macOS)
+        placeWindowForScreenshots()
         #endif
+        // The keys load beside the engine, not before it: nothing at launch waits on the Keychain.
+        Task {
+            await settings.loadKeys()
+            #if os(macOS)
+            // First run: hosted providers need the user's key; Apple's on-device model needs nothing.
+            if settings.engineMode == .local, settings.provider.needsKey, settings.currentKey == nil, !settings.hasSeenWelcome {
+                settings.hasSeenWelcome = true
+                sheet = .keyNeeded
+            }
+            #endif
+        }
         await connect()
         #if DEBUG
         if connection.isReady { await importLaunchFileIfAny() }
@@ -142,6 +149,21 @@ final class AppModel {
     }
 
     #if DEBUG
+    #if os(macOS)
+    /// `--window-frame x,y,w,h` (screen points, origin bottom left): put the window exactly
+    /// there — so screenshots land on a Retina display at a known size.
+    private func placeWindowForScreenshots() {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--window-frame"), i + 1 < args.count else { return }
+        let v = args[i + 1].split(separator: ",").compactMap { Double($0) }
+        guard v.count == 4 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            NSApp.windows.first { $0.isVisible && $0.canBecomeMain }?
+                .setFrame(NSRect(x: v[0], y: v[1], width: v[2], height: v[3]), display: true)
+        }
+    }
+    #endif
+
     /// Developer/QA automation, compiled into Debug builds only — a shipped (Release) app never
     /// reads these, so it always starts empty. `CADVERT --open /path/to/part.step`
     /// (Terminal: `open -a CADVERT --args --open part.step`; Simulator:
@@ -267,6 +289,7 @@ final class AppModel {
     /// suggestions, which is what the engine returns when there is no key to ask with.
     func refreshModels(for provider: AIProvider) async {
         guard provider.needsKey, let client else { return }
+        await settings.loadKeys()
         if let listing = try? await client.availableModels(provider: provider,
                                                            apiKey: settings.trimmedKey(for: provider)) {
             modelListings[provider] = listing
@@ -561,7 +584,11 @@ final class AppModel {
 
         let provider = settings.provider
 
-        // The offline Mac engine can only call a hosted provider with the user's own key (passed at launch).
+        if provider.needsKey, !settings.keysLoaded {
+            Task { await settings.loadKeys(); send(text) }
+            return
+        }
+        // The offline Mac engine can only call a hosted provider with the user's own key.
         if provider.needsKey, settings.engineMode == .local, settings.currentKey == nil {
             pendingMessage = text
             sheet = .keyNeeded

@@ -205,6 +205,8 @@ struct SettingsView: View {
         .environment(\.palette, pal)
         .onAppear { keyDraft = model.settings.key(for: model.settings.provider); keySaved = !keyDraft.isEmpty }
         .task {
+            await model.settings.loadKeys()
+            if keyDraft.isEmpty { keyDraft = model.settings.key(for: model.settings.provider); keySaved = !keyDraft.isEmpty }
             await model.refreshCacheUsage()
             await model.refreshModels(for: model.settings.provider)
         }

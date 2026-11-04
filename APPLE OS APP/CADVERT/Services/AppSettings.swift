@@ -41,8 +41,13 @@ final class AppSettings {
     var anthropicModel: String { didSet { defaults.set(anthropicModel, forKey: "anthropicModel") } }
 
     /// The user's own keys (BYOK on the web; the only keys the offline Mac app can use).
-    var openAIKey: String { didSet { KeychainStore.save(openAIKey, account: "openai_api_key") } }
-    var anthropicKey: String { didSet { KeychainStore.save(anthropicKey, account: "anthropic_api_key") } }
+    /// Empty until `loadKeys()` has read them from the Keychain.
+    var openAIKey = "" { didSet { if !restoringKeys { KeychainStore.save(openAIKey, account: "openai_api_key") } } }
+    var anthropicKey = "" { didSet { if !restoringKeys { KeychainStore.save(anthropicKey, account: "anthropic_api_key") } } }
+    /// Whether `loadKeys()` has finished.
+    private(set) var keysLoaded = false
+    @ObservationIgnored private var restoringKeys = false
+    @ObservationIgnored private var keyLoad: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -58,8 +63,6 @@ final class AppSettings {
         hasSeenWelcome  = defaults.bool(forKey: "hasSeenWelcome")
         openAIModel     = defaults.string(forKey: "openAIModel") ?? defaults.string(forKey: "model") ?? ChatModel.defaultModel(for: .openai)
         anthropicModel  = defaults.string(forKey: "anthropicModel") ?? ChatModel.defaultModel(for: .anthropic)
-        openAIKey       = KeychainStore.read("openai_api_key") ?? ""
-        anthropicKey    = KeychainStore.read("anthropic_api_key") ?? ""
         // Default provider: Apple's free on-device model only when it would actually answer
         // right now. An Intel Mac (no Apple Intelligence, ever) or a Mac with it switched off
         // falls back to OpenAI rather than defaulting to a provider that errors on first use.
@@ -70,6 +73,33 @@ final class AppSettings {
         if provider == .apple, !AppleIntelligence.isDeviceCapable { provider = .openai }
         // A mode this build doesn't offer (say, remote saved by a Debug build) falls back.
         if !EngineMode.available.contains(engineMode) { engineMode = EngineMode.available[0] }
+    }
+
+    /// Reads the saved keys from the Keychain, once, away from the main thread.
+    ///
+    /// macOS can stop a Keychain read to ask the user first — for a key saved by a differently
+    /// signed copy of the app, or a locked keychain. Read at launch on the main thread, that
+    /// held the whole app, with no window, until someone found and answered the dialog.
+    @MainActor
+    func loadKeys() async {
+        #if DEBUG
+        // Screenshot and QA copies built under another bundle ID would otherwise ask the
+        // Keychain for the developer's real keys.
+        if ProcessInfo.processInfo.environment["CADVERT_NO_KEYCHAIN"] != nil { keysLoaded = true; return }
+        #endif
+        if keyLoad == nil {
+            keyLoad = Task { @MainActor in
+                let (openAI, anthropic) = await Task.detached(priority: .userInitiated) {
+                    (KeychainStore.read("openai_api_key"), KeychainStore.read("anthropic_api_key"))
+                }.value
+                restoringKeys = true
+                if openAIKey.isEmpty { openAIKey = openAI ?? "" }           // keep one typed meanwhile
+                if anthropicKey.isEmpty { anthropicKey = anthropic ?? "" }
+                restoringKeys = false
+                keysLoaded = true
+            }
+        }
+        await keyLoad?.value
     }
 
     var remoteURL: URL? {

@@ -55,6 +55,19 @@ final class ProviderTests: XCTestCase {
         }
     }
 
+    /// Launch must never wait on the Keychain: settings start without the keys and read them
+    /// only when asked, away from the main thread.
+    @MainActor
+    func testKeysLoadAfterLaunchNotDuringIt() async {
+        let suite = UserDefaults(suiteName: "CADVERTTests.\(UUID().uuidString)")!
+        let s = AppSettings(defaults: suite)
+        XCTAssertFalse(s.keysLoaded)
+        await s.loadKeys()
+        XCTAssertTrue(s.keysLoaded)
+        await s.loadKeys()                       // once only; a second call just waits for the first
+        XCTAssertTrue(s.keysLoaded)
+    }
+
     func testServerConfigWithProvidersDecodes() throws {
         let json = """
         {"local_only": true, "max_file_mb": 500,
