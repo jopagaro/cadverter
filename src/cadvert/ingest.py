@@ -68,6 +68,10 @@ class PartMetadata:
     components: list[str] = field(default_factory=list)   # assembly component names (STEP PRODUCT)
     assembly: Any = None            # AssemblyInfo — face → named component, quantities, volumes
     triangle_count: int = 0         # populated for mesh formats
+    # True when the file format has no unit encoding (STL, OBJ) and `units` is the mm
+    # convention rather than something the file said. Mine and survey models in these
+    # formats are usually in metres on a grid with large coordinates.
+    units_assumed: bool = False
     gdt_annotations: list[GDTAnnotation] = field(default_factory=list)
 
 # Keep old name as alias so existing imports don't break
@@ -260,6 +264,7 @@ def _load_stl(path: Path) -> tuple[TopoDS_Shape, int, PartMetadata]:
         units="mm",           # STL has no unit encoding — mm is the convention
         unit_scale_to_mm=1.0,
         triangle_count=tri_count,
+        units_assumed=True,
     )
     return shape, 0, meta
 
@@ -341,6 +346,7 @@ def _load_obj(path: Path) -> tuple[TopoDS_Shape, int, PartMetadata]:
         units="mm",
         unit_scale_to_mm=1.0,
         triangle_count=tri_count,
+        units_assumed=True,
     )
     return shape, 0, meta
 

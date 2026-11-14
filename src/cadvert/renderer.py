@@ -40,7 +40,7 @@ def render_views(
     Returns list of output PNG paths.
     """
     from .ingest import load_step
-    shape, _ = load_step(step_path)
+    shape, _, _ = load_step(step_path)
     return render_shape(shape, output_dir, image_size=image_size,
                         stem=Path(step_path).stem)
 

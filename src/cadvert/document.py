@@ -242,6 +242,11 @@ def _global_properties_mesh(mesh_info: dict, units: str = "mm") -> list[str]:
     if "surface_area" in mesh_info:
         lines.append(f"Surface area:  ~{mesh_info['surface_area']:,.3f} {units}²  (approximation from mesh)")
 
+    if mesh_info.get("units_assumed"):
+        lines.append(f"Units:         {units} assumed — this format does not record units")
+    if mesh_info.get("coordinate_hint"):
+        lines.append(f"               {mesh_info['coordinate_hint']}")
+
     lines += [
         "",
         "NOTE: Values marked ~ are approximations from the triangle mesh.",

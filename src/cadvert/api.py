@@ -447,12 +447,27 @@ def _jsonify(obj: Any) -> Any:
     return obj
 
 
+def _coordinate_hint(xmin: float, ymin: float, xmax: float, ymax: float, zspan: float) -> str | None:
+    """Say when a unitless mesh's numbers look like a survey grid rather than a part in mm.
+
+    Map-grid eastings/northings run to hundreds of thousands or millions; a machined part
+    in mm almost never does.
+    """
+    reach = max(abs(xmin), abs(ymin), abs(xmax), abs(ymax))
+    span = max(xmax - xmin, ymax - ymin, zspan)
+    if reach >= 100_000 or span >= 20_000:
+        return ("Coordinates reach {:,.0f} with a span of {:,.0f}: this looks like a "
+                "survey or mine grid, which is normally in metres, not mm.").format(reach, span)
+    return None
+
+
 def _compute_mesh_info(metadata: PartMetadata, shape) -> dict:
     """Basic global properties for a mesh shape (no topology available)."""
     info: dict[str, Any] = {
         "format": metadata.source_format,
         "triangle_count": metadata.triangle_count,
         "units": metadata.units,
+        "units_assumed": metadata.units_assumed,
     }
     try:
         from OCP.GProp import GProp_GProps
@@ -473,6 +488,8 @@ def _compute_mesh_info(metadata: PartMetadata, shape) -> dict:
         if not box.IsVoid():
             xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
             info["bbox"] = {"X": (xmin, xmax), "Y": (ymin, ymax), "Z": (zmin, zmax)}
+            if metadata.units_assumed:
+                info["coordinate_hint"] = _coordinate_hint(xmin, ymin, xmax, ymax, zmax - zmin)
     except Exception:
         pass
     return info

@@ -83,3 +83,89 @@ def test_to_json_roundtrips(sample_dxf):
     parsed = json.loads(r.to_json())
     assert parsed["format"] == "DXF"
     assert parsed["entity_counts"]["CIRCLE"] == 2
+
+
+# ---------------------------------------------------------------------------
+# 3D drawings: mine and survey wireframes
+# ---------------------------------------------------------------------------
+
+@pytest.fixture()
+def pit_dxf(tmp_path) -> Path:
+    """A small pit design: bench contours, a 3D ramp polyline, a 3DFACE and a polyface."""
+    doc = ezdxf.new(setup=True)
+    doc.header["$INSUNITS"] = 6  # metres
+    for name in ("CONTOURS", "RAMP", "SURFACE"):
+        doc.layers.add(name)
+    msp = doc.modelspace()
+    for z in (400.0, 410.0, 420.0):
+        r = 50 + (z - 400)
+        msp.add_lwpolyline(
+            [(-r, -r), (r, -r), (r, r), (-r, r)], close=True,
+            dxfattribs={"layer": "CONTOURS", "elevation": z},
+        )
+    msp.add_polyline3d([(0, -50, 400), (30, -60, 410), (60, -70, 420)],
+                       dxfattribs={"layer": "RAMP"})
+    msp.add_3dface([(0, 0, 400), (10, 0, 400), (0, 10, 405), (0, 10, 405)],
+                   dxfattribs={"layer": "SURFACE"})
+    pf = msp.add_polyface(dxfattribs={"layer": "SURFACE"})
+    pf.append_face([(0, 0, 390), (5, 0, 390), (5, 5, 395)])
+    pf.append_face([(0, 0, 390), (5, 5, 395), (0, 5, 395)])
+    path = tmp_path / "pit.dxf"
+    doc.saveas(path)
+    return path
+
+
+def test_flat_drawing_is_not_3d(sample_dxf):
+    r = cadvert.analyze(sample_dxf)
+    assert r.is_3d is False
+    assert "Z" not in r.bounds
+    assert "2D vector drawing" in r.to_text()
+
+
+def test_pit_drawing_keeps_elevations(pit_dxf):
+    r = cadvert.analyze(pit_dxf)
+    assert r.is_3d is True
+    assert r.units == "m"
+    lo, hi = r.bounds["Z"]
+    assert lo == pytest.approx(390.0)
+    assert hi == pytest.approx(420.0)
+    assert r.contour_elevations == [400.0, 410.0, 420.0]
+
+
+def test_pit_layer_z_ranges(pit_dxf):
+    zr = cadvert.analyze(pit_dxf).layer_z_ranges
+    assert zr["CONTOURS"] == (400.0, 420.0)
+    assert zr["RAMP"] == (400.0, 420.0)
+    assert zr["SURFACE"] == (390.0, 405.0)
+
+
+def test_3d_polyline_and_faces(pit_dxf):
+    r = cadvert.analyze(pit_dxf)
+    ramp = next(e for e in r.entities if e.layer == "RAMP")
+    assert ramp.params["mode"] == "3d"
+    assert ramp.params["points_3d"][-1] == (60.0, -70.0, 420.0)
+    # 2D key kept for flat-part consumers
+    assert ramp.params["points"][-1] == (60.0, -70.0)
+    face = next(e for e in r.entities if e.kind == "3DFACE")
+    assert len(face.params["vertices"]) == 3   # repeated 4th corner collapsed
+    pf = next(e for e in r.entities if e.params.get("mode") == "polyface")
+    assert pf.params["face_count"] == 2
+
+
+def test_pit_text_and_json(pit_dxf):
+    r = cadvert.analyze(pit_dxf)
+    text = r.to_text()
+    assert "3D wireframe" in text
+    assert "[ELEVATION BY LAYER" in text
+    assert "400, 410, 420" in text
+    assert "Spacing between levels: 10" in text
+    d = json.loads(r.to_json())
+    assert d["is_3d"] is True
+    assert d["contour_elevations"] == [400.0, 410.0, 420.0]
+    assert d["layer_z_ranges"]["SURFACE"] == [390.0, 405.0]
+
+
+def test_coordinate_hint_spots_survey_grids():
+    from cadvert.api import _coordinate_hint
+    assert _coordinate_hint(512_000, 7_100_000, 513_500, 7_101_200, 300) is not None
+    assert _coordinate_hint(0, 0, 120, 80, 40) is None

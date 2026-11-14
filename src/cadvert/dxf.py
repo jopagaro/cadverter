@@ -1,10 +1,17 @@
-"""DXF (2D drawing) ingest — the flat-part counterpart to the B-REP pipeline.
+"""DXF ingest — the drawing counterpart to the B-REP pipeline.
 
 DXF is the format of 2D shop drawings, laser/waterjet/plasma cutting, and
-sheet-metal flat patterns. It carries no 3D solid, so it gets its own light
-pipeline: read the vector entities, layers, dimensions and title-block text,
-and emit the same kind of LLM-ready structured document CADVERT produces for
-3D parts — plus a JSON-safe dict.
+sheet-metal flat patterns. It is also how survey and mine-design packages
+exchange 3D wireframes: contour lines (polylines at an elevation), 3D
+polylines (pit crests and toes, drive centrelines) and triangulated surfaces
+(3DFACE, polyface meshes, MESH). It carries no B-REP solid, so it gets its own
+light pipeline: read the vector entities, layers, dimensions, elevations and
+title-block text, and emit the same kind of LLM-ready structured document
+CADVERT produces for 3D parts — plus a JSON-safe dict.
+
+2D keys (``points``, ``start``, ``end``, ``center``) stay (x, y) so flat-part
+consumers are unaffected; elevations are carried alongside them (``elevation``,
+``z``, ``points_3d``, ``vertices``) whenever a drawing has any.
 
 Requires the ``dxf`` extra: ``pip install cadvert[dxf]``.
 """
@@ -46,6 +53,40 @@ class DxfResult:
     format: str = "DXF"
     is_mesh: bool = False
 
+    # ── 3D content ────────────────────────────────────────────────────────────
+    @property
+    def is_3d(self) -> bool:
+        """True when the drawing has real elevation (a non-zero Z span)."""
+        if not self.bounds or "Z" not in self.bounds:
+            return False
+        lo, hi = self.bounds["Z"]
+        return hi - lo > 1e-9
+
+    @property
+    def layer_z_ranges(self) -> dict[str, tuple[float, float]]:
+        """Elevation range of each layer, from every Z the entities carry."""
+        out: dict[str, tuple[float, float]] = {}
+        for e in self.entities:
+            zs = _entity_zs(e)
+            if not zs:
+                continue
+            lo, hi = min(zs), max(zs)
+            if e.layer in out:
+                a, b = out[e.layer]
+                lo, hi = min(lo, a), max(hi, b)
+            out[e.layer] = (lo, hi)
+        return out
+
+    @property
+    def contour_elevations(self) -> list[float]:
+        """Distinct elevations of flat polylines (contours, bench crests/toes)."""
+        levels = set()
+        for e in self.entities:
+            el = e.params.get("elevation")
+            if isinstance(el, (int, float)):
+                levels.add(round(float(el), 3))
+        return sorted(levels)
+
     # ── Counts by entity kind ─────────────────────────────────────────────────
     @property
     def counts(self) -> dict[str, int]:
@@ -60,17 +101,48 @@ class DxfResult:
         p = self.source_path
         lines.append(f"DRAWING: {p.stem}")
         lines.append(f"FILE: {p.name}  |  UNITS: {self.units}  |  DXF: {self.dxf_version}")
-        lines.append("FORMAT: DXF (2D vector drawing — no 3D solid geometry)")
+        if self.is_3d:
+            lines.append("FORMAT: DXF (3D wireframe / surfaces with elevations — no B-REP solid)")
+        else:
+            lines.append("FORMAT: DXF (2D vector drawing — no 3D solid geometry)")
         lines.append("")
 
         lines.append("[EXTENTS]")
         if self.bounds:
-            for ax in ("X", "Y"):
+            for ax in ("X", "Y", "Z"):
+                if ax not in self.bounds:
+                    continue
                 lo, hi = self.bounds[ax]
                 lines.append(f"{ax}[{lo:.3f}, {hi:.3f}]  span {hi - lo:.3f}")
         else:
             lines.append("(no measurable extents)")
         lines.append("")
+
+        if self.is_3d:
+            zr = self.layer_z_ranges
+            if zr:
+                lines.append(f"[ELEVATION BY LAYER — {len(zr)}]")
+                for name in sorted(zr):
+                    lo, hi = zr[name]
+                    lines.append(f"  {name}: Z {lo:.2f} to {hi:.2f}  (span {hi - lo:.2f})")
+                lines.append("")
+            levels = self.contour_elevations
+            if levels:
+                lines.append(f"[POLYLINE ELEVATIONS — {len(levels)} distinct levels]")
+                shown = levels if len(levels) <= 40 else levels[:20] + levels[-20:]
+                lines.append("  " + ", ".join(f"{z:g}" for z in shown)
+                             + ("  (middle levels omitted)" if len(levels) > 40 else ""))
+                if len(levels) >= 3:
+                    steps = sorted({round(b - a, 3) for a, b in zip(levels, levels[1:])})
+                    lines.append("  Spacing between levels: "
+                                 + ", ".join(f"{d:g}" for d in steps[:8]))
+                lines.append("")
+            surf = [e for e in self.entities if e.kind in ("3DFACE", "MESH")
+                    or e.params.get("mode") in ("polyface", "polymesh")]
+            if surf:
+                faces = sum(int(e.params.get("face_count", 1)) for e in surf)
+                lines.append(f"[TRIANGULATED SURFACES — {len(surf)} entities, ~{faces:,} faces]")
+                lines.append("")
 
         lines.append(f"[LAYERS — {len(self.layers)}]")
         lines.append("  " + ", ".join(self.layers) if self.layers else "  (none)")
@@ -126,6 +198,9 @@ class DxfResult:
             "dxf_version": self.dxf_version,
             "is_mesh": False,
             "bounds": {k: list(v) for k, v in self.bounds.items()} if self.bounds else None,
+            "is_3d": self.is_3d,
+            "layer_z_ranges": {k: list(v) for k, v in self.layer_z_ranges.items()} or None,
+            "contour_elevations": self.contour_elevations or None,
             "layers": list(self.layers),
             "entity_counts": self.counts,
             "entities": [
@@ -185,6 +260,8 @@ def load_dxf(path: str | Path) -> DxfResult:
                 "X": (ext.extmin.x, ext.extmax.x),
                 "Y": (ext.extmin.y, ext.extmax.y),
             }
+            if ext.extmax.z - ext.extmin.z > 1e-9:
+                result.bounds["Z"] = (ext.extmin.z, ext.extmax.z)
     except Exception:
         pass
 
@@ -212,6 +289,9 @@ def _read_entity(e) -> DxfEntity:
         p["start"] = (s.x, s.y)
         p["end"] = (t.x, t.y)
         p["length"] = math.dist((s.x, s.y), (t.x, t.y))
+        if s.z or t.z:
+            p["z"] = (s.z, t.z)
+            p["length_3d"] = math.dist((s.x, s.y, s.z), (t.x, t.y, t.z))
     elif kind == "CIRCLE":
         c = e.dxf.center
         p["center"] = (c.x, c.y)
@@ -228,11 +308,49 @@ def _read_entity(e) -> DxfEntity:
         p["points"] = pts
         p["closed"] = bool(e.closed)
         p["vertex_count"] = len(pts)
+        # An LWPOLYLINE is flat: one elevation for every vertex (a contour or a bench line)
+        elevation = float(e.dxf.get("elevation", 0.0) or 0.0)
+        if elevation:
+            p["elevation"] = elevation
     elif kind == "POLYLINE":
-        pts = [(v.dxf.location.x, v.dxf.location.y) for v in e.vertices]
-        p["points"] = pts
-        p["closed"] = bool(e.is_closed)
-        p["vertex_count"] = len(pts)
+        if e.is_poly_face_mesh or e.is_polygon_mesh:
+            p["mode"] = "polyface" if e.is_poly_face_mesh else "polymesh"
+            try:
+                from ezdxf.render import MeshVertexMerger
+                mesh = MeshVertexMerger.from_polyface(e)
+                p["vertex_count"] = len(mesh.vertices)
+                p["face_count"] = len(mesh.faces)
+                p["z_range"] = _z_range(v.z for v in mesh.vertices)
+            except Exception:
+                p["vertex_count"] = len(e.vertices)
+        else:
+            locs = [v.dxf.location for v in e.vertices]
+            p["points"] = [(v.x, v.y) for v in locs]
+            p["closed"] = bool(e.is_closed)
+            p["vertex_count"] = len(locs)
+            zs = [v.z for v in locs]
+            if any(zs):
+                p["mode"] = "3d" if e.is_3d_polyline else "2d"
+                if len(set(zs)) == 1:
+                    p["elevation"] = zs[0]
+                else:
+                    p["points_3d"] = [(v.x, v.y, v.z) for v in locs]
+                    p["z_range"] = _z_range(zs)
+    elif kind == "3DFACE":
+        verts = [e.dxf.get(f"vtx{i}") for i in range(4)]
+        pts = [(v.x, v.y, v.z) for v in verts if v is not None]
+        if len(pts) == 4 and pts[3] == pts[2]:
+            pts = pts[:3]          # a triangle stored as a quad with a repeated corner
+        p["vertices"] = pts
+        p["face_count"] = 1
+    elif kind == "MESH":
+        try:
+            verts = list(e.vertices)
+            p["vertex_count"] = len(verts)
+            p["face_count"] = len(e.faces)
+            p["z_range"] = _z_range(v[2] for v in verts)
+        except Exception:
+            pass
     elif kind == "TEXT":
         p["text"] = e.dxf.text
     elif kind == "MTEXT":
@@ -253,12 +371,38 @@ def _read_entity(e) -> DxfEntity:
     elif kind == "POINT":
         loc = e.dxf.location
         p["location"] = (loc.x, loc.y)
+        if loc.z:
+            p["z"] = loc.z
     elif kind == "INSERT":
         p["block"] = e.dxf.name
         ip = e.dxf.insert
         p["at"] = (ip.x, ip.y)
 
     return DxfEntity(kind=kind, layer=layer, params=p)
+
+
+def _z_range(zs) -> tuple[float, float] | None:
+    zs = [float(z) for z in zs]
+    return (min(zs), max(zs)) if zs else None
+
+
+def _entity_zs(e: DxfEntity) -> list[float]:
+    """Every elevation an entity carries, for per-layer Z ranges."""
+    p = e.params
+    zs: list[float] = []
+    if isinstance(p.get("elevation"), (int, float)):
+        zs.append(float(p["elevation"]))
+    z = p.get("z")
+    if isinstance(z, (int, float)):
+        zs.append(float(z))
+    elif isinstance(z, (list, tuple)):
+        zs.extend(float(v) for v in z)
+    zr = p.get("z_range")
+    if zr:
+        zs.extend(float(v) for v in zr)
+    for pt in p.get("points_3d") or p.get("vertices") or []:
+        zs.append(float(pt[2]))
+    return zs
 
 
 def _jsonify(obj: Any) -> Any:
