@@ -5,6 +5,9 @@ import simd
 /// triangle tagged with the B-REP face it came from. Layout: `src/cadvert/viewmesh.py`.
 struct PartMesh {
     var sessionId: String
+    /// Which build of a designed part this is. A design keeps its session as the model
+    /// rebuilds the part, so the session alone doesn't say the geometry changed.
+    var version = 0
     var vertexCount: Int
     var triangleCount: Int
     var edgePointCount: Int

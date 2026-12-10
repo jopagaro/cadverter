@@ -33,6 +33,24 @@ struct CadvertClient {
         return try JSONDecoder().decode(ServerConfig.self, from: data)
     }
 
+    /// `POST /design` — start a session for a part the model will build from a description,
+    /// or with *recipe* (JSON from a `part` event) already built.
+    func design(recipe: Data? = nil) async throws -> ConvertResponse {
+        var req = request("/design", method: "POST")
+        if let recipe, let object = try? JSONSerialization.jsonObject(with: recipe) {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: ["recipe": object])
+            req.timeoutInterval = 120
+        }
+        let (data, resp) = try await Self.session.data(for: req)
+        try Self.check(resp, data)
+        do {
+            return try JSONDecoder().decode(ConvertResponse.self, from: data)
+        } catch {
+            throw CadvertError.invalidResponse
+        }
+    }
+
     /// `POST /convert` — multipart upload of one CAD file.
     func convert(fileData: Data, filename: String) async throws -> ConvertResponse {
         var req = request("/convert", method: "POST")
@@ -125,6 +143,8 @@ struct CadvertClient {
     func mesh(sessionId: String) async throws -> PartMesh {
         var req = request("/mesh/\(sessionId)")
         req.timeoutInterval = 300
+        // A designed part is rebuilt under the same URL; never answer from a cached copy.
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         let (data, resp) = try await Self.session.data(for: req)
         try Self.check(resp, data)
         do { return try PartMesh(data: data, sessionId: sessionId) } catch { throw CadvertError.invalidResponse }

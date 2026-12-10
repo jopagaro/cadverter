@@ -106,7 +106,7 @@ struct MainArea: View {
     var body: some View {
         GeometryReader { geo in
             VStack(spacing: 0) {
-                if model.session != nil {
+                if model.session?.hasPart == true {
                     // Leave the chat room for a few lines of conversation and the input bar.
                     let total = Double(geo.size.height)
                     let range = 160.0 ... max(160, total - 240)

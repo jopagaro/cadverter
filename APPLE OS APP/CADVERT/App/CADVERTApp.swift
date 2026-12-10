@@ -96,19 +96,22 @@ struct AppCommands: Commands {
                 .keyboardShortcut("o", modifiers: .command)
             Button("New Session") { model.newSession() }
                 .keyboardShortcut("n", modifiers: .command)
+            Button("Design a New Part") { Task { await model.newDesign() } }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(!model.canDesign || model.streaming)
         }
         CommandGroup(after: .importExport) {
             Button("Export HSD…") { model.showHSDExporter = true }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
-                .disabled(model.session == nil)
+                .disabled(model.session?.hasPart != true)
             Menu("Export Part") { PartExportItems(model: model) }
-                .disabled(model.session == nil || model.exporting != nil)
+                .disabled(model.session?.hasPart != true || model.exporting != nil)
             Button("Copy HSD") { model.copyHSD() }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
-                .disabled(model.session == nil)
+                .disabled(model.session?.hasPart != true)
             Button("View HSD") { model.sheet = .hsd }
                 .keyboardShortcut("h", modifiers: [.command, .shift])
-                .disabled(model.session == nil)
+                .disabled(model.session?.hasPart != true)
         }
         CommandGroup(replacing: .appInfo) {
             Button("About CADVERT") { model.sheet = .about }

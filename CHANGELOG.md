@@ -13,6 +13,16 @@
 
 ### Added
 
+- **Design a part from a description.** `POST /design` starts a session with no file; its
+  chat offers the model a `build_part` tool, which takes a JSON recipe (boxes, cylinders,
+  extrusions, revolves, holes with counterbores and countersinks, patterns, fillets,
+  chamfers, shells, mirrors) and builds an exact solid with OpenCascade. The model sees
+  the analysis of what it built and corrects itself, every lookup tool works on the
+  result, each build streams a `part` event to the client, and the part exports as STEP
+  named after itself. Nothing the model writes is run as code: `cadvert.build` checks every
+  step against a fixed vocabulary and reports the step that failed and why. In the app:
+  Design a new part (sidebar, empty state, File ▸ Design a New Part, ⇧⌘N).
+- STEP exports name the part after the file instead of "Open CASCADE STEP translator".
 - `GET /models` asks the provider which models a key can actually use, so the picker stops
   going stale between releases. Without a key it returns curated suggestions, flagged as
   such. The app labels a live list so the user knows which they are looking at.

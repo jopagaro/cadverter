@@ -5,6 +5,7 @@ import Foundation
 ///     data: {"content": "…"}
 ///     data: {"tool_call": "get_feature"}
 ///     data: {"highlight": {"faces": [12, 30], "label": "Thinnest wall · 1.6 mm"}}
+///     data: {"part": {…the /design response for the part just built…}}
 ///     data: {"error": "…"}
 ///     data: [DONE]
 ///
@@ -23,6 +24,12 @@ enum SSEParser {
         if let tool = obj["tool_call"] as? String { return .toolCall(tool) }
         if let h = obj["highlight"] as? [String: Any], let faces = h["faces"] as? [Int], !faces.isEmpty {
             return .highlight(ViewerHighlight(faces: faces, label: h["label"] as? String ?? ""))
+        }
+        if let part = obj["part"] as? [String: Any],
+           let json = try? JSONSerialization.data(withJSONObject: part),
+           let r = try? JSONDecoder().decode(ConvertResponse.self, from: json) {
+            let recipe = (part["recipe"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+            return .part(r, recipe: recipe)
         }
         if let content = obj["content"] as? String { return .content(content) }
         return nil

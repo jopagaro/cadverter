@@ -3,6 +3,7 @@
 Endpoints:
   GET  /                        → UI (index.html)
   POST /convert                 → upload CAD file, run full pipeline, return Tier 0 + images
+  POST /design                  → start a design session: the model builds a part from a recipe
   POST /chat/{session_id}       → stream an LLM response (OpenAI or Claude) with Tier 0 context + tool calling
   POST /tool/{session_id}       → run one geometry tool directly (for clients running their own LLM)
   GET  /tools                   → tool definitions
@@ -418,6 +419,95 @@ SHOW_TOOL = {
 SHOW_TOOL_NAME = SHOW_TOOL["function"]["name"]
 
 
+# Offered only in a design session (POST /design): the model makes the part. Recipes are JSON
+# carried out by build.py — nothing the model writes is run as code.
+_RECIPE_GUIDE = """\
+Build, or rebuild, the part from a recipe: an ordered list of steps that add material, cut it \
+away or finish edges. Always send the WHOLE recipe — it replaces the previous part. Returns the \
+analysis of what was built (size, faces, detected features, warnings) or the step that failed and why.
+
+CONVENTIONS: millimetres (or "units": "in"), Z is up. Points are [x, y, z]. Directions are "+x", \
+"-x", "+y", "-y", "+z", "-z" or [dx, dy, dz].
+
+SOLID STEPS — each takes "mode": "add" (default), "cut" or "intersect", and an optional "pattern":
+- box: "size" [x, y, z]; placed by "center" [x, y, z] or "corner" (its minimum corner). Default: \
+centred on X and Y, sitting on Z = 0.
+- cylinder: "diameter" (or "radius"), "height", "base" [x, y, z] (centre of the starting circle, \
+default origin), "axis" (default "+z").
+- cone: "diameter1" at the base, "diameter2" at the far end (0 for a point), "height", "base", "axis".
+- sphere: "diameter", "center".
+- extrude: a 2D "profile" drawn on "plane" "XY", "XZ" or "YZ" at "offset" (the coordinate along \
+the plane's third axis), pushed "distance" along that third axis (+Z, +Y or +X; negative goes the \
+other way); "symmetric": true centres it on the plane. Profile points use the plane's two axes in \
+order: XY → [x, y], XZ → [x, z], YZ → [y, z].
+- revolve: a "profile" on "plane"/"offset" turned about "axis" ("x", "y" or "z", lying in that \
+plane) through "axis_point" (default origin) by "angle" degrees (default 360). Keep the profile on \
+one side of the axis — e.g. plane "XZ" with every x ≥ 0, axis "z", for a turned part.
+
+PROFILES: {"type": "rect", "size": [w, h], "center": [u, v], "corner_radius": r} · \
+{"type": "circle", "diameter": d, "center": [u, v]} · {"type": "slot", "length": end to end, \
+"width": w, "center": [u, v], "angle": degrees} · {"type": "regular_polygon", "sides": n, \
+"across_flats": f (or "diameter" across corners), "center", "angle"} · {"type": "polygon", \
+"points": [[u, v], …], "corner_radius": r} where a point may instead be \
+{"to": [u, v], "through": [u, v]} for an arc from the previous point. Any profile may have \
+"holes": [profiles] cut out of it. "center" defaults to [0, 0].
+
+HOLE: {"op": "hole", "diameter": d, "at": [x, y, z] or a list of points, each ON the surface where \
+the drill enters, "direction": into the material (default "-z"), "depth": d (leave it out for a \
+through hole), optional "counterbore": {"diameter", "depth"} or "countersink": {"diameter", \
+"angle": 90}}.
+
+PATTERN (on a solid step or a hole; the first copy is the original): {"type": "linear", \
+"direction": "+x", "count": n, "spacing": s, optional "direction2", "count2", "spacing2"} · \
+{"type": "polar", "count": n, "axis": "+z", "center": [x, y, z], "angle": 360}.
+
+FINISHING:
+- fillet ("radius") and chamfer ("distance") take "edges": "all", a selector whose keys must all \
+match, or a list of selectors (any may match). Keys: "on_face": "+z" (edges of the outermost flat \
+face facing +Z — the top), "parallel_to": "z" (straight edges along Z, e.g. vertical corners), \
+"type": "line" | "circle", "radius": r (circular edges of that radius), "within": {"min": [x, y, z], \
+"max": [x, y, z]}, "near": [[x, y, z], …] (the one edge closest to each point).
+- shell: hollow the part with walls "thickness" thick, leaving the "open" faces open: ["+z"] for an \
+open top, or {"near": [x, y, z]}. Shell before adding small fillets.
+- mirror: mirror the whole part across "plane" at "offset" ("YZ" mirrors X → -X) and join the copy.
+
+Any step may carry an "id" (errors name it) and a "note".
+
+GOOD PRACTICE: work out the layout and every coordinate before writing steps; start holes exactly \
+on the surface they enter; use standard sizes (clearance holes M3 3.4, M4 4.5, M5 5.5, M6 6.6, \
+M8 9.0; tap drills M3 2.5, M4 3.3, M5 4.2, M6 5.0, M8 6.8); add fillets and chamfers last."""
+
+BUILD_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "build_part",
+        "description": _RECIPE_GUIDE,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name":  {"type": "string", "description": "Short name for the part, e.g. 'Motor mount plate'"},
+                "units": {"type": "string", "enum": ["mm", "in"], "description": "Default mm"},
+                "steps": {
+                    "type": "array",
+                    "description": "The steps, in order",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {"type": "string", "enum": [
+                                "box", "cylinder", "cone", "sphere", "extrude", "revolve",
+                                "hole", "fillet", "chamfer", "shell", "mirror"]},
+                        },
+                        "required": ["op"],
+                    },
+                },
+            },
+            "required": ["name", "steps"],
+        },
+    },
+}
+BUILD_TOOL_NAME = BUILD_TOOL["function"]["name"]
+
+
 # ── LLM providers ─────────────────────────────────────────────────────────────
 # Two hosted providers share the same tool set. Clients pick one with `X-Provider`
 # (openai | anthropic); if absent it is inferred from the model name.
@@ -425,6 +515,8 @@ SERVER_ANTHROPIC_KEY: Optional[str] = os.environ.get("ANTHROPIC_API_KEY")
 DEFAULT_OPENAI_MODEL    = "gpt-5.6-terra"
 DEFAULT_ANTHROPIC_MODEL = "claude-opus-5"
 MAX_TOOL_ROUNDS = 8
+# Designing takes more turns: build, read the analysis, fix, build again, check a detail.
+MAX_DESIGN_ROUNDS = 12
 # Sent with the results of the last allowed lookup round, so a long investigation still
 # ends in an answer instead of an empty reply.
 _LAST_ROUND_NOTE = (
@@ -439,7 +531,7 @@ def _openai_tools(viewer: bool = False) -> list[dict]:
     return CADVERT_TOOLS + ([SHOW_TOOL] if viewer else [])
 
 
-def _anthropic_tools(viewer: bool = False) -> list[dict]:
+def _anthropic_tools(viewer: bool = False, tools: list[dict] | None = None) -> list[dict]:
     """The same tools (OpenAI function format) → Anthropic tool format."""
     return [
         {
@@ -447,8 +539,27 @@ def _anthropic_tools(viewer: bool = False) -> list[dict]:
             "description":  t["function"]["description"],
             "input_schema": t["function"]["parameters"],
         }
-        for t in _openai_tools(viewer)
+        for t in (tools if tools is not None else _openai_tools(viewer))
     ]
+
+
+def _session_tools(session: dict, viewer: bool = False) -> list[dict]:
+    """The tools for this session, in OpenAI format. A design session always has build_part,
+    and the geometry tools once there is a part to look at — so the list can grow mid-turn."""
+    if session.get("design"):
+        if session.get("graph") is None:
+            return [BUILD_TOOL]
+        return [BUILD_TOOL] + _openai_tools(viewer)
+    return _openai_tools(viewer)
+
+
+async def _run_tool(session: dict, name: str, args: dict) -> dict:
+    """A tool call from the chat loop. Building a part takes long enough to move off the event
+    loop; the lookups are quick and run in place."""
+    if name == BUILD_TOOL_NAME:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_executor, _execute_tool, session, name, args)
+    return _execute_tool(session, name, args)
 
 
 def _resolve_provider(x_provider: Optional[str], x_model: Optional[str]) -> tuple[str, str]:
@@ -563,6 +674,43 @@ def _system_prompt(tier0: str, rich: bool = False, viewer: bool = False) -> str:
     )
 
 
+def _design_prompt(session: dict, rich: bool = False, viewer: bool = False) -> str:
+    """The system prompt for a design session: make the part the user describes."""
+    recipe = session.get("recipe")
+    has_part = session.get("graph") is not None
+    current = (
+        "\n<CURRENT_RECIPE>\n" + json.dumps(recipe, indent=1) + "\n</CURRENT_RECIPE>\n"
+        "\n<CURRENT_PART>\n" + (session.get("tier0") or "") + "\n</CURRENT_PART>"
+        if recipe and has_part else
+        "\nNo part has been built yet."
+    )
+    return (
+        "You are an expert mechanical designer working in CADVERT. You make parts by writing "
+        "recipes for the build_part tool, which builds an exact solid the user sees in a 3D view "
+        "and can save as a STEP file for any CAD program.\n\n"
+        "HOW TO WORK:\n"
+        "- When the user describes a part, design it and call build_part straight away with the "
+        "complete recipe. Fill in what they left out with sound engineering choices (standard "
+        "clearance holes, sensible wall thickness, small edge breaks) and say briefly what you "
+        "assumed. Ask a question first only if the request is too vague to design at all.\n"
+        "- build_part answers with an analysis of what was built. Check it against the request — "
+        "overall size, hole count, diameters and positions — and read any warnings. If something "
+        "is wrong, fix the recipe and build again before you answer.\n"
+        "- To change the part, call build_part with the whole current recipe, edited. Keep "
+        "everything the user didn't ask to change exactly as it was.\n"
+        "- Once a part exists, the geometry tools (get_feature, measure_distance, …) check details.\n"
+        "- Recipes can't make threads, text, freeform or sheet-metal shapes, or assemblies. Say so "
+        "and build the nearest thing that works (a tap-drill hole for a thread, for example).\n"
+        "- Reply in a few lines: what you built, its key dimensions, and your assumptions. Don't "
+        "show the recipe or any JSON unless the user asks for it.\n"
+        + (_VIEWER_RULE if viewer and has_part else "")
+        + "\n"
+        + _ANSWER_STYLE
+        + (_RICH_FORMATTING if rich else "")
+        + current
+    )
+
+
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 @app.get("/config")
@@ -586,6 +734,8 @@ async def config():
         },
         "tools": sorted(TOOL_NAMES),
         "max_file_mb": MAX_FILE_MB,
+        # This engine can make parts (POST /design and the build_part tool).
+        "design": True,
     })
 
 
@@ -669,6 +819,76 @@ async def convert(
     })
 
 
+@app.post("/design")
+async def design(request: Request):
+    """Start a design session: an empty part the model builds from the user's description.
+
+    Answers like /convert, with no geometry yet. The chat on this session offers the model
+    build_part; each successful build streams a ``part`` event carrying this same payload for
+    the new part, so the client can refresh the 3D view and the part card.
+
+    Body (optional): ``{"recipe": {...}}`` starts the session with that part already built —
+    how a client brings a design back after the engine restarts.
+    """
+    recipe = None
+    if await request.body():
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Body must be JSON")
+        recipe = body.get("recipe") if isinstance(body, dict) else None
+
+    session_id = str(uuid.uuid4())
+    (UPLOAD_DIR / session_id).mkdir(parents=True)
+    _sessions[session_id] = {
+        "id":            session_id,
+        "design":        True,
+        "version":       0,
+        "name":          "New part",
+        "message_count": 0,
+        "hsd":           "",
+        "tier0":         "",
+        "graph":         None,
+        "shape":         None,
+        "is_mesh":       False,
+        "format":        DESIGN_FORMAT,
+        "units":         "mm",
+        "summary":       {"format": DESIGN_FORMAT, "units": "mm", "is_mesh": False},
+    }
+    _session_timestamps[session_id] = time.time()
+    if recipe:
+        loop = asyncio.get_running_loop()
+        out = await loop.run_in_executor(_executor, _tool_build, recipe, _sessions[session_id])
+        if "error" in out:
+            _sessions.pop(session_id, None)
+            _session_timestamps.pop(session_id, None)
+            shutil.rmtree(UPLOAD_DIR / session_id, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=out["error"])
+    return JSONResponse(_session_payload(session_id, _sessions[session_id]))
+
+
+# What a design session's part is called where an upload says "STEP" or "IGES".
+DESIGN_FORMAT = "Generated"
+
+
+def _session_payload(session_id: str, session: dict) -> dict:
+    """A design session as /convert would describe it, plus its recipe and version."""
+    return {
+        "session_id": session_id,
+        "hsd":        session.get("hsd") or "",
+        "tier0":      session.get("tier0") or "",
+        "images":     [],
+        "format":     DESIGN_FORMAT,
+        "is_mesh":    False,
+        "filename":   f"{session.get('name') or 'New part'}.step",
+        "units":      session.get("units") or "mm",
+        "summary":    session.get("summary") or {},
+        "design":     True,
+        "version":    session.get("version", 0),
+        "recipe":     session.get("recipe"),
+    }
+
+
 @app.post("/chat/{session_id}")
 async def chat(
     session_id: str,
@@ -727,7 +947,10 @@ async def chat(
     tier0      = session.get("tier0") or session.get("hsd", "")
     use_tools  = not session.get("is_mesh", False)
     viewer     = use_tools and bool(body.get("viewer"))
-    system_msg = _system_prompt(tier0, rich=bool(body.get("rich")), viewer=viewer)
+    if session.get("design"):
+        system_msg = _design_prompt(session, rich=bool(body.get("rich")), viewer=viewer)
+    else:
+        system_msg = _system_prompt(tier0, rich=bool(body.get("rich")), viewer=viewer)
 
     if provider == "anthropic":
         gen = _stream_anthropic(api_key, model, system_msg, user_messages, session, use_tools, viewer=viewer)
@@ -743,7 +966,11 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
 
     client = AsyncOpenAI(api_key=api_key)
     openai_messages = [{"role": "system", "content": system_msg}] + user_messages
-    tools = _openai_tools(viewer) if use_tools else []
+    tools = _session_tools(session, viewer) if use_tools else []
+    design = bool(session.get("design"))
+    max_rounds = MAX_DESIGN_ROUNDS if design else MAX_TOOL_ROUNDS
+    # A recipe is written as tool arguments, which count against the output budget.
+    max_out = 16000 if design else 2048
 
     try:
         # Stream the initial response — detect tool calls mid-stream
@@ -752,7 +979,7 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
             messages=openai_messages,
             tools=tools or None,
             tool_choice="auto" if tools else None,
-            max_completion_tokens=2048,
+            max_completion_tokens=max_out,
             stream=True,
         )
 
@@ -789,7 +1016,7 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
 
         # Tool-call loop
         rounds = 0
-        while finish_reason == "tool_calls" and accumulated_tool_calls and rounds < MAX_TOOL_ROUNDS:
+        while finish_reason == "tool_calls" and accumulated_tool_calls and rounds < max_rounds:
             rounds += 1
             tool_calls_list = [
                 accumulated_tool_calls[i]
@@ -823,7 +1050,10 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
                     args = json.loads(tc["arguments"] or "{}")
                 except Exception:
                     args = {}
-                result_data = _execute_tool(session, tc["name"], args)
+                result_data = await _run_tool(session, tc["name"], args)
+                part = result_data.pop("_part", None)
+                if part:
+                    yield f"data: {json.dumps({'part': part})}\n\n"
                 highlight = result_data.pop("_highlight", None)
                 if highlight:
                     yield f"data: {json.dumps({'highlight': highlight})}\n\n"
@@ -837,16 +1067,17 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
             accumulated_content = ""
             accumulated_tool_calls = {}
             finish_reason = None
-            last = rounds == MAX_TOOL_ROUNDS
+            last = rounds == max_rounds
             if last:
                 openai_messages.append({"role": "user", "content": _LAST_ROUND_NOTE})
+            tools = _session_tools(session, viewer)    # a first build adds the geometry tools
 
             stream = await client.chat.completions.create(
                 model=model,
                 messages=openai_messages,
                 tools=tools,
                 tool_choice="none" if last else "auto",
-                max_completion_tokens=2048,
+                max_completion_tokens=max_out,
                 stream=True,
             )
 
@@ -894,7 +1125,8 @@ async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_mess
     from anthropic import AsyncAnthropic
 
     client = AsyncAnthropic(api_key=api_key)
-    tools = _anthropic_tools(viewer) if use_tools else []
+    design = bool(session.get("design"))
+    max_rounds = MAX_DESIGN_ROUNDS if design else MAX_TOOL_ROUNDS
     messages = [
         {"role": m["role"], "content": m["content"]}
         for m in user_messages
@@ -905,11 +1137,14 @@ async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_mess
         return
 
     try:
-        for _round in range(MAX_TOOL_ROUNDS + 1):
-            kwargs: dict = dict(model=model, max_tokens=8192, system=system_msg, messages=messages)
+        for _round in range(max_rounds + 1):
+            # Rebuilt each round: in a design session the first build adds the geometry tools.
+            tools = _anthropic_tools(tools=_session_tools(session, viewer)) if use_tools else []
+            kwargs: dict = dict(model=model, max_tokens=16000 if design else 8192,
+                                system=system_msg, messages=messages)
             if tools:
                 kwargs["tools"] = tools
-                if _round == MAX_TOOL_ROUNDS:
+                if _round == max_rounds:
                     kwargs["tool_choice"] = {"type": "none"}
 
             async with client.messages.stream(**kwargs) as stream:
@@ -938,7 +1173,10 @@ async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_mess
             results = []
             for tu in tool_uses:
                 args = tu.input if isinstance(tu.input, dict) else {}
-                result_data = _execute_tool(session, tu.name, args)
+                result_data = await _run_tool(session, tu.name, args)
+                part = result_data.pop("_part", None)
+                if part:
+                    yield f"data: {json.dumps({'part': part})}\n\n"
                 highlight = result_data.pop("_highlight", None)
                 if highlight:
                     yield f"data: {json.dumps({'highlight': highlight})}\n\n"
@@ -948,7 +1186,7 @@ async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_mess
                     "content":     json.dumps(result_data),
                     "is_error":    "error" in result_data,
                 })
-            if _round + 1 == MAX_TOOL_ROUNDS:
+            if _round + 1 == max_rounds:
                 results.append({"type": "text", "text": _LAST_ROUND_NOTE})
             messages.append({"role": "user", "content": results})
 
@@ -1129,11 +1367,14 @@ async def export_part(session_id: str, kind: str):
 
 
 def _export(session: dict, kind: str) -> bytes:
-    from .export import export_part as write
+    from .export import ExportError, export_part as write
+    if session.get("shape") is None:
+        raise ExportError("There is no part yet — describe one to build it first")
     return write(kind, session["shape"], name=session.get("name") or "Part",
                  graph=session.get("graph"), features=session.get("features"),
                  feature_ids=session.get("feature_ids"), assembly=session.get("assembly"),
-                 is_mesh=session.get("is_mesh", False))
+                 is_mesh=session.get("is_mesh", False),
+                 originating_system="CADVERT" if session.get("design") else None)
 
 
 @app.get("/face/{session_id}/{face_id}")
@@ -1177,6 +1418,8 @@ def _execute_tool(session: dict, tool_name: str, args: dict) -> dict:
     units        = session.get("units", "mm")
     assembly     = session.get("assembly")
 
+    if graph is None and tool_name in TOOL_NAMES | {SHOW_TOOL_NAME} and session.get("design"):
+        return {"error": "No part has been built yet — call build_part first."}
     try:
         if tool_name == "get_feature":
             return _tool_get_feature(args.get("feature_id", ""), features, feature_ids, graph, units, assembly)
@@ -1199,10 +1442,64 @@ def _execute_tool(session: dict, tool_name: str, args: dict) -> dict:
             return _tool_compute_mass(args, session)
         elif tool_name == SHOW_TOOL_NAME:
             return _tool_show(args, session)
+        elif tool_name == BUILD_TOOL_NAME:
+            return _tool_build(args, session)
         else:
             return {"error": f"Unknown tool: {tool_name}"}
     except Exception as exc:
         return {"error": f"Tool error: {exc}"}
+
+
+def _tool_build(args: dict, session: dict) -> dict:
+    """build_part: make the part from a recipe, analyse it like an upload, and make it the
+    session's part. The model gets the analysis (to check its work); the client gets the new
+    part (``_part``), streamed as a ``part`` event."""
+    from .build import RecipeError, build_part, write_step
+
+    session_id = session.get("id")
+    if not session.get("design") or not session_id:
+        return {"error": "Parts can only be built in a design session."}
+    try:
+        built = build_part(args)
+    except RecipeError as exc:
+        out = {"error": str(exc)}
+        if exc.step:
+            out["step"] = exc.step
+        return out
+
+    session_dir = UPLOAD_DIR / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9 _.-]+", "", built.name).strip(" .") or "Part"
+    path = session_dir / f"{stem}.step"
+    write_step(built.shape, path, built.name)
+    try:
+        result = _run_pipeline(path, session_dir, render=False)
+    except Exception as exc:
+        return {"error": f"The part was built but couldn't be analysed: {exc}"}
+    for old in session_dir.glob("*.step"):
+        if old != path:
+            old.unlink(missing_ok=True)
+    # The 3D view's mesh was of the old part.
+    (session_dir / "view.mesh").unlink(missing_ok=True)
+
+    version = int(session.get("version", 0)) + 1
+    result["format"] = DESIGN_FORMAT
+    # The schema is OpenCascade's own writer's, not something the user chose: leave it off the card.
+    result["summary"] = {k: v for k, v in result.get("summary", {}).items() if k != "schema"}
+    result["summary"]["format"] = DESIGN_FORMAT
+    for key in [k for k in session if k not in ("id", "design", "message_count")]:
+        del session[key]
+    session.update(result, name=built.name, recipe=args, version=version)
+
+    return {
+        "built":      True,
+        "version":    version,
+        "name":       built.name,
+        "volume_mm3": round(built.volume, 3),
+        "warnings":   built.warnings,
+        "analysis":   session.get("tier0") or "",
+        "_part":      _session_payload(session_id, session),
+    }
 
 
 def _edge_length(edge) -> float | None:
@@ -1694,7 +1991,7 @@ def _compact_geom(g: dict) -> str:
 
 # ── Pipeline runner ───────────────────────────────────────────────────────────
 
-def _run_pipeline(input_path: Path, session_dir: Path) -> dict:
+def _run_pipeline(input_path: Path, session_dir: Path, render: bool = True) -> dict:
     from .ingest import load_step, IngestError
 
     try:
@@ -1734,12 +2031,14 @@ def _run_pipeline(input_path: Path, session_dir: Path) -> dict:
                 pass
 
     # Render views in subprocess (avoids macOS NSWindow crash)
+    # A design session skips them: the part changes with every build, and the app shows it in 3D.
     image_paths: list[str] = []
-    try:
-        render_dir = session_dir / "views"
-        image_paths = _render_subprocess(shape, render_dir, (900, 675), input_path.stem)
-    except Exception:
-        pass
+    if render:
+        try:
+            render_dir = session_dir / "views"
+            image_paths = _render_subprocess(shape, render_dir, (900, 675), input_path.stem)
+        except Exception:
+            pass
 
     # Mesh global properties
     mesh_info = None

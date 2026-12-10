@@ -766,7 +766,7 @@ final class ViewerController: NSObject {
     }
 
     func show(_ mesh: PartMesh?) {
-        guard mesh?.sessionId != self.mesh?.sessionId else { return }
+        guard mesh?.sessionId != self.mesh?.sessionId || mesh?.version != self.mesh?.version else { return }
         partNode?.removeFromParentNode()
         partNode = nil
         highlightNode = nil

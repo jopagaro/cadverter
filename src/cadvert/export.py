@@ -57,8 +57,9 @@ class Body:
 # ── Entry point ──────────────────────────────────────────────────────────────
 
 def export_part(kind: str, shape, *, name: str = "Part", graph=None, features=None,
-                feature_ids=None, assembly=None, is_mesh: bool = False) -> bytes:
-    """The part written as *kind* (a key of FORMATS)."""
+                feature_ids=None, assembly=None, is_mesh: bool = False,
+                originating_system: str | None = None) -> bytes:
+    """The part written as *kind* (a key of FORMATS). A STEP file's product is called *name*."""
     if kind not in FORMATS:
         raise ExportError(f"Unknown export format {kind!r}")
     if kind == "bom.csv":
@@ -68,7 +69,7 @@ def export_part(kind: str, shape, *, name: str = "Part", graph=None, features=No
     if kind == "step":
         if is_mesh:
             raise ExportError("A mesh has no solid geometry to write as STEP")
-        return step_bytes(shape)
+        return step_bytes(shape, name=name, originating_system=originating_system)
 
     bodies = tessellate(shape, name=name, assembly=assembly)
     if not bodies:
@@ -299,8 +300,12 @@ def glb_bytes(bodies: list[Body]) -> bytes:
 
 # ── STEP ─────────────────────────────────────────────────────────────────────
 
-def step_bytes(shape) -> bytes:
-    """The solid as an AP214 STEP file, in millimetres."""
+def step_bytes(shape, name: str | None = None, originating_system: str | None = None) -> bytes:
+    """The solid as an AP214 STEP file, in millimetres.
+
+    With *name*, the file's product is called that instead of OpenCascade's default
+    ("Open CASCADE STEP translator 7.9 1"), which CAD programs show as the part name.
+    """
     import os
     import tempfile
     from OCP.IFSelect import IFSelect_RetDone
@@ -309,6 +314,8 @@ def step_bytes(shape) -> bytes:
     writer = STEPControl_Writer()
     if writer.Transfer(shape, STEPControl_AsIs) != IFSelect_RetDone:
         raise ExportError("OpenCascade couldn't convert the part to STEP")
+    if name or originating_system:
+        _label_step(writer.Model(), name, originating_system)
     fd, path = tempfile.mkstemp(suffix=".step")
     os.close(fd)
     try:
@@ -318,6 +325,28 @@ def step_bytes(shape) -> bytes:
             return f.read()
     finally:
         os.unlink(path)
+
+
+def _label_step(model, name: str | None, originating_system: str | None) -> None:
+    """Name the product and say which program wrote the file."""
+    from OCP.APIHeaderSection import APIHeaderSection_MakeHeader
+    from OCP.StepBasic import StepBasic_Product
+    from OCP.TCollection import TCollection_HAsciiString
+
+    import unicodedata
+
+    header = APIHeaderSection_MakeHeader(model)
+    # STEP strings are ASCII here; "Ø" or "ü" would otherwise reach the file raw.
+    name = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().strip()
+    if name:
+        header.SetName(TCollection_HAsciiString(name))
+        for i in range(1, model.NbEntities() + 1):
+            entity = model.Value(i)
+            if isinstance(entity, StepBasic_Product):
+                entity.SetName(TCollection_HAsciiString(name))
+                entity.SetId(TCollection_HAsciiString(name))
+    if originating_system:
+        header.SetOriginatingSystem(TCollection_HAsciiString(originating_system))
 
 
 # ── Tables ───────────────────────────────────────────────────────────────────

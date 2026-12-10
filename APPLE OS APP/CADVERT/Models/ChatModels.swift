@@ -98,16 +98,28 @@ struct PartSession: Equatable {
     var isMesh: Bool
     var units: String
     var summary: PartSummary
+    /// A part the model is designing (`POST /design`), not an opened file.
+    var isDesign: Bool
+    /// Builds so far in a design session; each one replaces the part.
+    var version: Int
 
     init(_ r: ConvertResponse) {
         id = r.sessionId; filename = r.filename; hsd = r.hsd; tier0 = r.tier0; images = r.images
         format = r.format; isMesh = r.isMesh; units = r.units; summary = r.summary
+        isDesign = r.design ?? false; version = r.version ?? 0
     }
 
     var stem: String { (filename as NSString).deletingPathExtension }
 
-    /// The `.msg-system` line shown after a successful upload.
+    /// Whether there is geometry to show, inspect and export — false only for a design that
+    /// hasn't been built yet.
+    var hasPart: Bool { !isDesign || version > 0 }
+
+    /// The `.msg-system` line shown after a successful upload (or a design's first build).
     var systemSummaryLine: String {
+        if isDesign, !hasPart {
+            return "New part · Describe what you need — size, holes, material thickness — and it will be built as a solid you can save as STEP."
+        }
         if isMesh {
             return "\(filename) · \(format) (mesh) · Ask about shape and size."
         }
@@ -131,9 +143,20 @@ enum SuggestedQuestions {
     ]
 }
 
+/// Offered as chips when a design session starts.
+enum SuggestedDesigns {
+    static let all = [
+        "A 80 × 50 × 6 mm mounting plate with four M5 clearance holes and rounded corners",
+        "A NEMA 17 motor mount bracket, 4 mm thick",
+        "A flange: 100 mm across, 30 mm bore, six M6 bolt holes",
+        "An open-top enclosure 100 × 60 × 40 mm with 2.5 mm walls",
+    ]
+}
+
 /// Copied from index.html `_toolLabel`.
 enum ToolLabels {
     static let map: [String: String] = [
+        "build_part":        "Building the part",
         "get_feature":       "Fetching feature geometry",
         "get_face":          "Reading face geometry",
         "get_edge":          "Reading edge geometry",

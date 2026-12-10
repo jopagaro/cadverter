@@ -10,9 +10,11 @@ struct ServerConfig: Decodable, Equatable {
     var providers: [String: ProviderInfo]?
     var tools: [String]?
     var maxFileMB: Int?
+    /// The engine can make parts from a description (`POST /design`). Absent on older engines.
+    var design: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case providers, tools
+        case providers, tools, design
         case localOnly = "local_only"
         case maxFileMB = "max_file_mb"
     }
@@ -106,7 +108,8 @@ struct PartSummary: Decodable, Equatable {
     }
 }
 
-/// `POST /convert`
+/// `POST /convert` — and `POST /design`, and the `part` event a design chat streams each time
+/// the model builds the part.
 struct ConvertResponse: Decodable, Equatable {
     var sessionId: String
     var hsd: String
@@ -118,9 +121,13 @@ struct ConvertResponse: Decodable, Equatable {
     var filename: String
     var units: String
     var summary: PartSummary
+    /// A part the model makes rather than a file: set by `/design` and its `part` events.
+    var design: Bool?
+    /// How many times the part has been built (0 before the first build).
+    var version: Int?
 
     enum CodingKeys: String, CodingKey {
-        case hsd, tier0, images, format, filename, units, summary
+        case hsd, tier0, images, format, filename, units, summary, design, version
         case sessionId = "session_id"
         case isMesh = "is_mesh"
     }
@@ -193,6 +200,9 @@ enum ChatEvent: Equatable {
     case content(String)
     case toolCall(String)
     case highlight(ViewerHighlight)
+    /// A design session's part was (re)built: the new part, to show in place of the old one, and
+    /// the recipe it was built from (JSON), which can rebuild it in a new session.
+    case part(ConvertResponse, recipe: Data?)
     case error(String)
     case done
 }

@@ -12,10 +12,13 @@ struct SidebarView: View {
                     SectionLabel(text: "Upload File")
                     DropzoneView()
                 }
+                if model.serverConfig?.design == true {
+                    DesignButton()
+                }
                 if let done = model.doneLabel {
                     ProgressRow(label: done, percent: 100)
                 }
-                if let s = model.session {
+                if let s = model.session, s.hasPart {
                     PartInfoCard(session: s)
                 }
                 if let failure = model.connection.failureMessage {
@@ -84,6 +87,39 @@ struct DropzoneView: View {
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.15), value: highlighted)
         .accessibilityLabel("Choose a CAD file")
+    }
+}
+
+/// Start a part from a description instead of a file.
+struct DesignButton: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.palette) private var p
+    @State private var hover = false
+
+    var body: some View {
+        Button { Task { await model.newDesign() } } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "wand.and.stars")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(hover ? p.accent : p.textMuted)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Design a new part").typo(12, .medium).foregroundStyle(p.text)
+                    Text("Describe it and AI builds the solid").typo(10, .medium).foregroundStyle(p.textDim)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(hover ? p.accentSoft : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(hover ? p.accent : p.border, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!model.canDesign || model.streaming)
+        .opacity(model.canDesign ? 1 : 0.5)
+        .onHover { hover = $0 }
+        .animation(.easeOut(duration: 0.15), value: hover)
+        .help("Start a new part from a description")
     }
 }
 

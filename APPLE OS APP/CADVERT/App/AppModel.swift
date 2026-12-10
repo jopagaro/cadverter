@@ -49,6 +49,8 @@ final class AppModel {
     var draft = ""
     var pendingMessage: String?
     private var lastImport: (data: Data, filename: String)?
+    /// The recipe the current design was last built from (JSON), to rebuild it if the engine restarts.
+    private var designRecipe: Data?
     /// A file opened (Finder, Dock, drag) while the engine was still starting; imported once it's ready.
     private var queuedImport: (data: Data, filename: String)?
 
@@ -101,6 +103,9 @@ final class AppModel {
     // MARK: - Derived state
 
     var canChat: Bool { session != nil && !streaming && connection.isReady }
+
+    /// Whether the engine can make a part from a description (`POST /design`).
+    var canDesign: Bool { connection.isReady && serverConfig?.design == true && processing == nil }
 
     enum StatusTone { case ok, busy, bad, off }
 
@@ -462,6 +467,7 @@ final class AppModel {
     private func resetSession() {
         appleChat.reset()
         session = nil
+        designRecipe = nil
         transcript = []
         messagesSent = 0
         streaming = false
@@ -472,20 +478,75 @@ final class AppModel {
         clearSelection()
     }
 
+    // MARK: - Designing a part
+
+    /// Start a part from a description: an empty design session the model builds into.
+    func newDesign() async {
+        guard let client, canDesign else {
+            showToast(connection.isReady ? "This engine can't design parts — update it to the latest CADVERT"
+                                         : CadvertError.notConnected.localizedDescription)
+            return
+        }
+        if streaming { return }
+        if let old = session { Task { await client.deleteSession(old.id) } }
+        lastImport = nil
+        resetSession()
+        showPartSheet = false
+        do {
+            let r = try await client.design()
+            session = PartSession(r)
+            transcript = [
+                .system(id: UUID(), text: session!.systemSummaryLine),
+                .chips(id: UUID(), questions: SuggestedDesigns.all),
+            ]
+            inputFocusRequest += 1
+        } catch {
+            showToast("Couldn't start a new part — \(error.localizedDescription)")
+        }
+    }
+
+    /// The model built (or rebuilt) the design: show the new part in place of the old one.
+    private func applyBuiltPart(_ r: ConvertResponse, recipe: Data?) {
+        guard session?.id == r.sessionId else { return }
+        session = PartSession(r)
+        designRecipe = recipe
+        clearSelection()
+        loadMesh()
+    }
+
+    /// After the engine restarts (a key was saved), carry the design on in a new session: the
+    /// part rebuilt from its last recipe, and the conversation kept.
+    private func resumeDesign(recipe: Data?, transcript kept: [ChatItem]) async {
+        guard let client else { return }
+        do {
+            let r = try await client.design(recipe: recipe)
+            resetSession()
+            session = PartSession(r)
+            designRecipe = recipe
+            transcript = kept
+            if session?.hasPart == true { loadMesh() }
+        } catch {
+            showToast("Couldn't restore the part — \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - 3D view
 
     func loadMesh() {
         guard let client, let id = session?.id else { return }
+        let version = session?.version ?? 0
         meshState = .loading
         Task {
             do {
-                let m = try await client.mesh(sessionId: id)
-                guard session?.id == id else { return }
+                var m = try await client.mesh(sessionId: id)
+                // A design rebuilt while this was loading has a newer mesh on its way.
+                guard session?.id == id, session?.version == version else { return }
+                m.version = version
                 mesh = m
                 meshState = .ready
                 viewCommand = ViewCommand(preset: .iso, animated: false)
             } catch {
-                guard session?.id == id else { return }
+                guard session?.id == id, session?.version == version else { return }
                 meshState = .failed(error.localizedDescription)
             }
         }
@@ -587,6 +648,13 @@ final class AppModel {
 
         let provider = settings.provider
 
+        // The on-device model can't call build_part; making a part needs a hosted model.
+        if provider == .apple, session.isDesign {
+            draft = text
+            showToast("Designing a part needs Claude or OpenAI — choose one in Settings")
+            sheet = .settings
+            return
+        }
         if provider.needsKey, !settings.keysLoaded {
             Task { await settings.loadKeys(); send(text) }
             return
@@ -638,6 +706,8 @@ final class AppModel {
                 case .highlight(let shown):
                     update(typingId) { $0.highlight = shown }
                     show(shown)
+                case .part(let built, let recipe):
+                    applyBuiltPart(built, recipe: recipe)
                 case .toolCall(let name):
                     let label = ToolLabels.label(for: name)
                     reply.toolCall(label)
@@ -715,9 +785,14 @@ final class AppModel {
         sheet = nil
         if settings.engineMode == .local {
             let reimport = lastImport
+            // The restart loses the engine's sessions; a design is rebuilt from its recipe.
+            let design = session?.isDesign == true ? (recipe: designRecipe, transcript: transcript) : nil
             await connect()
             if connection.isReady, let (data, name) = reimport {
                 await importData(data, filename: name)   // resends pendingMessage when done
+            } else if connection.isReady, let design {
+                await resumeDesign(recipe: design.recipe, transcript: design.transcript)
+                if let pending = pendingMessage { pendingMessage = nil; send(pending) }
             } else if !connection.isReady {
                 showToast(connection.failureMessage ?? "Engine failed to restart")
             }

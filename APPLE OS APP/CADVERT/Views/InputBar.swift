@@ -6,10 +6,15 @@ struct InputBar: View {
     @Environment(\.palette) private var p
     @FocusState private var focused: Bool
 
+    private var placeholder: String {
+        guard let s = model.session, s.isDesign else { return "Ask about this part..." }
+        return s.hasPart ? "Ask about the part, or describe a change..." : "Describe the part you need..."
+    }
+
     var body: some View {
         @Bindable var model = model
         HStack(alignment: .bottom, spacing: 8) {
-            TextField("Ask about this part...", text: $model.draft, axis: .vertical)
+            TextField(placeholder, text: $model.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...5)
                 .typo(12, .medium)

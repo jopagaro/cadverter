@@ -18,6 +18,30 @@ final class SSEParserTests: XCTestCase {
         XCTAssertNil(SSEParser.parse(line: #"data: {"highlight": {"faces": []}}"#))
     }
 
+    func testPartLine() throws {
+        let line = #"data: {"part": {"session_id": "s1", "hsd": "", "tier0": "PART: Plate", "images": [], "format": "Generated", "is_mesh": false, "filename": "Plate.step", "units": "mm", "summary": {"faces": 12, "features": {"THROUGH_HOLE": 4}}, "design": true, "version": 2, "recipe": {"name": "Plate", "steps": [{"op": "box", "size": [80, 50, 6]}]}}}"#
+        guard case .part(let r, let recipe)? = SSEParser.parse(line: line) else { return XCTFail("not a part event") }
+        XCTAssertEqual(r.sessionId, "s1")
+        XCTAssertEqual(r.design, true)
+        XCTAssertEqual(r.version, 2)
+        XCTAssertEqual(r.summary.features?["THROUGH_HOLE"], 4)
+        let object = try JSONSerialization.jsonObject(with: try XCTUnwrap(recipe)) as? [String: Any]
+        XCTAssertEqual(object?["name"] as? String, "Plate")
+
+        let session = PartSession(r)
+        XCTAssertTrue(session.isDesign && session.hasPart)
+        XCTAssertEqual(session.stem, "Plate")
+        XCTAssertTrue(PartExport.step.isAvailable(for: session))
+    }
+
+    func testEmptyDesignHasNoPart() throws {
+        let json = #"{"session_id": "s2", "hsd": "", "tier0": "", "images": [], "format": "Generated", "is_mesh": false, "filename": "New part.step", "units": "mm", "summary": {}, "design": true, "version": 0}"#
+        let session = PartSession(try JSONDecoder().decode(ConvertResponse.self, from: Data(json.utf8)))
+        XCTAssertTrue(session.isDesign)
+        XCTAssertFalse(session.hasPart)
+        XCTAssertTrue(session.systemSummaryLine.hasPrefix("New part"))
+    }
+
     func testErrorLine() {
         XCTAssertEqual(SSEParser.parse(line: #"data: {"error": "boom"}"#), .error("boom"))
     }
