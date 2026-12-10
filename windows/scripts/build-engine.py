@@ -44,7 +44,9 @@ PLATFORM = ["--python-platform", "x86_64-pc-windows-msvc", "--python-version", P
 EXTRAS = ["server", "llm", "mesh", "graph", "dxf"]
 
 # vtk asks for matplotlib to draw formulas in its own plots, and nothing here does that.
-UNUSED_PACKAGES = ["matplotlib", "contourpy", "cycler", "kiwisolver", "pyparsing", "python-dateutil"]
+# (pyparsing is matplotlib's too, but ezdxf can't be imported without it.)
+# tests/test_windows.py runs the engine without these: add a package here and it is checked.
+UNUSED_PACKAGES = ["matplotlib", "contourpy", "cycler", "kiwisolver", "python-dateutil"]
 
 # Thousands of tiny modules, which are slow to install one by one. Python imports them from one
 # archive just as well.

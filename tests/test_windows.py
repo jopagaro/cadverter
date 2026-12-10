@@ -140,6 +140,54 @@ def test_desktop_engine(tmp_path):
     pytest.fail("the engine outlived the app")
 
 
+# Opens, designs, draws and exports with the modules named on the command line missing.
+WITHOUT = """
+import sys
+from pathlib import Path
+for name in sys.argv[2].split(","):
+    sys.modules[name] = None          # importing it now fails
+here = Path(sys.argv[1])
+from cadvert import server
+from cadvert.build import build_part, write_step
+from cadvert.draw import build_drawing, drawing_preview, drawing_svg, write_dxf
+from cadvert.dxf import load_dxf
+from cadvert.export import export_part
+
+part = build_part({"name": "Plate", "steps": [{"op": "box", "size": [40, 30, 5]}]})
+write_step(part.shape, here / "plate.step", part.name)
+for kind in ("stl", "obj"):
+    (here / f"plate.{kind}").write_bytes(export_part(kind, part.shape))
+drawing = build_drawing({"name": "Gasket", "units": "mm", "steps": [
+    {"op": "circle", "center": [0, 0], "diameter": 40}]})
+write_dxf(drawing.doc, here / "gasket.dxf")
+assert load_dxf(here / "gasket.dxf") and drawing_preview(drawing.doc) and drawing_svg(drawing.doc)
+for name in ("plate.step", "plate.stl", "plate.obj"):
+    out = here / f"{name} out"
+    out.mkdir()
+    server._run_pipeline(here / name, out, False)
+    print("opened", name)
+"""
+
+
+def test_engine_runs_without_what_the_installer_leaves_out(tmp_path):
+    """The packages windows/scripts/build-engine.py drops are installed here, so without this a
+    needed one would only be missed on Windows."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("ezdxf")
+    pytest.importorskip("trimesh")
+    import importlib.util
+    script = Path(__file__).parent.parent / "windows" / "scripts" / "build-engine.py"
+    spec = importlib.util.spec_from_file_location("build_engine", script)
+    build_engine = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(build_engine)
+    modules = [{"python-dateutil": "dateutil"}.get(p, p) for p in build_engine.UNUSED_PACKAGES]
+
+    run = subprocess.run([sys.executable, "-c", WITHOUT, str(tmp_path), ",".join([*modules, "vtk", "vtkmodules"])],
+                         capture_output=True, encoding="utf-8", env=_env(PYTHONUTF8="1"))
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.count("opened") == 3, run.stdout
+
+
 def test_desktop_engine_moves_to_a_free_port():
     from cadvert.desktop import _listen
     first = _listen(0)
