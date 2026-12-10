@@ -1,5 +1,6 @@
 // The 2D view: a drawing as the engine flattened it (GET /drawing, format in draw.py), in
-// drawing units with Y up. Drag to pan, scroll to zoom, double-click to fit.
+// drawing units with Y up. Drag to pan, scroll to zoom, double-click to fit; or the arrows, + and -
+// and 0.
 
 export class DrawingView {
   constructor(canvas) {
@@ -21,17 +22,33 @@ export class DrawingView {
     canvas.addEventListener('dblclick', () => this.fit());
     canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
-      if (!this.drawing) return;
       const pixels = e.deltaY * (e.deltaMode ? 30 : 1);
-      const scale = Math.min(Math.max(this.scale * Math.exp(-pixels * 0.0015), this.fitted / 20), this.fitted * 2000);
-      // Keep the point under the pointer where it is.
-      const dx = e.offsetX - canvas.clientWidth / 2, dy = canvas.clientHeight / 2 - e.offsetY;
-      this.x += dx / this.scale - dx / scale;
-      this.y += dy / this.scale - dy / scale;
-      this.scale = scale;
-      this.moved = true;
-      this.draw();
+      this.zoom(Math.exp(-pixels * 0.0015), e.offsetX - canvas.clientWidth / 2, canvas.clientHeight / 2 - e.offsetY);
     }, { passive: false });
+    canvas.addEventListener('keydown', (e) => {
+      if (!this.drawing || e.ctrlKey || e.metaKey || e.altKey) return;
+      const [right, up] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key] ?? [];
+      const closer = { '+': 1.25, '=': 1.25, '-': 0.8 }[e.key];
+      if (right !== undefined) {
+        this.x += (right * 60) / this.scale;
+        this.y += (up * 60) / this.scale;
+        this.zoom(1);
+      } else if (closer) this.zoom(closer);
+      else if (e.key === '0') this.fit();
+      else return;
+      e.preventDefault();
+    });
+  }
+
+  /** Come closer, keeping the point *dx*, *dy* from the middle of the view where it is. */
+  zoom(by, dx = 0, dy = 0) {
+    if (!this.drawing) return;
+    const scale = Math.min(Math.max(this.scale * by, this.fitted / 20), this.fitted * 2000);
+    this.x += dx / this.scale - dx / scale;
+    this.y += dy / this.scale - dy / scale;
+    this.scale = scale;
+    this.moved = true;
+    this.draw();
   }
 
   load(drawing) {

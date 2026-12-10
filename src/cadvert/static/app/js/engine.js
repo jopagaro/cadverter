@@ -31,10 +31,12 @@ const keyHeader = (provider) => (provider === 'anthropic' ? 'X-Anthropic-Key' : 
 
 export const config = () => json('/config');
 export const design = (kind) => json('/design', post({ kind }));
-export const drawing = (session) => json(`/drawing/${session}`);
+/** A drawing, or one sheet of a set of them, counted from 0. */
+export const drawing = (session, sheet = 0) => json(`/drawing/${session}${sheet ? `?sheet=${sheet}` : ''}`);
 export const face = (session, id) => json(`/face/${session}/${id}`);
 export const mesh = async (session) => (await request(`/mesh/${session}`)).arrayBuffer();
-export const exportFile = async (session, kind) => (await request(`/export/${session}/${kind}`)).blob();
+export const exportFile = async (session, kind, sheet = 0) =>
+  (await request(`/export/${session}/${kind}${sheet ? `?sheet=${sheet}` : ''}`)).blob();
 export const forget = (session) => fetch(`/session/${session}`, { method: 'DELETE' }).catch(() => {});
 
 export function convert(file) {
@@ -49,11 +51,12 @@ export const models = (provider, key) =>
 
 /**
  * Send the conversation and yield what comes back: {content}, {tool_call}, {highlight} and
- * {part} objects, in order. Throws if the model or the engine reports an error.
+ * {part} objects, in order. Throws if the model or the engine reports an error. *sheet* is the
+ * one on screen, for a set of drawings.
  */
-export async function* chat(session, messages, { provider, model, key, signal }) {
+export async function* chat(session, messages, { provider, model, key, signal, sheet }) {
   const response = await request(`/chat/${session}`, {
-    ...post({ messages, rich: true, viewer: true },
+    ...post({ messages, rich: true, viewer: true, sheet },
       { 'X-Provider': provider, 'X-Model': model, [keyHeader(provider)]: key }),
     signal,
   });

@@ -1,6 +1,9 @@
-// The 3D view: the part as the engine tessellated it (GET /mesh, format in viewmesh.py), each
-// triangle tagged with its B-REP face, so a click selects a face and an answer can light one up.
+// The 3D view: the part as the engine tessellated it (GET /mesh), each triangle tagged with its
+// B-REP face, so a click selects a face and an answer can light one up. An assembly's components
+// have their own colours, can be hidden, and can be pulled apart.
 
+import { boxes, edgeOwners, explosion, vertexOwners } from './assembly.js';
+import { concatenate, parseMesh } from './mesh.js';
 import {
   AmbientLight, BufferAttribute, BufferGeometry, Color, DirectionalLight, DoubleSide, Group,
   LineBasicMaterial, LineSegments, Mesh, MeshBasicMaterial, MeshPhongMaterial, OrbitControls,
@@ -13,6 +16,9 @@ export const PRESETS = {
   Iso: [1, -1, 1], Front: [0, -1, 0], Back: [0, 1, 0], Left: [-1, 0, 0], Right: [1, 0, 0],
   Top: [0, -TILT, 1], Bottom: [0, TILT, -1],
 };
+
+/** Whether the user's system asks for less movement on screen. */
+const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const STYLES = {
   light: { body: 0xB9C2CC, edge: 0x2B323B, highlight: 0x2A78D6, ambient: 1.5 },
@@ -39,10 +45,13 @@ export class PartViewer {
     this.scene.add(this.camera, this.ambient, this.part);
 
     this.body = new MeshPhongMaterial({ side: DoubleSide, specular: 0x222222, shininess: 30, ...behind(1) });
+    this.painted = new MeshPhongMaterial({ side: DoubleSide, specular: 0x222222, shininess: 30, vertexColors: true, ...behind(1) });
     this.edges = new LineBasicMaterial({ transparent: true, opacity: 0.85 });
     this.lit = new MeshPhongMaterial({ side: DoubleSide, specular: 0x222222, shininess: 30 });
     // The same faces again, faintly, over everything: a highlight round the back still shows.
     this.ghost = new MeshBasicMaterial({ side: DoubleSide, transparent: true, opacity: 0.22, depthTest: false, depthWrite: false });
+    this.apart = { value: 0 };                 // how far an assembly is pulled apart, 0 to 1
+    for (const material of [this.painted, this.edges, this.lit, this.ghost]) movesApart(material, this.apart);
 
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.addEventListener('change', () => this.draw());
@@ -54,6 +63,13 @@ export class PartViewer {
       if (down && e.button === 0 && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 4) onPick(this.faceAt(e));
       down = null;
     });
+    canvas.addEventListener('keydown', (e) => {
+      const [across, up] = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key] ?? [];
+      const closer = { '+': 0.85, '=': 0.85, '-': 1 / 0.85 }[e.key];
+      if (!this.mesh || e.ctrlKey || e.metaKey || e.altKey || !(closer || up !== undefined)) return;
+      e.preventDefault();
+      this.turn((across ?? 0) * 0.15, (up ?? 0) * 0.15, closer);
+    });
     this.setTheme('light');
   }
 
@@ -62,59 +78,199 @@ export class PartViewer {
     this.clear();
     this.mesh = mesh;
 
-    this.position = new BufferAttribute(mesh.positions, 3);
-    this.normal = new BufferAttribute(mesh.normals, 3);
-    this.solid = new Mesh(this.geometry(mesh.indices), this.body);
-    const lines = new BufferGeometry();
-    lines.setAttribute('position', new BufferAttribute(mesh.edgePoints, 3));
-    lines.setIndex(new BufferAttribute(mesh.edgeSegments, 1));
-    this.part.add(this.solid, new LineSegments(lines, this.edges));
-
-    const [x0, y0, z0, x1, y1, z1] = mesh.bbox;
-    this.center = new Vector3((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
-    this.radius = Math.max(Math.hypot(x1 - x0, y1 - y0, z1 - z0) / 2, 1e-3);
+    this.corners = { position: new BufferAttribute(mesh.positions, 3), normal: new BufferAttribute(mesh.normals, 3) };
+    this.ends = { position: new BufferAttribute(mesh.edgePoints, 3) };
+    if (mesh.components.length) this.assemble();
+    this.solid = this.piece(Mesh, this.corners, mesh.indices, mesh.components.length ? this.painted : this.body);
+    this.lines = this.piece(LineSegments, this.ends, mesh.edgeSegments, this.edges);
+    this.probe = new Mesh(geometry(this.corners, mesh.indices), this.body);      // to click on, never drawn
+    this.measure();
     this.resize();
     this.look('Iso', false);
   }
 
   clear() {
+    this.highlight([]);
     for (const node of this.part.children) node.geometry.dispose();
     this.part.clear();
-    this.mesh = this.solid = null;
-    this.highlighted = [];
+    this.mesh = this.solid = this.motion = this.pulling = null;
+    this.hidden = new Set();
+    this.apart.value = 0;
     this.draw();
   }
 
-  geometry(indices) {
-    const geometry = new BufferGeometry();
-    geometry.setAttribute('position', this.position);
-    geometry.setAttribute('normal', this.normal);
-    geometry.setIndex(new BufferAttribute(indices, 1));
-    return geometry;
+  /** Something to draw: some of the corners (or the edges' ends), by their indices. */
+  piece(Kind, attributes, indices, material) {
+    const node = new Kind(geometry(attributes, indices), material);
+    node.frustumCulled = false;                // pulled apart, it isn't where three.js thinks
+    this.part.add(node);
+    return node;
   }
 
+  /** Light up the faces that are selected. */
   highlight(faces) {
-    if (!this.mesh) return;
-    for (const node of this.highlighted) { node.geometry.dispose(); this.part.remove(node); }
-    this.highlighted = [];
-    const indices = this.mesh.trianglesOf(faces);
-    if (indices.length) {
-      this.highlighted = [new Mesh(this.geometry(indices), this.lit), new Mesh(this.geometry(indices), this.ghost)];
-      this.highlighted[1].renderOrder = 2;
-      this.part.add(...this.highlighted);
+    this.selected = faces;
+    this.light(faces);
+  }
+
+  /** Light up others for a moment, and with none go back to what is selected. */
+  pointAt(faces) { this.light(faces.length ? faces : this.selected); }
+
+  light(faces) {
+    for (const node of this.glowing ?? []) this.drop(node);
+    this.glowing = [];
+    this.glow = faces;
+    if (this.mesh && faces.length) {
+      // What is hidden shows faintly, where it would be.
+      const shown = this.mesh.trianglesOf(faces.filter((face) => this.isShown(this.mesh.componentOf(face))));
+      this.glowing = [this.piece(Mesh, this.corners, shown, this.lit),
+        this.piece(Mesh, this.corners, this.mesh.trianglesOf(faces), this.ghost)];
+      this.glowing[1].renderOrder = 2;
     }
     this.draw();
   }
+
+  /** Take one piece away. The corners stay on the graphics card, for the others. */
+  drop(node) {
+    node.geometry.attributes = {};
+    node.geometry.dispose();
+    this.part.remove(node);
+  }
+
+  // ── Assemblies ─────────────────────────────────────────────────────────────
+
+  /** Give every corner its component's colour and the way it goes when pulled apart. */
+  assemble() {
+    const { mesh } = this, { components } = mesh;
+    this.owner = vertexOwners(mesh, components);
+    this.edgeOwner = edgeOwners(mesh, this.owner);
+    this.boxes = boxes(mesh, this.owner, components.length);
+    this.moves = explosion(mesh, this.owner, this.boxes).map((move) => new Vector3(...move));
+    const spread = (owners) => {
+      const away = new Float32Array(owners.length * 3);
+      owners.forEach((c, v) => this.moves[c].toArray(away, v * 3));
+      return new BufferAttribute(away, 3);
+    };
+    this.corners.away = spread(this.owner);
+    this.ends.away = spread(this.edgeOwner);
+    this.corners.color = new BufferAttribute(new Uint16Array(this.owner.length * 3), 3, true);
+    this.paint();
+  }
+
+  /** The components' colours. One without is the colour of any part. */
+  paint() {
+    if (!this.mesh?.components.length) return;
+    const { array } = this.corners.color;
+    const colors = this.mesh.components.map(({ color }) =>
+      new Color(/^#[0-9a-f]{6}$/i.test(color) ? color : this.body.color).toArray().map((v) => Math.round(v * 65535)));
+    this.owner.forEach((c, v) => array.set(colors[c], v * 3));
+    this.corners.color.needsUpdate = true;
+  }
+
+  /** The faces of every copy of a part, by its name. */
+  facesOf(name) {
+    return (this.mesh?.components ?? []).filter((c) => c.name === name)
+      .flatMap(({ first, count }) => Array.from({ length: count }, (_, n) => first + n + 1));
+  }
+
+  /** The name of the part a face belongs to, if this is an assembly. */
+  partOf(face) { return this.mesh?.components[this.mesh.componentOf(face)]?.name; }
+
+  isShown(c) { return !this.hidden.size || !this.hidden.has(this.mesh.components[c]?.name); }
+
+  /** Show every part but these, by name. */
+  hide(names) {
+    if (!this.mesh?.components.length) return;
+    this.hidden = new Set(names);
+    const { indices, edgeSegments, components } = this.mesh;
+    const shown = components.map((_, c) => this.isShown(c));
+    this.drop(this.solid);
+    this.drop(this.lines);
+    this.solid = this.piece(Mesh, this.corners, this.hidden.size
+      ? concatenate(components.filter((_, c) => shown[c]).map(({ from, to }) => indices.subarray(from, to))) : indices, this.painted);
+    this.lines = this.piece(LineSegments, this.ends, this.hidden.size
+      ? edgeSegments.filter((point) => shown[this.edgeOwner[point]]) : edgeSegments, this.edges);
+    this.measure();
+    this.light(this.glow);
+  }
+
+  /** Pull an assembly apart: 0 is together, 1 as far as it goes. It glides there, and the view
+      draws back so everything stays in it. */
+  explode(amount) {
+    this.motion = null;
+    this.target = amount;
+    if (this.pulling || !this.mesh) return;
+    let last = performance.now();
+    const pulling = this.pulling = {};
+    const step = (now) => {
+      if (this.pulling !== pulling) return;
+      const left = this.target - this.apart.value;
+      const there = still() || Math.abs(left) < 0.001;
+      const { center, radius } = this;
+      this.apart.value = there ? this.target : this.apart.value + left * (1 - Math.exp(-(now - last) / 70));
+      last = now;
+      this.measure();
+      if (!this.motion) {                      // unless the view is on its way somewhere else
+        for (const place of [this.camera.position, this.controls.target]) {
+          place.sub(center).multiplyScalar(this.radius / radius).add(this.center);
+        }
+      }
+      this.controls.update();
+      this.draw();
+      if (there) this.pulling = null; else requestAnimationFrame(step);
+    };
+    step(last);
+  }
+
+  /** How far a component has moved from its place. */
+  moved(c) { return (this.moves && c >= 0 ? this.moves[c].clone() : new Vector3()).multiplyScalar(this.apart.value); }
+
+  /** Where what is shown is, and how far it reaches. */
+  measure() {
+    const low = new Vector3(Infinity, Infinity, Infinity), high = low.clone().negate();
+    this.mesh.components.forEach((_, c) => {
+      if (!this.isShown(c)) return;
+      const move = this.moved(c);
+      low.min(new Vector3(...this.boxes[c].low).add(move));
+      high.max(new Vector3(...this.boxes[c].high).add(move));
+    });
+    if (low.x > high.x) {                      // a part, or an assembly with everything hidden
+      low.fromArray(this.mesh.bbox);
+      high.fromArray(this.mesh.bbox, 3);
+    }
+    this.center = low.clone().add(high).multiplyScalar(0.5);
+    this.radius = Math.max(low.distanceTo(high) / 2, 1e-3);
+  }
+
+  // ── The camera ─────────────────────────────────────────────────────────────
 
   /** Frame the whole part from a standard direction. */
   look(preset, animated = true) {
     if (this.mesh) this.moveTo(this.center, this.radius, new Vector3(...PRESETS[preset]), animated);
   }
 
+  /** Frame what is shown, from where the user looks now. */
+  frame() {
+    if (this.mesh) this.moveTo(this.center, this.radius, this.camera.position.clone().sub(this.controls.target), true);
+  }
+
+  /** Go round the part by two angles, and closer to it or further away. */
+  turn(across, up, closer = 1) {
+    this.motion = null;
+    const from = this.camera.position.clone().sub(this.controls.target);
+    const distance = Math.min(Math.max(from.length() * closer, this.radius * 0.05), this.radius * 60);
+    const around = Math.atan2(from.y, from.x) + across;
+    const height = Math.min(Math.max(Math.asin(from.z / from.length()) + up, TILT - Math.PI / 2), Math.PI / 2 - TILT);
+    this.camera.position.set(Math.cos(around) * Math.cos(height), Math.sin(around) * Math.cos(height), Math.sin(height))
+      .multiplyScalar(distance).add(this.controls.target);
+    this.controls.update();
+    this.draw();
+  }
+
   /** Turn to some faces: keep the user's angle unless the faces turn away from it, and come
       close enough to see them without losing the part. */
   lookAtFaces(faces) {
-    const region = this.mesh?.region(faces);
+    const region = this.mesh?.region(faces, (c) => this.moved(c));
     if (!region) return;
     const direction = this.camera.position.clone().sub(this.controls.target).normalize();
     if (region.facing.length() > 0.5) {
@@ -131,12 +287,12 @@ export class PartViewer {
     const distance = (radius / Math.sin(Math.min(vertical, horizontal))) * 1.04;
     const position = target.clone().add(direction.clone().normalize().multiplyScalar(distance));
     const from = { position: this.camera.position.clone(), target: this.controls.target.clone() };
-    const still = !animated || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const jump = !animated || still();
     const began = performance.now();
     const motion = this.motion = {};       // a newer move, or the user's hand, takes over
     const step = (now) => {
       if (this.motion !== motion) return;
-      const t = still ? 1 : Math.min(1, (now - began) / 400);
+      const t = jump ? 1 : Math.min(1, (now - began) / 400);
       const eased = t * t * (3 - 2 * t);
       // Swing round the target rather than cut through the part.
       const a = from.position.clone().sub(from.target), b = position.clone().sub(target);
@@ -146,9 +302,9 @@ export class PartViewer {
       if (t === 1) this.camera.position.copy(position);
       this.controls.update();
       this.draw();
-      if (t < 1) requestAnimationFrame(step);
+      if (t < 1) requestAnimationFrame(step); else this.motion = null;
     };
-    if (still) step(began); else requestAnimationFrame(step);
+    if (jump) step(began); else requestAnimationFrame(step);
   }
 
   faceAt(event) {
@@ -157,9 +313,21 @@ export class PartViewer {
     const point = new Vector2(((event.clientX - box.left) / box.width) * 2 - 1, 1 - ((event.clientY - box.top) / box.height) * 2);
     const ray = new Raycaster();
     ray.setFromCamera(point, this.camera);
-    const hit = ray.intersectObject(this.solid)[0];
-    return hit ? this.mesh.faceOfTriangle(hit.faceIndex) : null;
+    if (!this.mesh.components.length) return this.faceHit(ray.intersectObject(this.solid));
+    // Each component where it is now, as the graphics card does it: the mesh has them together.
+    const { probe } = this, hits = [];
+    this.mesh.components.forEach(({ from, to }, c) => {
+      if (!this.isShown(c)) return;
+      const { middle, size } = this.boxes[c];
+      probe.geometry.setDrawRange(from, to - from);
+      probe.geometry.boundingSphere = { center: new Vector3(...middle), radius: Math.hypot(...size) / 2 };
+      probe.matrixWorld.setPosition(this.moved(c));
+      probe.raycast(ray, hits);
+    });
+    return this.faceHit(hits.sort((a, b) => a.distance - b.distance));
   }
+
+  faceHit([hit]) { return hit ? this.mesh.faceOfTriangle(hit.faceIndex) : null; }
 
   setTheme(theme) {
     const style = STYLES[theme];
@@ -168,6 +336,7 @@ export class PartViewer {
     this.lit.color = new Color(style.highlight);
     this.ghost.color = new Color(style.highlight);
     this.ambient.intensity = style.ambient;
+    this.paint();
     this.draw();
   }
 
@@ -204,80 +373,22 @@ export class PartViewer {
   }
 }
 
+function geometry(attributes, indices) {
+  const result = new BufferGeometry();
+  for (const [name, attribute] of Object.entries(attributes)) result.setAttribute(name, attribute);
+  result.setIndex(new BufferAttribute(indices, 1));
+  return result;
+}
+
 /** Draw a surface a touch further away, so lines and highlights on it don't flicker. */
 const behind = (n) => ({ polygonOffset: true, polygonOffsetFactor: n, polygonOffsetUnits: n });
 
-function parseMesh(buffer) {
-  const view = new DataView(buffer);
-  const ascii = (from, length) => new TextDecoder().decode(new Uint8Array(buffer, from, length));
-  if (ascii(0, 4) !== 'CVM1') throw new Error('The engine sent a 3D view this app doesn’t understand.');
-  const headerLength = view.getUint32(4, true);
-  const header = JSON.parse(ascii(8, headerLength));
-  let offset = 8 + headerLength;
-  const take = (Type, count) => {
-    const array = new Type(buffer, offset, count);
-    offset += array.byteLength;
-    return array;
-  };
-  const positions = take(Float32Array, header.vertices * 3);
-  const normals = take(Float32Array, header.vertices * 3);
-  const indices = take(Uint32Array, header.triangles * 3);
-  const ranges = take(Uint32Array, header.faces * 2);      // per face: first triangle, count
-  const edgePoints = take(Float32Array, header.edge_points * 3);
-  const edgeSegments = take(Uint32Array, header.edge_segments * 2);
-
-  const known = (faces) => [...new Set(faces)].filter((id) => id >= 1 && id <= header.faces);
-
-  return {
-    positions, normals, indices, edgePoints, edgeSegments, bbox: header.bbox, units: header.units,
-
-    /** Faces are numbered from 1, and their triangles are contiguous and in order. */
-    faceOfTriangle(triangle) {
-      let low = 0, high = header.faces - 1;
-      while (low <= high) {
-        const mid = (low + high) >> 1;
-        if (triangle < ranges[mid * 2]) high = mid - 1;
-        else if (triangle >= ranges[mid * 2] + ranges[mid * 2 + 1]) low = mid + 1;
-        else return mid + 1;
-      }
-      return null;
-    },
-
-    trianglesOf(faces) {
-      const parts = known(faces).map((id) => {
-        const first = ranges[id * 2 - 2] * 3;
-        return indices.subarray(first, first + ranges[id * 2 - 1] * 3);
-      });
-      const out = new Uint32Array(parts.reduce((n, p) => n + p.length, 0));
-      let at = 0;
-      for (const part of parts) { out.set(part, at); at += part.length; }
-      return out;
-    },
-
-    /** Where some faces are, and which way they face on average: a length of 1 is one flat
-        face, 0 is every way at once, like a bore. */
-    region(faces) {
-      const triangles = this.trianglesOf(faces);
-      if (!triangles.length) return null;
-      const low = new Vector3(Infinity, Infinity, Infinity), high = low.clone().negate();
-      const facing = new Vector3();
-      const [a, b, c] = [new Vector3(), new Vector3(), new Vector3()];
-      let area = 0;
-      for (let i = 0; i < triangles.length; i += 3) {
-        [a, b, c].forEach((corner, k) => {
-          corner.fromArray(positions, triangles[i + k] * 3);
-          low.min(corner);
-          high.max(corner);
-        });
-        const normal = b.sub(a).cross(c.sub(a));
-        facing.add(normal);
-        area += normal.length();
-      }
-      return {
-        center: low.clone().add(high).multiplyScalar(0.5),
-        radius: Math.max(low.distanceTo(high) / 2, 1e-3),
-        facing: facing.divideScalar(area || 1),
-      };
-    },
+/** Let a material's corners move: each the way its "away" says, all as far as *apart* says. Done
+    by the graphics card, so a machine of millions of triangles comes apart as smoothly as a hinge. */
+function movesApart(material, apart) {
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.apart = apart;
+    shader.vertexShader = `attribute vec3 away;\nuniform float apart;\n${shader.vertexShader
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\ntransformed += away * apart;')}`;
   };
 }

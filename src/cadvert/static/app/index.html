@@ -38,16 +38,23 @@
 
     <button class="start" data-design="part">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>
-      <span><strong>Design a new part</strong>Describe it and AI builds the solid</span>
+      <span><strong>Design a part or assembly</strong>Describe it and AI builds it</span>
     </button>
     <button class="start" data-design="drawing">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM14 7l3 3M4 20h16"/></svg>
-      <span><strong>Make a 2D drawing</strong>Describe it and AI draws a DXF</span>
+      <span><strong>Make a drawing or plans</strong>Describe it and AI draws it</span>
     </button>
 
     <section class="card" id="partCard" hidden>
       <h2 class="label" id="partCardTitle"></h2>
       <dl id="partRows"></dl>
+      <div id="partsBlock" hidden>
+        <div class="parts-head">
+          <h3 class="label" id="partsTitle"></h3>
+          <button class="link" id="partsShowAll" hidden>Show all</button>
+        </div>
+        <ul class="parts" id="parts" aria-labelledby="partsTitle"></ul>
+      </div>
       <div id="featureBlock">
         <h3 class="label" id="featureTitle"></h3>
         <dl id="featureRows"></dl>
@@ -58,12 +65,24 @@
 
   <main id="main">
     <section class="view" id="view" hidden aria-label="Part view">
-      <canvas id="canvas3d" aria-label="3D view of the part"></canvas>
-      <canvas id="canvas2d" aria-label="2D view of the drawing"></canvas>
+      <canvas id="canvas3d" tabindex="0" role="img" aria-label="3D view of the part"></canvas>
+      <canvas id="canvas2d" tabindex="0" role="img" aria-label="2D view of the drawing"></canvas>
       <div class="view-message" id="viewMessage" hidden></div>
       <div class="toolbar">
         <div class="group" id="presets"></div>
+        <label class="group explode" id="explodeBox" title="Pull the parts away from each other" hidden>
+          Explode <input type="range" id="explode" min="0" max="100" value="0">
+        </label>
         <button class="group" id="fitButton" title="Show the whole drawing">Fit</button>
+        <div class="group sheets" id="sheetBox" role="group" aria-label="Sheets" hidden>
+          <button id="sheetPrevious" aria-label="Previous sheet" title="Previous sheet (Page Up)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 6l-6 6 6 6"/></svg>
+          </button>
+          <select id="sheetList" aria-label="Sheet"></select>
+          <button id="sheetNext" aria-label="Next sheet" title="Next sheet (Page Down)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6l6 6-6 6"/></svg>
+          </button>
+        </div>
         <div class="menu">
           <button class="group" id="exportButton" aria-haspopup="menu" aria-expanded="false">Export</button>
           <div class="menu-items" id="exportMenu" role="menu" hidden></div>
@@ -89,6 +108,21 @@
     </form>
   </main>
 </div>
+
+<template id="partRow">
+  <li>
+    <button class="part">
+      <span class="swatch"></span>
+      <span class="part-words"><strong></strong><small></small></span>
+    </button>
+    <button class="icon-button part-only">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+    </button>
+    <button class="icon-button part-hide">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.6"/><path class="slash" d="M4.5 4.5l15 15"/></svg>
+    </button>
+  </li>
+</template>
 
 <div class="busy" id="busy" hidden>
   <div class="busy-box" role="status">
