@@ -66,7 +66,7 @@ CADVERT.exe (windows/app, Rust)
 * **Privacy** — the engine listens on this computer only, and refuses any request that doesn't
   come from its own page, so a web site open in a browser can't reach it. The window can't
   navigate anywhere else; links open in the browser.
-* **Explorer** — the installer adds CADVERT to "Open with" for STEP, IGES, BREP, STL and OBJ files.
+* **Explorer** — the installer adds CADVERT to "Open with" for STEP, IGES, BREP, STL, OBJ and DXF files.
   It doesn't make itself the default: engineers usually have a CAD program set for these.
 * **Updates** — through the Store. For a direct download, Tauri has an updater that needs only a
   signing key we make ourselves and a file on GitHub Releases; it isn't set up yet.

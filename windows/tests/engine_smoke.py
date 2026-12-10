@@ -73,9 +73,15 @@ def main(python: str) -> None:
     events = chat(url, sid, "anthropic", "A gasket")
     assert any(e.get("part", {}).get("drawing") for e in events), events
     assert json.loads(call(url, f"/drawing/{sid}"))["strokes"]
-    assert b"SECTION" in call(url, f"/export/{sid}/dxf")
     assert b"<svg" in call(url, f"/export/{sid}/svg")
+    saved = Path(data) / "gasket ø.dxf"
+    saved.write_bytes(call(url, f"/export/{sid}/dxf"))
     ok("made a 2D drawing")
+
+    drawing = json.loads(call(url, "/convert", upload=saved))
+    assert drawing["drawing"] and drawing["summary"]["features"]["CIRCLE"] == 1, drawing["summary"]
+    assert json.loads(call(url, f"/drawing/{drawing['session_id']}"))["strokes"]
+    ok("opened a DXF")
 
     assert engine.poll() is None, "the engine stopped"
     engine.kill()

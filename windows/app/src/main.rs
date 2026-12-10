@@ -18,7 +18,7 @@ use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
-const FILE_TYPES: [&str; 7] = ["step", "stp", "iges", "igs", "brep", "stl", "obj"];
+const FILE_TYPES: [&str; 8] = ["step", "stp", "iges", "igs", "brep", "stl", "obj", "dxf"];
 
 /// The CAD file Explorer opened the app with, until the page takes it. The page can read no
 /// other file by itself.

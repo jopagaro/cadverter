@@ -96,7 +96,14 @@ class DxfResult:
         return c
 
     # ── LLM-ready text ────────────────────────────────────────────────────────
-    def to_text(self) -> str:
+    def to_text(self, limit: int | None = None) -> str:
+        """The analysis as text. ``limit`` caps each list (layers, dimensions, texts, circles),
+        for a drawing with thousands of them that has to fit in a model's context."""
+        def listed(items: list, line) -> list[str]:
+            shown = items if limit is None else items[:limit]
+            more = len(items) - len(shown)
+            return [line(i) for i in shown] + ([f"  … and {more:,} more, not listed"] if more else [])
+
         lines: list[str] = []
         p = self.source_path
         lines.append(f"DRAWING: {p.stem}")
@@ -145,7 +152,9 @@ class DxfResult:
                 lines.append("")
 
         lines.append(f"[LAYERS — {len(self.layers)}]")
-        lines.append("  " + ", ".join(self.layers) if self.layers else "  (none)")
+        shown = self.layers if limit is None else self.layers[:limit]
+        more = len(self.layers) - len(shown)
+        lines.append("  " + (", ".join(shown) or "(none)") + (f", … and {more:,} more" if more else ""))
         lines.append("")
 
         counts = self.counts
@@ -159,31 +168,40 @@ class DxfResult:
         dims = [e for e in self.entities if e.kind == "DIMENSION"]
         if dims:
             lines.append(f"[DIMENSIONS — {len(dims)}]")
-            for e in dims:
+            def dimension(e: DxfEntity) -> str:
                 m = e.params.get("measurement")
                 txt = e.params.get("text", "")
                 mstr = f"{m:.3f}" if isinstance(m, (int, float)) else "?"
-                lines.append(f"  {mstr} {self.units}" + (f'  "{txt}"' if txt else ""))
+                return f"  {mstr} {self.units}" + (f'  "{txt}"' if txt else "")
+
+            lines += listed(dims, dimension)
             lines.append("")
 
         texts = [e for e in self.entities if e.kind in ("TEXT", "MTEXT")]
         if texts:
             lines.append(f"[TEXT / ANNOTATIONS — {len(texts)}]")
-            for e in texts:
-                content = e.params.get("text", "").strip()
-                if content:
-                    lines.append(f'  [{e.layer}] "{content}"')
+            lines += listed([e for e in texts if e.params.get("text", "").strip()],
+                            lambda e: f'  [{e.layer}] "{e.params["text"].strip()}"')
+            lines.append("")
+
+        labelled = [e for e in self.entities if e.params.get("attributes")]
+        if labelled:
+            lines.append(f"[BLOCKS WITH ENTRIES, such as title blocks — {len(labelled)}]")
+            lines += listed(labelled, lambda e: f"  {e.params['block']}: " + ", ".join(
+                f'{tag} "{text}"' for tag, text in e.params["attributes"].items()))
             lines.append("")
 
         # Notable geometry: circles/arcs (holes, radii) with exact values
         circles = [e for e in self.entities if e.kind in ("CIRCLE", "ARC")]
         if circles:
             lines.append(f"[CIRCLES / ARCS — {len(circles)}]")
-            for e in circles:
+            def circle(e: DxfEntity) -> str:
                 r = e.params.get("radius", 0.0)
                 cx, cy = e.params.get("center", (0.0, 0.0))[:2]
                 tag = "⌀%.3f" % (2 * r) if e.kind == "CIRCLE" else "R%.3f" % r
-                lines.append(f"  {e.kind} {tag} at ({cx:.3f}, {cy:.3f})")
+                return f"  {e.kind} {tag} at ({cx:.3f}, {cy:.3f})"
+
+            lines += listed(circles, circle)
             lines.append("")
 
         return "\n".join(lines).rstrip() + "\n"
@@ -219,24 +237,47 @@ def load_dxf(path: str | Path) -> DxfResult:
 
     Raises IngestError on a missing file or an unreadable/corrupt DXF.
     """
+    return analyze_dxf(read_dxf(path), path)
+
+
+def read_dxf(path: str | Path):
+    """Read a DXF file into an ezdxf document, repairing what can be repaired: files that other
+    programs open without complaint often bend the rules.
+
+    Raises IngestError on a missing file or an unreadable/corrupt DXF.
+    """
     src = Path(path)
     if not src.exists():
         raise IngestError(f"File not found: {src}")
 
     try:
         import ezdxf
-        from ezdxf import bbox
+        from ezdxf import recover
     except ImportError as exc:  # pragma: no cover - dependency guard
         raise IngestError(
             "DXF support needs ezdxf. Install with: pip install cadvert[dxf]"
         ) from exc
 
     try:
-        doc = ezdxf.readfile(str(src))
-    except (IOError, ezdxf.DXFStructureError) as exc:
+        return ezdxf.readfile(str(src))
+    except (ezdxf.DXFError, ValueError):         # ValueError: text in an encoding it doesn't declare
+        pass
+    except IOError as exc:
+        raise IngestError(f"Could not read DXF: {exc}") from exc
+    try:
+        return recover.readfile(str(src))[0]
+    except (IOError, ezdxf.DXFError, ValueError) as exc:
         raise IngestError(f"Could not read DXF: {exc}") from exc
 
+
+def analyze_dxf(doc, path: str | Path) -> DxfResult:
+    """What an ezdxf document read from *path* contains."""
+    from ezdxf import bbox
+
+    src = Path(path)
     units_code = int(doc.header.get("$INSUNITS", 0))
+    if b"$INSUNITS" not in src.read_bytes():
+        units_code = 0          # ezdxf fills in metres when a file has no header at all
     result = DxfResult(
         source_path=src,
         units=_INSUNITS.get(units_code, "unitless"),
@@ -251,6 +292,11 @@ def load_dxf(path: str | Path) -> DxfResult:
         except Exception:
             # Never let one odd entity sink the whole read
             result.entities.append(DxfEntity(kind=e.dxftype(), layer=_layer_of(e)))
+
+    # A file may use layers it never declares. Their names ignore case.
+    declared = {name.lower() for name in result.layers}
+    used = {e.layer.lower(): e.layer for e in result.entities}
+    result.layers = sorted(result.layers + [name for key, name in used.items() if key not in declared])
 
     # Overall drawing extents
     try:
@@ -377,6 +423,9 @@ def _read_entity(e) -> DxfEntity:
         p["block"] = e.dxf.name
         ip = e.dxf.insert
         p["at"] = (ip.x, ip.y)
+        filled_in = {a.dxf.tag: a.dxf.text for a in e.attribs if a.dxf.text.strip()}
+        if filled_in:
+            p["attributes"] = filled_in      # a title block's entries, a door's number, …
 
     return DxfEntity(kind=kind, layer=layer, params=p)
 

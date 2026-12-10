@@ -13,11 +13,15 @@ const PROVIDERS = {
   openai: { name: 'OpenAI', placeholder: 'sk-…', hint: 'Get a key at platform.openai.com, under API keys.' },
   anthropic: { name: 'Claude', placeholder: 'sk-ant-…', hint: 'Get a key at console.anthropic.com, under API keys.' },
 };
-const FILE_TYPES = ['step', 'stp', 'iges', 'igs', 'brep', 'stl', 'obj'];
+const FILE_TYPES = ['step', 'stp', 'iges', 'igs', 'brep', 'stl', 'obj', 'dxf'];
 
 const QUESTIONS = [
   'What are the hole diameters?', 'What is the overall bounding box?', 'List all detected features',
   'Is this part machinable from one side?', 'What is the thinnest wall?',
+];
+const DRAWING_QUESTIONS = [
+  'What does this drawing show?', 'What is the overall size?', 'List the dimensions',
+  'What are the hole diameters?', 'What does the text say?',
 ];
 const DESIGNS = {
   part: {
@@ -197,6 +201,8 @@ function fill(list, rows) {
     }));
 }
 
+const count = (n, one, many) => `${(n ?? 0).toLocaleString()} ${n === 1 ? one : many}`;
+
 const readable = (name) => {
   const words = name.toLowerCase().replaceAll('_', ' ');
   return words[0].toUpperCase() + words.slice(1);
@@ -241,15 +247,17 @@ async function openFile(file) {
   const ticker = setInterval(tick, 1000);
   try {
     startSession(await engine.convert(file));
-    const s = state.session.summary;
-    note(file.name, state.session.is_mesh ? ' is a mesh. Ask about its shape and size.'
-      : ` is open: ${s.faces ?? 0} faces, ${s.edges ?? 0} edges.`);
-    chips(QUESTIONS);
+    const { summary: s, drawing, is_mesh: mesh } = state.session;
+    note(file.name, mesh ? ' is a mesh. Ask about its shape and size.'
+      : drawing ? ` is open: ${count(s.entities, 'entity', 'entities')}, ${count(s.layers, 'layer', 'layers')}.`
+        : ` is open: ${s.faces ?? 0} faces, ${s.edges ?? 0} edges.`);
+    chips(drawing ? DRAWING_QUESTIONS : QUESTIONS);
     showPart();
     $('input').focus();
   } catch (error) {
-    // 422 carries the CAD kernel's own words for a file it can't read, or a timeout.
-    const unreadable = error.code === 422 && !error.message.includes('timed out');
+    // 422 carries the CAD kernel's own words for a file it can't read, or a timeout. What it
+    // says about a drawing is written for people.
+    const unreadable = error.code === 422 && type !== 'dxf' && !error.message.includes('timed out');
     toast(unreadable ? `Couldn’t read ${file.name}. It may be damaged, or not really a .${type} file.` : error.message);
   } finally {
     clearInterval(ticker);
@@ -439,7 +447,7 @@ function setComposer() {
   const s = state.session, streaming = Boolean(state.stream);
   $('input').disabled = !s;
   $('input').placeholder = !s ? 'Open a file or start a design first'
-    : !s.design ? 'Ask about this part…'
+    : !s.design ? `Ask about this ${s.drawing ? 'drawing' : 'part'}…`
       : s.version > 0 ? 'Ask for a change…' : DESIGNS[s.drawing ? 'drawing' : 'part'].prompt;
   $('send').textContent = streaming ? 'Stop' : 'Send';
   $('send').disabled = !s;

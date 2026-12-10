@@ -77,6 +77,14 @@ def main(app: str, pictures: Path) -> None:
     print("All good.")
 
 
+# A plate with a hole, in the oldest DXF still about.
+DXF = "\n".join(["0", "SECTION", "2", "ENTITIES",
+                 *(value for x1, y1, x2, y2 in ((0, 0, 100, 0), (100, 0, 100, 60), (100, 60, 0, 60), (0, 60, 0, 0))
+                   for value in ("0", "LINE", "8", "OUTLINE", "10", str(x1), "20", str(y1), "11", str(x2), "21", str(y2))),
+                 "0", "CIRCLE", "8", "HOLES", "10", "50", "20", "30", "40", "8",
+                 "0", "ENDSEC", "0", "EOF", ""]).encode()
+
+
 def use(page: Page, pictures: Path, export=None) -> None:
     """The main flows, starting from an open part."""
     expect(page.locator("#viewSize")).to_have_text("60 × 40 × 20 mm", timeout=30_000)
@@ -116,6 +124,13 @@ def use(page: Page, pictures: Path, export=None) -> None:
     expect(page.locator("#viewSize")).to_contain_text("120 ×")
     picture(page, pictures, "5-drawing")
     ok("made a 2D drawing")
+
+    page.set_input_files("#fileInput", {"name": "bracket.dxf", "mimeType": "image/vnd.dxf", "buffer": DXF})
+    expect(page.locator("#chat")).to_contain_text("bracket.dxf is open: 5 entities, 3 layers.", timeout=30_000)
+    expect(page.locator("#viewSize")).to_have_text("100 × 60 units")
+    ask(page, "What are the hole diameters?")
+    picture(page, pictures, "6-dxf")
+    ok("opened a DXF and asked about it")
 
 
 def ask(page: Page, text: str) -> None:

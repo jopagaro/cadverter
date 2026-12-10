@@ -19,6 +19,7 @@
   !insertmacro ${ACTION} "brep"
   !insertmacro ${ACTION} "stl"
   !insertmacro ${ACTION} "obj"
+  !insertmacro ${ACTION} "dxf"
 !macroend
 
 !macro CadvertRefreshExplorer

@@ -931,6 +931,9 @@ def drawing_preview(doc) -> dict:
     ``strokes`` are polylines grouped by colour and lineweight (mm); ``fills`` are filled
     regions, each a list of rings filled even-odd. Colour #ffffff is the drawing's foreground
     (AutoCAD's white/black), which a viewer shows in its own text colour.
+
+    An image in the drawing is shown as its frame. Its file is never opened: a DXF from someone
+    else can name any path, and on Windows opening one on another machine signs in to it.
     """
     from ezdxf.addons.drawing import Frontend, RenderContext, config
     from ezdxf.addons.drawing.recorder import (FilledPathsRecord, PathRecord, PointsRecord,
@@ -939,7 +942,8 @@ def drawing_preview(doc) -> dict:
     msp = doc.modelspace()
     recorder = Recorder()
     cfg = config.Configuration(background_policy=config.BackgroundPolicy.BLACK,
-                               lineweight_policy=config.LineweightPolicy.ABSOLUTE)
+                               lineweight_policy=config.LineweightPolicy.ABSOLUTE,
+                               image_policy=config.ImagePolicy.RECT)
     Frontend(RenderContext(doc), recorder, config=cfg).draw_layout(msp, finalize=True)
     player = recorder.player()
     box = player.bbox()
@@ -1009,7 +1013,8 @@ def drawing_svg(doc, paper: tuple[float, float] | None = None) -> str:
     msp = doc.modelspace()
     backend = svg.SVGBackend()
     cfg = config.Configuration(background_policy=config.BackgroundPolicy.WHITE,
-                               lineweight_policy=config.LineweightPolicy.ABSOLUTE)
+                               lineweight_policy=config.LineweightPolicy.ABSOLUTE,
+                               image_policy=config.ImagePolicy.RECT)
     Frontend(RenderContext(doc), backend, config=cfg).draw_layout(msp, finalize=True)
     if paper:
         page = layout.Page(paper[0], paper[1], layout.Units.mm)

@@ -4,6 +4,7 @@ Endpoints:
   GET  /                        → UI (index.html)
   GET  /app/                    → the desktop client: 3D view, part design, 2D drawings (static/app)
   POST /convert                 → upload CAD file, run full pipeline, return Tier 0 + images
+                                  (a DXF opens as a 2D drawing)
   POST /design                  → start a design session: the model builds a part (or, with
                                   {"kind": "drawing"}, draws a 2D drawing) from a recipe
   GET  /drawing/{session_id}    → a drawing session's drawing as lines and fills, for a 2D view
@@ -849,6 +850,27 @@ def _drawing_prompt(session: dict, rich: bool = False) -> str:
     )
 
 
+def _opened_drawing_prompt(tier0: str, rich: bool = False) -> str:
+    """The system prompt for a DXF the user opened: answer questions about it."""
+    return (
+        "You are an expert at reading engineering and architectural drawings. The user has opened a "
+        "drawing (a DXF file) in CADVERT and sees it in a 2D view. What CADVERT read from it is below: "
+        "its extents, layers, how many entities of each kind, every dimension, text and title-block "
+        "entry, and each circle and arc with its exact size and position.\n\n"
+        "RULES:\n"
+        "- Answer from what is below, with its exact numbers. Never estimate a size. If the answer "
+        "isn't there (shapes made of plain lines, or items marked \"not listed\"), say so.\n"
+        "- A dimension's number is measured from the geometry; text in quotes after it is what the "
+        "drawing shows instead.\n"
+        "- If UNITS is unitless, the file doesn't say what its numbers are in: say so when it matters.\n"
+        "- You can't change an opened drawing. The user can describe a new one with "
+        "\"Make a 2D drawing\".\n\n"
+        + _ANSWER_STYLE
+        + (_RICH_FORMATTING if rich else "")
+        + f"\n<DRAWING>\n{tier0}\n</DRAWING>"
+    )
+
+
 def _design_prompt(session: dict, rich: bool = False, viewer: bool = False) -> str:
     """The system prompt for a design session: make the part the user describes."""
     if session.get("drawing"):
@@ -947,7 +969,8 @@ async def convert(
     request: Request,
     file: UploadFile = File(...),
 ):
-    """Upload a CAD file and run the full CADVERT pipeline."""
+    """Upload a CAD file and run the full CADVERT pipeline, or open a DXF as a drawing: the
+    response then says ``"drawing": true`` and ``GET /drawing/{session_id}`` shows it."""
     session_id = str(uuid.uuid4())
     session_dir = UPLOAD_DIR / session_id
     session_dir.mkdir(parents=True)
@@ -961,11 +984,9 @@ async def convert(
     input_path.write_bytes(content)
 
     loop = asyncio.get_event_loop()
+    work = (_open_drawing, input_path, file.filename) if suffix == ".dxf" else (_run_pipeline, input_path, session_dir, RENDER_VIEWS)
     try:
-        result = await asyncio.wait_for(
-            loop.run_in_executor(_executor, _run_pipeline, input_path, session_dir, RENDER_VIEWS),
-            timeout=600,
-        )
+        result = await asyncio.wait_for(loop.run_in_executor(_executor, *work), timeout=600)
     except asyncio.TimeoutError:
         shutil.rmtree(session_dir, ignore_errors=True)
         raise HTTPException(status_code=422, detail="Processing timed out after 10 minutes.")
@@ -995,6 +1016,7 @@ async def convert(
         "filename":   file.filename,
         "units":      result["units"],
         "summary":    result["summary"],
+        "drawing":    bool(result.get("drawing")),
     })
 
 
@@ -1177,10 +1199,13 @@ async def chat(
 
     session["message_count"] = session.get("message_count", 0) + 1
     tier0      = session.get("tier0") or session.get("hsd", "")
-    use_tools  = not session.get("is_mesh", False)
+    opened_drawing = session.get("drawing") and not session.get("design")
+    use_tools  = not session.get("is_mesh", False) and not opened_drawing
     viewer     = use_tools and bool(body.get("viewer"))
     if session.get("design"):
         system_msg = _design_prompt(session, rich=bool(body.get("rich")), viewer=viewer)
+    elif opened_drawing:
+        system_msg = _opened_drawing_prompt(tier0, rich=bool(body.get("rich")))
     else:
         system_msg = _system_prompt(tier0, rich=bool(body.get("rich")), viewer=viewer)
 
@@ -1685,7 +1710,8 @@ def _execute_tool(session: dict, tool_name: str, args: dict) -> dict:
     assembly     = session.get("assembly")
 
     if session.get("drawing") and tool_name in TOOL_NAMES | {SHOW_TOOL_NAME, BUILD_TOOL_NAME}:
-        return {"error": "This is a 2D drawing; the part tools don't apply — use make_drawing."}
+        return {"error": "This is a 2D drawing; the part tools don't apply"
+                         + (" — use make_drawing." if session.get("design") else ".")}
     if graph is None and tool_name in TOOL_NAMES | {SHOW_TOOL_NAME} and session.get("design"):
         return {"error": "No part has been built yet — call build_part first."}
     try:
@@ -2326,6 +2352,45 @@ def _compact_geom(g: dict) -> str:
 
 
 # ── Pipeline runner ───────────────────────────────────────────────────────────
+
+# How many of each thing (dimensions, texts, circles) of an opened drawing the model is told about.
+DRAWING_LIST_LIMIT = 300
+
+
+def _open_drawing(input_path: Path, name: str) -> dict:
+    """The session for a DXF the user opened: shown and saved like a drawing made here, and
+    the model answers questions about it."""
+    from .draw import drawing_preview
+    from .dxf import analyze_dxf, read_dxf
+    from .ingest import IngestError
+
+    try:
+        doc = read_dxf(input_path)
+    except IngestError:
+        raise ValueError("This DXF can't be read. It may be damaged, or not really a DXF file.")
+    analysis = analyze_dxf(doc, input_path)
+    analysis.source_path = Path(name)
+    preview = drawing_preview(doc)
+    if not preview["strokes"] and not preview["fills"]:
+        raise ValueError("This DXF has nothing to show in 2D. If it holds a 3D solid, export it as STEP instead.")
+    # The file's own word on units: a view of numbers without any shouldn't call them mm.
+    preview["units"] = {"unitless": "units", "inch": "in", "feet": "ft"}.get(analysis.units, analysis.units)
+    return {
+        "drawing":     True,
+        "hsd":         analysis.to_text(),
+        "tier0":       analysis.to_text(limit=DRAWING_LIST_LIMIT),
+        "format":      "DXF",
+        "is_mesh":     False,
+        "units":       analysis.units,
+        "summary":     {"format": "DXF", "units": analysis.units, "is_mesh": False,
+                        "entities": len(analysis.entities),
+                        "layers": len([name for name in analysis.layers if name != "Defpoints"]),
+                        "features": analysis.counts},
+        "dxf_path":    str(input_path),
+        "drawing_doc": doc,
+        "preview":     preview,
+    }
+
 
 def _run_pipeline(input_path: Path, session_dir: Path, render: bool = True) -> dict:
     from .ingest import load_step, IngestError
