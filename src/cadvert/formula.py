@@ -22,27 +22,45 @@ from __future__ import annotations
 
 import ast
 import math
+from functools import lru_cache
+from keyword import iskeyword
+from unicodedata import normalize
 
 MAX_REPEAT = 500           # values one repeat may run through, over all its counters
 MAX_FORMULA = 500          # characters
 MAX_PARAMS = 200
+MAX_WORK = 20_000          # formulas one step may need worked out, over all its repeats
+
+
+def _unit(a: float) -> float:
+    """A sine or cosine that rounding has pushed a hair past 1, put back."""
+    return max(-1.0, min(1.0, a)) if abs(a) < 1 + 1e-9 else a
+
+
+def _power(a: float, b: float) -> float:
+    if a < 0 and b != math.floor(b):
+        raise FormulaError(f"{a:g} can't be raised to the power {b:g}: a negative number only takes whole powers")
+    return a ** b
+
 
 _FUNCTIONS = {
     # Angles are degrees, like every other angle in a recipe.
     "sin": lambda a: math.sin(math.radians(a)),
     "cos": lambda a: math.cos(math.radians(a)),
     "tan": lambda a: math.tan(math.radians(a)),
-    "asin": lambda a: math.degrees(math.asin(a)),
-    "acos": lambda a: math.degrees(math.acos(a)),
+    "asin": lambda a: math.degrees(math.asin(_unit(a))),
+    "acos": lambda a: math.degrees(math.acos(_unit(a))),
     "atan": lambda a: math.degrees(math.atan(a)),
     "atan2": lambda y, x: math.degrees(math.atan2(y, x)),
-    "sqrt": math.sqrt, "abs": abs, "min": min, "max": max, "exp": math.exp, "log": math.log,
-    "floor": math.floor, "ceil": math.ceil, "round": round, "hypot": math.hypot,
+    "sqrt": lambda a: math.sqrt(0.0 if -1e-9 < a < 0 else a),
+    "abs": abs, "min": lambda a, *b: min(a, *b, a), "max": lambda a, *b: max(a, *b, a),
+    "exp": math.exp, "log": math.log, "floor": math.floor, "ceil": math.ceil, "hypot": math.hypot,
+    "round": lambda a, digits=0.0: round(a, int(digits)),
 }
 _CONSTANTS = {"pi": math.pi}
 _BINARY = {
     ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
-    ast.Div: lambda a, b: a / b, ast.Mod: lambda a, b: a % b, ast.Pow: lambda a, b: a ** b,
+    ast.Div: lambda a, b: a / b, ast.Mod: lambda a, b: a % b, ast.Pow: _power,
     ast.FloorDiv: lambda a, b: a // b,
 }
 _COMPARE = {
@@ -65,11 +83,11 @@ def evaluate(text: str, names: dict) -> float:
     if len(source) > MAX_FORMULA:
         raise FormulaError(f"a formula can be at most {MAX_FORMULA} characters")
     try:
-        tree = ast.parse(source.replace("^", "**"), mode="eval")
+        tree = _parsed(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         raise FormulaError(f"can't read the formula \"={source}\"") from None
     try:
-        value = float(_value(tree.body, names))
+        value = _value(tree, names)
     except FormulaError as exc:
         raise FormulaError(f"\"={source}\": {exc}") from None
     except ZeroDivisionError:
@@ -81,89 +99,163 @@ def evaluate(text: str, names: dict) -> float:
     return value
 
 
-def _value(node, names: dict):
+@lru_cache(maxsize=2000)
+def _parsed(source: str):
+    return ast.parse(source.replace("^", "**"), mode="eval").body
+
+
+def _value(node, names: dict) -> float:
+    """What a piece of a formula comes to: always a float, as floats overflow where Python's whole
+    numbers would go on growing until the machine gave up (``9^9^9^9``)."""
     if isinstance(node, ast.Constant):
         if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
             raise FormulaError("only numbers are allowed")
-        return float(node.value)            # floats overflow; whole numbers would grow for ever
+        return float(node.value)
     if isinstance(node, ast.Name):
         if node.id in names:
-            return names[node.id]
+            if isinstance(names[node.id], str):
+                raise FormulaError(f"{node.id} is the text {names[node.id]!r}, which can only stand by itself; "
+                                   f"a formula starts with \"=\"")
+            return float(names[node.id])
         if node.id in _CONSTANTS:
             return _CONSTANTS[node.id]
         known = ", ".join(sorted(names)) or "none are defined"
         raise FormulaError(f"unknown name {node.id!r} (names: {known})")
     if isinstance(node, ast.BinOp) and type(node.op) in _BINARY:
-        return _BINARY[type(node.op)](_value(node.left, names), _value(node.right, names))
-    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return float(_BINARY[type(node.op)](_value(node.left, names), _value(node.right, names)))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd, ast.Not)):
         v = _value(node.operand, names)
-        return -v if isinstance(node.op, ast.USub) else v
+        return -v if isinstance(node.op, ast.USub) else float(not v) if isinstance(node.op, ast.Not) else v
     if isinstance(node, ast.IfExp):
         return _value(node.body if _value(node.test, names) else node.orelse, names)
-    if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in _COMPARE:
-        return _COMPARE[type(node.ops[0])](_value(node.left, names), _value(node.comparators[0], names))
+    if isinstance(node, ast.BoolOp):
+        both = all if isinstance(node.op, ast.And) else any
+        return float(both(_value(v, names) for v in node.values))
+    if isinstance(node, ast.Compare) and all(type(op) in _COMPARE for op in node.ops):
+        values = [_value(v, names) for v in (node.left, *node.comparators)]
+        return float(all(_COMPARE[type(op)](a, b) for op, a, b in zip(node.ops, values, values[1:])))
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
         fn = _FUNCTIONS.get(node.func.id)
         if fn is None:
             raise FormulaError(f"unknown function {node.func.id!r}; use {', '.join(sorted(_FUNCTIONS))}")
-        return fn(*[_value(a, names) for a in node.args])
+        given = [_value(a, names) for a in node.args]
+        try:
+            return float(fn(*given))
+        except TypeError:
+            raise FormulaError(f"{node.func.id}() can't take {len(given)} values") from None
+        except (ValueError, OverflowError):
+            raise FormulaError(f"{node.func.id}({', '.join(f'{v:g}' for v in given)}) has no value") from None
     raise FormulaError("use numbers, names, + - * / % ^, comparisons, a if b else c, and functions "
                        f"such as {', '.join(sorted(_FUNCTIONS)[:6])}")
 
 
 def read_params(raw, known: dict | None = None) -> dict:
-    """A recipe's ``params``, each worked out from the ones before it (and from *known*)."""
+    """A recipe's ``params``, each worked out from the ones before it (and from *known*).
+
+    Text that isn't a formula stays as it is, so that ``{"screw": "M5"}`` can be a hole's
+    ``"thread": "=screw"``."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        raise FormulaError("\"params\" must be an object of names and numbers, e.g. {\"w\": 80}")
+        raise FormulaError("\"params\" must be an object of names and sizes, e.g. {\"w\": 80}")
     if len(raw) > MAX_PARAMS:
         raise FormulaError(f"\"params\" can have at most {MAX_PARAMS} names")
     names: dict = {}
     for key, v in raw.items():
-        if not isinstance(key, str) or not key.isidentifier() or key in _FUNCTIONS or key in _CONSTANTS:
-            raise FormulaError(f"{key!r} can't be a parameter name")
+        name = _checked_name(key, "a parameter name")
         if isinstance(v, str):
-            names[key] = evaluate(v, {**(known or {}), **names})
-        elif isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
-            names[key] = v
+            names[name] = _text_or_value(v, {**(known or {}), **names})
+        elif isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e300:
+            names[name] = v
         else:
             raise FormulaError(f"parameter {key!r} must be a number or a formula such as \"=w/2\"")
     return names
 
 
+def _text_or_value(text: str, names: dict):
+    if text.lstrip().startswith("="):
+        return _worked_out(text, names)
+    try:
+        value = float(text)
+    except ValueError:
+        if not text.strip() or len(text) > MAX_FORMULA:
+            raise FormulaError("a parameter's text can't be empty or very long") from None
+        return text.strip()
+    if not math.isfinite(value):
+        raise FormulaError(f"{text.strip()!r} is not a size")
+    return value
+
+
+def _worked_out(text: str, names: dict):
+    """A formula's value; the name of a parameter that is text gives that text."""
+    alone = normalize("NFKC", text.strip().lstrip("=").strip())
+    return names[alone] if isinstance(names.get(alone), str) else evaluate(text, names)
+
+
+def _checked_name(key, what: str) -> str:
+    """*key* as a formula would spell it, if a formula could use it at all."""
+    name = normalize("NFKC", key) if isinstance(key, str) else ""
+    if not name.isidentifier() or iskeyword(name) or name in _FUNCTIONS or name in _CONSTANTS:
+        raise FormulaError(f"{key!r} can't be {what}: use letters, digits and _, and not a word formulas "
+                           f"already use")
+    return name
+
+
 def instances(step: dict, names: dict) -> list[dict]:
     """A step with its formulas worked out: one copy, or one per value of its ``repeat``."""
-    repeat = step.get("repeat")
-    if repeat is None:
-        return [resolve(step, names)]
-    body = {k: v for k, v in step.items() if k != "repeat"}
-    return [resolve(body, n) for n in _counters(repeat, names)]
+    work = _Work()
+    try:
+        repeat = step.get("repeat")
+        if repeat is None:
+            return [resolve(step, names, work=work)]
+        body = {k: v for k, v in step.items() if k != "repeat"}
+        return [resolve(body, n, work=work) for n in _counters(repeat, names)]
+    except RecursionError:
+        raise FormulaError("the lists in it are nested too deeply") from None
 
 
-def resolve(value, names: dict, key: str | None = None):
+class _Work:
+    """How many formulas a step has needed so far. Repeats inside repeats multiply, and it is
+    better to say so than to leave someone waiting."""
+
+    def __init__(self):
+        self.done = 0
+
+    def add(self) -> None:
+        self.done += 1
+        if self.done > MAX_WORK:
+            raise FormulaError(f"its repeats need more than {MAX_WORK:,} formulas worked out; use fewer "
+                               f"points or fewer copies")
+
+
+def resolve(value, names: dict, key: str | None = None, work: _Work | None = None):
     """*value* with every formula in it replaced by its number."""
+    work = work or _Work()
     if isinstance(value, str):
         if key not in _PLAIN and value.lstrip().startswith("="):
-            return _tidy(evaluate(value, names))
+            work.add()
+            value = _worked_out(value, names)
+            return value if isinstance(value, str) else _tidy(value)
         return value
     if isinstance(value, dict):
-        return {k: resolve(v, names, k) for k, v in value.items()}
+        return {k: resolve(v, names, k, work) for k, v in value.items()}
     if isinstance(value, list):
         out = []
         for item in value:
             if isinstance(item, dict) and "repeat" in item and "point" in item:
                 if set(item) != {"repeat", "point"}:
                     raise FormulaError("a run of points is {\"repeat\": {\"k\": 40}, \"point\": [\"=…\", \"=…\"]}")
-                out += [resolve(item["point"], n) for n in _counters(item["repeat"], names)]
+                out += [resolve(item["point"], n, None, work) for n in _counters(item["repeat"], names)]
             else:
-                out.append(resolve(item, names, key))
+                out.append(resolve(item, names, key, work))
         return out
     return value
 
 
 def _tidy(v: float):
     """A whole number as an int, so a formula can be a count; float noise around one removed."""
+    if abs(v) > 1e15:
+        return v
     nearest = round(v)
     return nearest if abs(v - nearest) < 1e-9 * max(1.0, abs(v)) else v
 
@@ -175,17 +267,16 @@ def _counters(repeat, names: dict) -> list[dict]:
                            "or {\"i\": [1, 6]} for i = 1…6")
     runs = [dict(names)]
     for key, span in repeat.items():
-        if not isinstance(key, str) or not key.isidentifier() or key in _FUNCTIONS:
-            raise FormulaError(f"{key!r} can't be a counter's name")
+        name = _checked_name(key, "a counter's name")
         span = resolve(span, names)
         if isinstance(span, int) and not isinstance(span, bool):
-            values = range(span)
+            first, last = 0, span - 1
         elif (isinstance(span, list) and len(span) == 2
               and all(isinstance(v, int) and not isinstance(v, bool) for v in span)):
-            values = range(span[0], span[1] + 1)
+            first, last = span
         else:
             raise FormulaError(f"\"repeat\" counter {key!r} must be a whole number or [first, last]")
-        if not 1 <= len(values) * len(runs) <= MAX_REPEAT:
+        if not 1 <= (last - first + 1) * len(runs) <= MAX_REPEAT:
             raise FormulaError(f"a \"repeat\" must run between 1 and {MAX_REPEAT} times")
-        runs = [{**n, key: v} for n in runs for v in values]
+        runs = [{**n, name: v} for n in runs for v in range(first, last + 1)]
     return runs

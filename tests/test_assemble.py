@@ -491,13 +491,52 @@ def test_parts_that_run_into_each_other():
                     "Move one of them, or make room for it.")
     _, built = _put({"part": "screw", "at": [10, 15, 20]})
     [said] = built.warnings
-    assert "Give Block a hole for it there" in said and "5 mm tapped" in said
+    assert "give Block a hole for it" in said and "more than 6 mm" in said and '"thread": "M6"' in said
     # Too small a hole, or too shallow a one.
     thick = {"steps": [{"op": "box", "size": [30, 30, 30]}, {"op": "hole", "id": "h", "diameter": 4, "at": [0, 0, 30]},
                        {"op": "hole", "id": "short", "diameter": 5, "depth": 10, "at": [10, 0, 30]}]}
     for hole in ("h", "short"):
         _, built = _put({"part": "screw", "to": f"thick.{hole}"}, {"thick": thick}, {"part": "thick"})
         assert any("run into each other" in w for w in built.warnings), hole
+
+
+@pytest.mark.parametrize("hole, fine", [
+    ({"diameter": 4.5}, False), ({"diameter": 4.9}, False), ({"thread": "M4"}, False),
+    ({"diameter": 5}, True), ({"diameter": 5.5}, True), ({"diameter": 4.2}, True), ({"thread": "M5"}, True),
+])
+def test_a_screw_needs_a_hole_that_is_tapped_for_it_or_lets_it_past(hole, fine):
+    built = build_assembly({
+        "params": {"screw": "M5"},
+        "parts": {"lid": {"steps": [{"op": "box", "size": [30, 30, 6]}, {"op": "hole", "id": "h", "at": [0, 0, 6], **hole}]},
+                  "screw": {"standard": "socket_head_screw", "size": "=screw", "length": 6}},
+        "place": [{"part": "lid"}, {"part": "screw", "to": "lid.h"}]})
+    assert (built.warnings == []) == fine
+    assert fine or "Lid and Socket head screw M5x6 run into each other" in built.warnings[0]
+
+
+def test_a_point_of_a_part_inside_a_sub_assembly():
+    leaf = {"steps": [{"op": "box", "size": [30, 20, 2]},
+                      {"op": "hole", "id": "holes", "diameter": 3.4, "at": [[-10, 0, 2], [10, 0, 2]]}]}
+    parts = {"leaf": leaf, "screw": {"standard": "socket_head_screw", "size": "M3", "length": 8},
+             "plate": {"steps": [{"op": "box", "size": [60, 60, 10]}]},
+             "hinge": {"place": [{"part": "leaf"}, {"part": "leaf", "id": "other", "at": [0, 20, 0]}]}}
+
+    def where(to, **more):
+        built = build_assembly({"parts": parts, "place": [
+            {"part": "plate"}, {"part": "hinge", "to": "plate.top"}, {"part": "screw", "to": to, **more}]})
+        return [c["at"] for c in built.components if c["name"].startswith("Socket")]
+
+    assert where("hinge.leaf.1.holes") == [[-10, 0, 12], [10, 0, 12]]
+    assert where("hinge.other.holes") == [[-10, 20, 12], [10, 20, 12]]
+    assert where("hinge.other.holes.2") == [[10, 20, 12]]
+    assert len(where("hinge.leaf.holes")) == 4
+    # … and the sub-assembly put by one of its own parts' points.
+    built = build_assembly({"parts": parts, "place": [
+        {"part": "plate"}, {"part": "hinge", "to": "plate.top", "from": "other.bottom"}]})
+    assert [c["at"] for c in built.components if c["name"] == "Leaf"] == [[0, -20, 10], [0, 0, 10]]
+    with pytest.raises(RecipeError, match=r"there are 2 of those.*leaf\.1\.bottom"):
+        build_assembly({"parts": parts, "place": [
+            {"part": "plate"}, {"part": "hinge", "to": "plate.top", "from": "leaf.bottom"}]})
 
 
 def test_a_clash_repeated_is_said_once():

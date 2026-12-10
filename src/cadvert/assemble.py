@@ -100,6 +100,7 @@ class _Part:
     pitch: float = 0.0
     plain: object = None          # the shape without modelled threads, for measuring and the checks
     screws: list[tuple[float, float]] = field(default_factory=list)  # its outside threads: (radius, depth)
+    nuts: list[float] = field(default_factory=list)                  # radii of the bores a step threads
     remake: object = None         # makes the shape with its threads the other hand
     cache: dict = field(default_factory=dict)
 
@@ -309,7 +310,7 @@ class _Shop:
         part.holes = _hole_steps(recipe, self.names)
         if any(s.get("op") in _THREADED or s.get("thread") is not None for s in recipe["steps"]):
             part.plain = build_part(_without_threads(recipe), names=self.names).shape
-            part.screws = _outside_threads(part, recipe, self.names)
+            part.screws, part.nuts = _threads_of(part, recipe, self.names)
             part.remake = lambda: build_part(_other_hand(recipe), names=self.names).shape
 
     def _fetch(self, part: _Part, spec: dict, raw: dict) -> None:
@@ -439,6 +440,7 @@ def _spots(part: _Part, name: str, which: str) -> list[_Spot] | None:
 
 def _point_names(part: _Part) -> str:
     own = [f"{n} ({len(p)})" if len(p) > 1 else n for n, p in {**part.points, **part.holes}.items()]
+    own += [f"{n}.…" for n in dict.fromkeys(c.id or c.part.key for c in part.children)]
     return ", ".join([*own, *_SIDES, "center", "origin"])
 
 
@@ -494,13 +496,14 @@ def _hole_radius(s: dict, scale: float) -> float:
     return _radius(s) * scale
 
 
-def _outside_threads(part: _Part, recipe: dict, names: dict) -> list[tuple[float, float]]:
-    """The radius and depth, in millimetres, of every thread a part recipe puts on the outside."""
+def _threads_of(part: _Part, recipe: dict, names: dict) -> tuple[list[tuple[float, float]], list[float]]:
+    """The radius and depth, in millimetres, of every thread a part recipe puts on the outside, and
+    the radius of every bore it cuts one in."""
     from .formula import instances, read_params
     from .threads import _tubes, thread_size
     names = {**names, **read_params(recipe.get("params"), names)}
     scale = _MM[recipe["units"]]
-    out = []
+    out, inside = [], []
     for step in recipe["steps"]:
         if step.get("op") not in _THREADED or step.get("mode", "add") != "add":
             continue
@@ -517,9 +520,11 @@ def _outside_threads(part: _Part, recipe: dict, names: dict) -> list[tuple[float
                 return math.hypot(out_by, max(0.0, -along, along - tube.length))
 
             face = min(_tubes(part.plain), key=away, default=None)     # the round face it was cut on
-            if face is not None and not face.inside:
+            if face is not None and face.inside:
+                inside.append(face.radius)
+            elif face is not None:
                 out.append((face.radius, _BITE * pitch))
-    return out
+    return out, inside
 
 
 def _without_threads(recipe: dict) -> dict:
@@ -682,7 +687,7 @@ def _surface(part: _Part) -> list[tuple[np.ndarray, np.ndarray]]:
     BRepMesh_IncrementalMesh(copy, max(float(np.linalg.norm(hi - lo)) * 0.002, 1e-3), False, 0.4, True)
     out, it = [], TopExp_Explorer(copy, TopAbs_FACE)
     while it.More():
-        out.append(_face_triangles(TopoDS.Face_s(it.Current()), False))
+        out.append(_face_triangles(TopoDS.Face_s(it.Current()), False)[:2])
         it.Next()
     return out
 
@@ -832,6 +837,13 @@ class _Layout:
         pieces = _split(name)
         if pieces[0] == part.key and len(pieces) > 1:
             pieces = pieces[1:]
+        inside = _opened(_Copy(part, np.eye(4), np.eye(4)), pieces)
+        if inside[0][0].part is not part:
+            if len(inside) > 1:
+                raise RecipeError(f"{name!r}: there are {len(inside)} of those in {part.key!r}; say which, e.g. "
+                                  f"\"{pieces[0]}.1.{'.'.join(pieces[1:])}\"")
+            [(c, inner)] = inside
+            return [[_moved(s, c.frame) for s in spots] for spots in self._from(c.part, ".".join(inner))]
         if pieces[0] in part.holes and not {"entry", "far", "bottom", "middle"} & set(pieces):
             ends = ["far", "entry"] if all(_hole_spot(part, h, "far") for h in part.holes[pieces[0]]) else ["entry"]
             return [_find(part, [*pieces, end], name) for end in ends]
@@ -869,11 +881,32 @@ class _Layout:
         if rest and rest[0].isdigit():
             copies = _nth(copies, rest.pop(0), f"cop{'y' if len(copies) == 1 else 'ies'} of {name!r}")
         out = []
-        for c in copies:
-            spots = _find(c.part, rest, ref) if rest else [_Spot(np.zeros(3), _Z, frame=True)]
-            turn, shift = c.frame[:3, :3], c.frame[:3, 3]
-            out += [(c, replace(s, at=turn @ s.at + shift, axis=turn @ s.axis), ref) for s in spots]
+        for whole in copies:
+            for c, inner in _opened(whole, rest):
+                spots = _find(c.part, inner, ref) if inner else [_Spot(np.zeros(3), _Z, frame=True)]
+                out += [(c, _moved(s, c.frame), ref) for s in spots]
         return out
+
+
+def _opened(whole: _Copy, pieces: list[str]) -> list[tuple[_Copy, list[str]]]:
+    """Follows a name into a sub-assembly: ``leaf.holes`` of a hinge is ``holes`` of the leaf in it,
+    which comes back as a copy placed where it is, with what is left of the name."""
+    part = whole.part
+    if not part.children or len(pieces) < 2 or pieces[0] in part.points:
+        return [(whole, pieces)]
+    found = ([c for c in part.children if c.id == pieces[0]]
+             or [c for c in part.children if c.part.key == pieces[0]])
+    rest = pieces[1:]
+    if not found:
+        return [(whole, pieces)]
+    if len(rest) > 1 and rest[0].isdigit():
+        found = _nth(found, rest.pop(0), f"of {pieces[0]!r} in {part.key!r}")
+    return [inner for c in found for inner in _opened(
+        replace(c, matrix=whole.matrix @ c.matrix, frame=whole.frame @ c.frame), rest)]
+
+
+def _moved(spot: _Spot, frame: np.ndarray) -> _Spot:
+    return replace(spot, at=frame[:3, :3] @ spot.at + frame[:3, 3], axis=frame[:3, :3] @ spot.axis)
 
 
 def _split(ref: str) -> list[str]:
@@ -1319,6 +1352,8 @@ class _Fitter:
         clashes: dict[tuple[int, int], list] = {}
         for i, j in pairs:
             volume, where, size = self._overlap(i, j)
+            if not volume:
+                volume, where, size = self._tight(i, j)
             if volume:
                 clashes.setdefault((id(self.copies[i].part), id(self.copies[j].part)), []).append(
                     (volume, i, j, where, size))
@@ -1363,6 +1398,35 @@ class _Fitter:
         middle = a.matrix[:3, :3] @ ((lo + hi) / 2) + a.matrix[:3, 3]
         return volume, middle, np.abs(a.matrix[:3, :3]) @ (hi - lo)
 
+    def _tight(self, i: int, j: int) -> tuple[float, np.ndarray | None, np.ndarray | None]:
+        """The same for a screw in a hole too big to be tapped for it and too small to let it past,
+        which :func:`_core` leaves out because a thread may bite into what it is screwed into."""
+        for i, j in ((i, j), (j, i)):
+            screw, plate = self.copies[i], self.copies[j]
+            if not screw.part.screws or plate.part.size or plate.part.standard:
+                continue
+            between = np.linalg.inv(plate.matrix) @ screw.matrix
+            for tube, depth in _threaded_tubes(screw.part):
+                axis, start = between[:3, :3] @ tube.axis, between[:3, :3] @ tube.origin + between[:3, 3]
+                for hole in _round_walls(plate.part):
+                    # The tap drill is the thread's diameter less its pitch; tables round it a little.
+                    if not (hole.inside and tube.radius - depth / _BITE / 2 + 0.04 < hole.radius < tube.radius - 0.01):
+                        continue
+                    off = start - hole.origin
+                    if abs(abs(axis @ hole.axis) - 1) > 1e-6 or np.linalg.norm(np.cross(off, hole.axis)) > 0.05:
+                        continue
+                    if any(abs(r - hole.radius) < 1e-3 for r in plate.part.nuts):
+                        continue
+                    ends = sorted((float(off @ hole.axis), float((off + tube.length * axis) @ hole.axis)))
+                    low, high = max(0.0, ends[0]), min(hole.length, ends[1])
+                    if high - low > 0.1:
+                        wide = 2 * tube.radius
+                        middle = hole.origin + (low + high) / 2 * hole.axis
+                        return (math.pi * (tube.radius ** 2 - hole.radius ** 2) * (high - low),
+                                plate.matrix[:3, :3] @ middle + plate.matrix[:3, 3],
+                                wide + (high - low - wide) * np.abs(plate.matrix[:3, :3] @ hole.axis))
+        return 0.0, None, None
+
     def _touch(self, i: int, j: int) -> bool:
         return self._known("touch", i, j, lambda: self._near(i, j), True)     # not seen: nothing to say
 
@@ -1394,9 +1458,10 @@ class _Fitter:
         screw = next((c.part for c in (a, b) if c.part.size), None)
         if screw is not None and not (a.part.standard and b.part.standard):
             other = (b if screw is a.part else a).part
-            return (f"{text} Give {other.name} a hole for it there, or check the hole's size (an M{screw.size:g} "
-                    f"screw needs at least {screw.size:g} mm to pass, or {screw.size - screw.pitch:g} mm tapped) "
-                    "and that it is deep enough.")
+            size = screw.standard["size"]
+            return (f"{text} If it belongs there, give {other.name} a hole for it, or check the hole: to let it pass, a "
+                    f"\"diameter\" of more than {screw.size / mm:.4g} {unit}; to be screwed into, \"thread\": "
+                    f"\"{size}\", and deep enough.")
         return f"{text} Move one of them, or make room for it."
 
     def _loose(self) -> list[str]:
@@ -1439,6 +1504,20 @@ class _Fitter:
         return ", ".join(shown) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
 
 
+def _round_walls(part: _Part) -> list:
+    if "tubes" not in part.cache:
+        from .threads import _tubes
+        part.cache["tubes"] = _tubes(part.plain)
+    return part.cache["tubes"]
+
+
+def _threaded_tubes(part: _Part) -> list[tuple]:
+    """The round walls that carry an outside thread, each with the depth of that thread."""
+    found = ((tube, next((d for r, d in part.screws if abs(r - tube.radius) < 1e-3), None))
+             for tube in _round_walls(part) if not tube.inside)
+    return [(tube, depth) for tube, depth in found if depth]
+
+
 def _core(part: _Part):
     """The part as the overlap check sees it: without its outside threads, which are meant to bite
     into what it is screwed into."""
@@ -1447,18 +1526,14 @@ def _core(part: _Part):
     if "core" not in part.cache:
         from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
         from .build import _ax2, _boolean
-        from .threads import _tubes
 
         def round_(tube, radius, reach):
             return BRepPrimAPI_MakeCylinder(_ax2(tube.origin - reach * tube.axis, tube.axis), radius,
                                             tube.length + 2 * reach).Shape()
 
-        rings = []
-        for tube in _tubes(part.plain):
-            depth = next((d for r, d in part.screws if abs(r - tube.radius) < 1e-3), None)
-            if depth and not tube.inside:          # a little past both ends, where the tip is chamfered
-                rings.append(_boolean("cut", round_(tube, tube.radius + 0.1, 2 * depth),
-                                      [round_(tube, tube.radius - depth, 3 * depth)]))
+        # A little past both ends, where the tip is chamfered.
+        rings = [_boolean("cut", round_(tube, tube.radius + 0.1, 2 * depth),
+                          [round_(tube, tube.radius - depth, 3 * depth)]) for tube, depth in _threaded_tubes(part)]
         part.cache["core"] = _boolean("cut", part.plain, rings) if rings else part.plain
     return part.cache["core"]
 

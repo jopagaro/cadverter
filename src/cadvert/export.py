@@ -101,7 +101,7 @@ def tessellate(shape, *, name: str = "Part", assembly=None) -> list[Body]:
     from OCP.TopTools import TopTools_IndexedMapOfShape
     from OCP.TopoDS import TopoDS
 
-    from .viewmesh import _bounds, _face_triangles, _vertex_normals
+    from .viewmesh import _bounds, _face_triangles
 
     copy = BRepBuilderAPI_Copy(shape, True, False).Shape()
     lo, hi = _bounds(copy)
@@ -115,21 +115,21 @@ def tessellate(shape, *, name: str = "Part", assembly=None) -> list[Body]:
     TopExp.MapShapes_s(copy, TopAbs_FACE, faces)
 
     owner = assembly.face_owner if assembly else {}
-    groups: dict[int, list[tuple[np.ndarray, np.ndarray]]] = {}
+    groups: dict[int, list[tuple[np.ndarray, ...]]] = {}
     for i in range(1, faces.Extent() + 1):
         face = TopoDS.Face_s(faces.FindKey(i))
-        pts, tris = _face_triangles(face, reversed_=face.Orientation() == TopAbs_REVERSED)
+        pts, tris, smooth = _face_triangles(face, reversed_=face.Orientation() == TopAbs_REVERSED)
         if len(tris):
-            groups.setdefault(owner.get(i, -1), []).append((pts, tris))
+            groups.setdefault(owner.get(i, -1), []).append((pts, tris, smooth))
 
     names = _body_names(assembly, name)
     colors = dict(enumerate(assembly.colors())) if assembly and assembly.instance_count > 1 else {}
     bodies = []
     for key in sorted(groups):
         positions, triangles, normals, base = [], [], [], 0
-        for pts, tris in groups[key]:
+        for pts, tris, smooth in groups[key]:
             positions.append(pts)
-            normals.append(_vertex_normals(pts, tris))
+            normals.append(smooth)
             triangles.append(tris + base)
             base += len(pts)
         bodies.append(Body(names.get(key, name), np.concatenate(positions),

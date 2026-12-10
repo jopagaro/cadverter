@@ -64,12 +64,12 @@ def build_view_mesh(shape, graph=None, units: str = "mm", assembly=None) -> byte
 
     for i in range(1, faces.Extent() + 1):
         face = TopoDS.Face_s(faces.FindKey(i))
-        pts, tris = _face_triangles(face, reversed_=face.Orientation() == TopAbs_REVERSED)
+        pts, tris, smooth = _face_triangles(face, reversed_=face.Orientation() == TopAbs_REVERSED)
         ranges[i - 1] = (tri_base, len(tris))
         if not len(tris):
             continue
         positions.append(pts)
-        normals.append(_vertex_normals(pts, tris))
+        normals.append(smooth)
         triangles.append(tris + vertex_base)
         vertex_base += len(pts)
         tri_base += len(tris)
@@ -138,23 +138,40 @@ def read_header(data: bytes) -> dict:
 
 # ── Faces ────────────────────────────────────────────────────────────────────
 
-def _face_triangles(face, reversed_: bool) -> tuple[np.ndarray, np.ndarray]:
-    """World-space nodes and 0-based triangles of one meshed face, wound outward."""
+def _face_triangles(face, reversed_: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """World-space nodes, 0-based triangles wound outward, and the normal at each node, of one
+    meshed face."""
     from OCP.BRep import BRep_Tool
+    from OCP.BRepLib import BRepLib_ToolTriangulatedShape
     from OCP.TopLoc import TopLoc_Location
 
     loc = TopLoc_Location()
     tri = BRep_Tool.Triangulation_s(face, loc)
     if tri is None or tri.NbTriangles() == 0:
-        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64)
+        return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros((0, 3))
 
     pts = np.array([tri.Node(k).Coord() for k in range(1, tri.NbNodes() + 1)], dtype=np.float64)
     tris = np.array([tri.Triangle(k).Get() for k in range(1, tri.NbTriangles() + 1)], dtype=np.int64) - 1
     if reversed_:
         tris = tris[:, [0, 2, 1]]
+    normals = None
+    if BRep_Tool.Surface_s(face) is not None:
+        # From the surface itself: averaged from the triangles, long thin ones show as scratches.
+        BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, tri)
+        if tri.HasNormals():
+            normals = np.array([tri.Normal(k).Coord() for k in range(1, len(pts) + 1)], dtype=np.float64)
+            normals = -normals if reversed_ else normals
     if not loc.IsIdentity():
         pts = _apply(loc.Transformation(), pts)
-    return pts, tris
+        if normals is not None:
+            normals = _apply(loc.Transformation(), normals) - _apply(loc.Transformation(), np.zeros((1, 3)))
+    averaged = _vertex_normals(pts, tris)
+    if normals is None:
+        return pts, tris, averaged
+    # A cone's tip has no normal of its own, and a surface may face the other way than its face.
+    length = np.linalg.norm(normals, axis=1, keepdims=True)
+    normals = np.divide(normals, length, out=np.zeros_like(normals), where=length > 0)
+    return pts, tris, np.where(np.sum(normals * averaged, axis=1, keepdims=True) > 0.5, normals, averaged)
 
 
 def _vertex_normals(pts: np.ndarray, tris: np.ndarray) -> np.ndarray:
