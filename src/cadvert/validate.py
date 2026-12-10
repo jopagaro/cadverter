@@ -24,12 +24,10 @@ from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve
 from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
 from OCP.gp import gp_Pnt
-from OCP.GProp import GProp_GProps
-from OCP.BRepGProp import BRepGProp
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
 from .topology import TopologyGraph
-from .utils import fmt, volume_properties
+from .utils import fmt, surface_area, volume_properties
 
 
 # ---------------------------------------------------------------------------
@@ -367,9 +365,7 @@ def _validate_global(
 
     occ_volume = volume_properties(shape).Mass()
 
-    surf_props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, surf_props)
-    occ_surface_area = surf_props.Mass()
+    occ_surface_area = surface_area(shape)
 
     notes_parts = []
     if extracted_face_count != occ_face_count:

@@ -22,15 +22,11 @@ from OCP.TopAbs import (
 from OCP.TopoDS import TopoDS_Shape, TopoDS_Face, TopoDS_Edge, TopoDS_Vertex, TopoDS
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve
-from OCP.GProp import GProp_GProps
-from OCP.BRepGProp import BRepGProp
-from OCP.Bnd import Bnd_Box
-from OCP.BRepBndLib import BRepBndLib
 from OCP.gp import gp_Pnt
 from OCP.TopTools import TopTools_IndexedMapOfShape, TopTools_IndexedDataMapOfShapeListOfShape
 
 from .geometry import extract_face_geometry, extract_edge_geometry
-from .utils import each, volume_properties
+from .utils import each, extent, surface_area, volume_properties
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +139,7 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
     for fid in range(1, face_imap.Extent() + 1):
         occ_face = TopoDS.Face_s(face_imap.FindKey(fid))
         geom = extract_face_geometry(occ_face)
-        area = _face_area(occ_face)
+        area = surface_area(occ_face)
         face_infos.append(FaceInfo(
             id=fid,
             geometry=geom,
@@ -173,8 +169,8 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
             convexity=convexity,
         ))
 
-    bbox = _bounding_box(shape)
-    volume, surface_area, com = _mass_properties(shape)
+    bbox = extent(shape) or {axis: (0.0, 0.0) for axis in "XYZ"}
+    volume, area, com = _mass_properties(shape)
 
     return TopologyGraph(
         faces=face_infos,
@@ -182,7 +178,7 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
         vertices=vertex_infos,
         bounding_box=bbox,
         volume=volume,
-        surface_area=surface_area,
+        surface_area=area,
         center_of_mass=com,
         body_count=body_count,
     )
@@ -192,31 +188,10 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
 # Geometry helpers
 # ---------------------------------------------------------------------------
 
-def _face_area(face: TopoDS_Face) -> float:
-    props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(face, props)
-    return props.Mass()
-
-
-def _bounding_box(shape: TopoDS_Shape) -> dict[str, tuple[float, float]]:
-    box = Bnd_Box()
-    BRepBndLib.Add_s(shape, box)
-    if box.IsVoid():
-        return {"X": (0.0, 0.0), "Y": (0.0, 0.0), "Z": (0.0, 0.0)}
-    xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
-    return {"X": (xmin, xmax), "Y": (ymin, ymax), "Z": (zmin, zmax)}
-
-
 def _mass_properties(shape: TopoDS_Shape) -> tuple[float, float, tuple]:
-    vol_props = volume_properties(shape)
-    volume = vol_props.Mass()
-    com = vol_props.CentreOfMass()
-
-    surf_props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, surf_props)
-    surface_area = surf_props.Mass()
-
-    return volume, surface_area, (com.X(), com.Y(), com.Z())
+    solid = volume_properties(shape)
+    com = solid.CentreOfMass()
+    return solid.Mass(), surface_area(shape), (com.X(), com.Y(), com.Z())
 
 
 def _dihedral_angle(

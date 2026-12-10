@@ -34,30 +34,71 @@ def each(occ_list) -> list:
     return [item for _, item in zip(range(occ_list.Extent()), occ_list)]
 
 
-def volume_properties(shape):
-    """A solid's volume and centre of mass, as GProp_GProps.
+# ── Measuring a shape ────────────────────────────────────────────────────────
+# OpenCascade's usual way of measuring is exact and quick on planes, cylinders and the like, and
+# neither on freeform faces: a hollow computer mouse came out at a third of its volume, a threaded
+# plate 0.4 mm too thick, and its areas took seconds. Those get the careful way, which in turn is
+# slower on plain faces.
 
-    OpenCascade's usual sum is badly wrong on a freeform face that has been trimmed: a hollow
-    computer mouse measured a third of its volume. A shape with such faces gets the careful
-    sum instead, which is right but several times slower."""
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
+def volume_properties(shape):
+    """A solid's volume and centre of mass, as GProp_GProps."""
     from OCP.BRepGProp import BRepGProp
-    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
     from OCP.GProp import GProp_GProps
+    props = GProp_GProps()
+    if any(_is_freeform(f) for f in _faces(shape)):
+        BRepGProp.VolumeProperties_s(shape, props, 1e-5, False, False)
+    else:
+        BRepGProp.VolumeProperties_s(shape, props)
+    return props
+
+
+def surface_area(shape) -> float:
+    from OCP.BRepGProp import BRepGProp
+    from OCP.GProp import GProp_GProps
+    total = 0.0
+    for face in _faces(shape):
+        props = GProp_GProps()
+        if _is_freeform(face):
+            BRepGProp.SurfaceProperties_s(face, props, 1e-4)
+        else:
+            BRepGProp.SurfaceProperties_s(face, props)
+        total += props.Mass()
+    return total
+
+
+def extent(shape) -> dict[str, tuple[float, float]] | None:
+    """How far a shape reaches: {"X": (min, max), "Y": …, "Z": …}, or None if it is empty."""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    box = Bnd_Box()
+    if any(_is_freeform(f) for f in _faces(shape)):
+        BRepBndLib.AddOptimal_s(shape, box, False, False)
+    else:
+        BRepBndLib.Add_s(shape, box)
+    if box.IsVoid():
+        return None
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return {"X": (x0, x1), "Y": (y0, y1), "Z": (z0, z1)}
+
+
+def _faces(shape):
     from OCP.TopAbs import TopAbs_FACE
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopoDS import TopoDS
-
-    plain = (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_Torus)
-    props = GProp_GProps()
     faces = TopExp_Explorer(shape, TopAbs_FACE)
     while faces.More():
-        if BRepAdaptor_Surface(TopoDS.Face_s(faces.Current()), False).GetType() not in plain:
-            BRepGProp.VolumeProperties_s(shape, props, 1e-5, False, False)
-            return props
+        yield TopoDS.Face_s(faces.Current())
         faces.Next()
-    BRepGProp.VolumeProperties_s(shape, props)
-    return props
+
+
+def _is_freeform(face) -> bool:
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
+    if BRep_Tool.Surface_s(face) is None:          # a mesh: triangles and no surface
+        return False
+    return BRepAdaptor_Surface(face, False).GetType() not in (
+        GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_Torus)
 
 
 def use_utf8_output() -> None:

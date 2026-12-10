@@ -210,23 +210,12 @@ def _mesh_info(metadata, shape) -> dict:
     }
     # Compute basic properties from the mesh shape via OCC
     try:
-        from OCP.GProp import GProp_GProps
-        from OCP.BRepGProp import BRepGProp
-        from OCP.Bnd import Bnd_Box
-        from OCP.BRepBndLib import BRepBndLib
-        from .utils import volume_properties
+        from .utils import extent, surface_area, volume_properties
 
         info["volume"] = volume_properties(shape).Mass()
-
-        surf_props = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(shape, surf_props)
-        info["surface_area"] = surf_props.Mass()
-
-        box = Bnd_Box()
-        BRepBndLib.Add_s(shape, box)
-        if not box.IsVoid():
-            xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
-            info["bbox"] = {"X": (xmin, xmax), "Y": (ymin, ymax), "Z": (zmin, zmax)}
+        info["surface_area"] = surface_area(shape)
+        if bbox := extent(shape):
+            info["bbox"] = bbox
     except Exception:
         pass
     return info

@@ -470,24 +470,14 @@ def _compute_mesh_info(metadata: PartMetadata, shape) -> dict:
         "units_assumed": metadata.units_assumed,
     }
     try:
-        from OCP.GProp import GProp_GProps
-        from OCP.BRepGProp import BRepGProp
-        from OCP.Bnd import Bnd_Box
-        from OCP.BRepBndLib import BRepBndLib
-        from .utils import volume_properties
+        from .utils import extent, surface_area, volume_properties
 
         info["volume"] = volume_properties(shape).Mass()
-
-        surf = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(shape, surf)
-        info["surface_area"] = surf.Mass()
-
-        box = Bnd_Box()
-        BRepBndLib.Add_s(shape, box)
-        if not box.IsVoid():
-            xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
-            info["bbox"] = {"X": (xmin, xmax), "Y": (ymin, ymax), "Z": (zmin, zmax)}
+        info["surface_area"] = surface_area(shape)
+        if bbox := extent(shape):
+            info["bbox"] = bbox
             if metadata.units_assumed:
+                (xmin, xmax), (ymin, ymax), (zmin, zmax) = bbox.values()
                 info["coordinate_hint"] = _coordinate_hint(xmin, ymin, xmax, ymax, zmax - zmin)
     except Exception:
         pass
