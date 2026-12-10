@@ -60,6 +60,14 @@ jobs:
           $files = Get-ChildItem "$env:LOCALAPPDATA\CADVERT" -Recurse -File | Measure-Object Length -Sum
           "Installed: {0:N0} MB in {1:N0} files" -f ($files.Sum / 1MB), $files.Count
 
+      # GitHub runs jobs as administrator, where WebView2 ignores the environment variable that
+      # app_test.py sets, so this machine gets the same switch as a policy.
+      - name: Let the test into the app's page
+        run: |
+          $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments'
+          New-Item $policy -Force | Out-Null
+          New-ItemProperty $policy -Name 'CADVERT.exe' -Value '--remote-debugging-port=9222' -PropertyType String -Force | Out-Null
+
       - name: Use the app
         run: >
           uv run --no-project --with playwright==1.65.3 --with pywinauto==0.6.9
