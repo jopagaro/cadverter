@@ -16,11 +16,13 @@ Endpoints:
 
 from __future__ import annotations
 import asyncio
+import base64
 import json
 import mimetypes
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -37,7 +39,7 @@ if os.path.exists(_env_path):
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Header, HTTPException, Request, UploadFile
@@ -45,6 +47,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from .drafting import SYMBOLS
 from .utils import file_stem
 
 # Type files by Python's built-in table only. By default mimetypes also reads system tables
@@ -537,20 +540,22 @@ BUILD_TOOL = {
 BUILD_TOOL_NAME = BUILD_TOOL["function"]["name"]
 
 _DRAWING_GUIDE = """\
-Draw, or redraw, the 2D drawing from a recipe: optional layers, then an ordered list of steps. \
-Always send the WHOLE recipe — it replaces the previous drawing. Returns an analysis of what was \
-drawn (extents, layers, every dimension's measured value, the texts, circles), where each step \
+Draw, or redraw, the 2D drawing from a recipe: an ordered list of steps. Always send the WHOLE \
+recipe — it replaces the previous drawing. Returns a picture of the drawing, an analysis of what \
+was drawn (extents, layers, every dimension's measured value, the texts, circles), where each step \
 drew, and warnings — or the step that failed and why.
 
 CONVENTIONS: "units": "mm" (default), "cm", "m", "in" or "ft". Every coordinate and size is in \
-those units at FULL SIZE — never pre-scale; a sheet's scale takes care of printing. Points are \
+those units at FULL SIZE — never pre-scale; the sheet's scale takes care of printing. Points are \
 [x, y], X to the right, Y up. Angles are degrees, counter-clockwise from +X.
 
-LAYERS: "layers": [{"name": "WALLS", "color": "red" | 1-255 | "#rrggbb", "linetype": \
-"continuous" | "dashed" | "hidden" | "center" | "phantom" | "dot" | "dashdot", "lineweight": 0.5 \
-(pen width in mm)}]. Every step takes "layer" (a new name is made on first use) and may override \
-"color", "linetype" and "lineweight". CENTER (red centre lines), HIDDEN (dashed), DIMENSIONS, \
-HATCH and TEXT are ready to use.
+LOOKS ARE AUTOMATIC. Each layer gets the pen, line type and colour a drafter would use, text and \
+arrows are sized for the sheet, and dimensions, callouts, notes and titles find their own places. \
+So leave out "height", "offset", "color", "lineweight" and "linetype" unless the user asks for \
+something special. Steps land on the right layer by themselves; give "layer" where the meaning \
+differs: OUTLINE (visible edges, the default), HIDDEN, CENTER, THIN, WALLS, DOORS, WINDOWS, \
+FURNITURE, FIXTURES, STAIRS, PROPERTY (plot boundaries), BUILDING, ROAD, PAVING, SETBACK, \
+LANDSCAPE, TEXT, DIMENSIONS — or a name of your own.
 
 SHAPES:
 - line: "from", "to".
@@ -558,54 +563,99 @@ SHAPES:
 an arc from the previous point; "closed": true; "corner_radius": r rounds the corners between \
 straight segments.
 - rect: "size" [w, h], placed by "corner" (lower-left) or "center"; "corner_radius"; "angle".
-- circle: "center", "diameter" (or "radius"); "center_mark": true adds centre lines.
+- circle: "center", "diameter" (or "radius"); "center_mark": true adds centre lines; "callout": \
+true labels it with its diameter and how many copies its pattern makes ("4x Ø6.6"), or your own \
+text, "<>" being the diameter: "4x Ø<> THRU\\nM6 CLEARANCE".
 - arc: "center", "radius", "start_angle", "end_angle" (counter-clockwise) — or "from", "through", "to".
 - ellipse: "center", "size" [w, h], "angle".
 - slot: "center", "length" (end to end), "width", "angle".
 - polygon (regular): "center", "sides", "across_flats" (or "diameter" across corners), "angle".
-- wall: two parallel lines — "points" along the wall, "thickness", "justify": "center" | "left" | \
-"right" (the side of the points the wall lies on, walking along them), "closed": true for a ring \
-of walls. A run's points turn corners, so draw walls that meet as one run (corners then join \
-cleanly); split a run only to leave an opening for a door or window.
+- bolt_circle: holes on a circle, with its centre line, hole marks and callout: "center", \
+"diameter" (of the circle), "count", "hole" (diameter), "start_angle" (90 = first hole at the \
+top), "callout" (your own text, or false for none).
 - center_mark: "center", "size" (the diameter it marks).
-Closed shapes (rect, circle, ellipse, slot, polygon, a closed polyline) and walls take "hatch": \
-"solid", a pattern ("ANSI31" general section, "ANSI37" crosshatch, "AR-CONC" concrete, "AR-SAND", \
-"EARTH", "BRICK", "STEEL", …) or {"pattern", "scale", "angle", "color"}. Hatch spacing is set from \
-the drawing's scale; "scale" only multiplies it (2 = twice as far apart), so leave it out. Closed shapes also take \
-"holes": [shapes, each with its own "op"] — drawn, and left out of the hatch — and "outline": false \
-to draw only the hatch.
+Closed shapes (rect, circle, ellipse, slot, polygon, a closed polyline) take "hatch": a pattern \
+("ANSI31" for cut faces in a section, "ANSI37" crosshatch, "AR-CONC" concrete, "AR-SAND", "EARTH", \
+"BRICK", "STEEL", …), "solid", or {"pattern", "scale", "angle", "color"} — spacing is set for you \
+("scale" 2 = twice as far apart). They also take "holes": [shapes, each with its own "op"] — \
+drawn, and left out of the hatch — and "outline": false to draw only the hatch.
 
-ANNOTATION — text and dimension sizes are worked out from the drawing's scale; leave "height" out \
-unless the user asks for a size:
+BUILDINGS:
+- wall: "points" along a run of wall, "thickness", "closed": true for a ring, "justify": "center" \
+| "left" | "right" (the side of the points the wall lies on, walking along them: for a ring drawn \
+counter-clockwise on the rooms' inside faces use "right", on the outside faces "left"). Walls are \
+filled grey, and walls that meet join cleanly. Never split a wall or draw a door by hand — cut \
+"openings": [{"type": "door" | "double_door" | "sliding_door" | "garage_door" | "window" | \
+"opening", "segment": 1 (which stretch of the run: 1 is first point to second), "at": distance \
+from that stretch's start to the MIDDLE of the opening, "width", "hinge": "start" | "end" (the \
+jamb nearer the stretch's start or its end), "swing": "left" | "right" (the side it opens to, \
+walking along the points), "label": "D1"}].
+- symbol: "name", "at", "angle", optional "size" [width, depth]. Its real size is built in. "at" \
+is the middle of its BACK edge, which at angle 0 is the top: it stands against a wall above it, \
+facing down. Angle 90: against a wall on its left, facing right; 180: against a wall below, facing \
+up; -90 (270): against a wall on its right, facing left. Names (default width x depth, mm): \
+@SYMBOLS@. A tree's or shrub's "at" is its trunk.
+- stairs: "corner" (or "center"), "size", "direction": "up" | "down" | "left" | "right" (the way \
+you climb), "steps".
+
+ANNOTATION:
+- dimension: with "from" and "to", and "side": "top" | "bottom" | "left" | "right" — it takes a \
+row of its own on that side of the view, the shortest nearest. (Give "offset" instead only to put \
+one somewhere special, such as inside a room: the distance from the points to the dimension line, \
++ up or right, - down or left.) "type": "chain" with "points" [[x, y], …] measures from each to \
+the next in one row — use it for rooms, openings and hole spacings. Others: "aligned" (along a \
+slope, with "offset"); "radius" or "diameter" ("center" and "radius" or "diameter"; the label \
+finds its place); "angular" ("center", "from", "to" — a point on each arm, counter-clockwise). \
+"text" replaces the number, "<>" in it being the measured value: "<> TYP", "Ø<> H7". The R or Ø of \
+a radius or diameter is already part of "<>". "around": an id, when it should stand beside that \
+step instead of the whole view.
 - text: "text" ("\\n" starts a new line), "at", "align": "left" | "center" | "right" | \
-"middle_center" | "top_left" | … | "bottom_right", "angle", "height".
-- dimension: "type" "linear" (the default: horizontal or vertical when the points line up, \
-otherwise aligned), "horizontal", "vertical" or "aligned", with "from", "to" and "offset" — the \
-distance from the measured points to the dimension line, + above / to the right, − below / to the \
-left (for an aligned one, + is to the left walking from → to); "radius" or "diameter", with "center", "radius" (or "diameter") and the leader's "angle"; \
-"angular", with "center", "from" and "to" (a point on each arm, measured counter-clockwise from \
-"from") and "offset" (the arc's radius). "text" replaces the number; "<>" in it is the measured \
-value, e.g. "<> TYP" or "4x Ø<>". A dimension labelled like this ("DOOR <>") needs no separate \
-text saying the same; keep every label clear of the others and of the lines.
-- leader: "points" starting at the arrow's tip, "text" at the last point.
+"middle_center" | "top_left" | … , "angle", "style": "label" (a room or area: its name larger than \
+the lines after it, e.g. "BEDROOM\\n4.0 x 3.0 m" — with "align": "middle_center"), "title" or \
+"note".
+- leader: "at" (what the arrow points to) and "text"; it finds its own place.
+- section_line: the cutting line of a section: "from", "to" (reaching a little past the shape), \
+"label": "A", "looking": "left" | "right" | "up" | "down".
+- view_title: "text" ("SECTION A-A"), "under": the id of a shape in that view, or a point in it. \
+Give every view one when a sheet has more than one: views with a title are kept apart, so their \
+dimensions and titles never collide.
 
-COPIES (shapes and text): "pattern": {"type": "linear", "direction": [dx, dy], "count": n, \
-"spacing": s, optional "direction2", "count2", "spacing2"} or {"type": "polar", "count": n, \
+COPIES (shapes, symbols and text): "pattern": {"type": "linear", "direction": [dx, dy], "count": \
+n, "spacing": s, optional "direction2", "count2", "spacing2"} or {"type": "polar", "count": n, \
 "center": [x, y], "angle": 360} — the first copy is the original; "mirror": {"x": value} adds a \
 copy mirrored across the vertical line x = value ({"y": value}: the horizontal line).
 
-SHEET (optional, once): {"op": "sheet", "size": "A4" | "A3" | "A2" | "A1" | "A0" | "letter" | \
-"tabloid" | "ANSI B" … | "ARCH D" …, "orientation": "landscape" | "portrait", "scale": "1:50" \
-(left out: the largest standard scale that fits), "title", "number", "revision", "drawn_by", \
-"date", "company", "material"} — a border and title block around the drawing, sized to print at \
-that scale.
+ON THE SHEET (each finds its own place on it):
+- sheet (once): "size": "A4" | "A3" | "A2" | "A1" | "A0" | "letter" | "tabloid" | "ANSI B" … | \
+"ARCH D" …, "orientation": "landscape" | "portrait", "scale": leave it out for the largest \
+standard scale that fits; "title", "number", "revision", "drawn_by", "checked_by", "date", \
+"company", "project", "material", "finish", "tolerances" — a frame and title block. Give only what \
+you know: what is left out gets no box, and the date is today's.
+- notes: "items" ["…", "…"], numbered for you; "title".
+- table: "columns" ["NO.", "SIZE"], "rows" [["D1", "900"], …], "title" — schedules, hole tables, \
+parts lists.
+- north_arrow: "angle" (turned from straight up, counter-clockwise). scale_bar.
 
 Any step may carry an "id" (errors and warnings name it) and a "note".
 
-GOOD PRACTICE: work out every coordinate before writing steps, with the origin at a sensible \
-corner or centre; put things on layers (OUTLINE, HIDDEN, CENTER, DIMENSIONS, TEXT — or WALLS, \
-DOORS, WINDOWS, FURNITURE for plans); dimension the sizes someone would make it from, outside the \
-shape, a few text heights away; add a sheet when the user wants something to print or send."""
+WHAT MAKES A GOOD DRAWING:
+- Work out every coordinate before writing steps, with the origin at a sensible corner or centre.
+- Put it on a sheet (A4 for a small part, A3 for most things, ARCH or ANSI sizes for feet and \
+inches) with a title, unless the user wants bare geometry, e.g. to cut on a laser, plasma or CNC \
+machine: then draw only the cut lines.
+- A part: the views needed to make it, lined up with each other, with plenty of space between them \
+(a third of a view's width or more, as dimensions go there); centre marks on holes; every size \
+needed to make it given once — overall sizes, hole sizes as callouts, hole positions, radii, \
+depths; a section for anything that can't be seen from outside; material, finish and tolerances in \
+the title block, the rest as notes.
+- A floor plan: walls with real openings, furniture and fixtures in every room with room to walk \
+and for doors to open, a "label" in the middle of each room clear of the furniture, a chain for \
+the rooms or openings and one overall dimension on two sides, a north arrow and a scale bar.
+- A site plan: PROPERTY boundary, buildings with a light hatch or none, setbacks to the boundary, \
+road, drive, trees, areas in the labels, a north arrow and a scale bar.
+- Capitals for notes and labels on the drawing."""
+_DRAWING_GUIDE = _DRAWING_GUIDE.replace("@SYMBOLS@", ", ".join(
+    f"{name} {w}x{d}" for name, (w, d, _, _) in SYMBOLS.items()))
 
 DRAW_TOOL = {
     "type": "function",
@@ -631,8 +681,9 @@ DRAW_TOOL = {
                         "properties": {
                             "op": {"type": "string", "enum": [
                                 "line", "polyline", "rect", "circle", "arc", "ellipse", "slot",
-                                "polygon", "wall", "center_mark", "text", "dimension", "leader",
-                                "sheet"]},
+                                "polygon", "bolt_circle", "center_mark", "wall", "symbol", "stairs",
+                                "dimension", "text", "leader", "section_line", "view_title",
+                                "sheet", "notes", "table", "north_arrow", "scale_bar"]},
                         },
                         "required": ["op"],
                     },
@@ -660,6 +711,8 @@ _LAST_ROUND_NOTE = (
     "That was your last lookup. Answer the question now from what you have found, "
     "and say briefly what you could not check."
 )
+# Goes with the picture of a drawing, which no client shows as part of the conversation.
+_PICTURE_NOTE = "The drawing as it looks now (sent by CADVERT, not typed by the user):"
 TOOL_NAMES = {t["function"]["name"] for t in CADVERT_TOOLS}
 
 
@@ -690,6 +743,24 @@ def _session_tools(session: dict, viewer: bool = False) -> list[dict]:
             return [BUILD_TOOL]
         return [BUILD_TOOL] + _openai_tools(viewer)
     return _openai_tools(viewer)
+
+
+def _add_pictures(messages: list[dict], pictures: list[bytes]) -> None:
+    """Show an OpenAI model what its tools drew. Tool answers can hold only text, so the pictures
+    follow in a message of their own."""
+    if pictures:
+        messages.append({"role": "user", "content": [
+            {"type": "text", "text": _PICTURE_NOTE},
+            *({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}
+              for png in pictures)]})
+
+
+def _drop_pictures(messages: list[dict]) -> bool:
+    """Take those messages out again. Whether there were any."""
+    before = len(messages)
+    messages[:] = [m for m in messages if not (
+        isinstance(m.get("content"), list) and m["content"] and m["content"][0].get("text") == _PICTURE_NOTE)]
+    return len(messages) < before
 
 
 async def _run_tool(session: dict, name: str, args: dict) -> dict:
@@ -832,10 +903,15 @@ def _drawing_prompt(session: dict, rich: bool = False) -> str:
         "the complete recipe. Fill in what they left out with sound, conventional choices (standard "
         "door and wall sizes, clearance holes, a tidy layout, dimensions on the key sizes) and say "
         "briefly what you assumed. Ask a question first only if the request is too vague to draw.\n"
+        "- Aim for a drawing a professional would sign: complete, correct, and easy to read.\n"
         "- make_drawing answers with an analysis of what was drawn: the extents, every dimension's "
         "measured value, the texts, and where each step drew. Check them against the request — "
         "overall size, counts, positions, dimensions reading the values you meant — and read any "
-        "warnings. If something is wrong, fix the recipe and draw again before you answer.\n"
+        "warnings. With it comes a picture of the drawing, unless the model in use can't see "
+        "pictures. Look at it as a strict checker would: text on top of lines or other text, views "
+        "or dimensions running into each other, a door that opens into furniture, a missing size, "
+        "something in the wrong place, a large empty part of the sheet. If something is wrong, fix "
+        "the recipe and draw again before you answer — but once it is right, stop.\n"
         "- To change the drawing, call make_drawing with the whole current recipe, edited. Keep "
         "everything the user didn't ask to change exactly as it was.\n"
         "- You can't draw 3D models, photos or pictures, or insert blocks from other files. For a "
@@ -1302,12 +1378,16 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
             })
 
             # Execute each tool call and append results
+            pictures = []
             for tc in tool_calls_list:
                 try:
                     args = json.loads(tc["arguments"] or "{}")
                 except Exception:
                     args = {}
                 result_data = await _run_tool(session, tc["name"], args)
+                picture = result_data.pop("_image", None)
+                if picture:
+                    pictures.append(picture)
                 part = result_data.pop("_part", None)
                 if part:
                     yield f"data: {json.dumps({'part': part})}\n\n"
@@ -1319,6 +1399,7 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
                     "tool_call_id": tc["id"],
                     "content":      json.dumps(result_data),
                 })
+            _add_pictures(openai_messages, pictures)
 
             # Next round — stream again
             accumulated_content = ""
@@ -1329,14 +1410,15 @@ async def _stream_openai(api_key: str, model: str, system_msg: str, user_message
                 openai_messages.append({"role": "user", "content": _LAST_ROUND_NOTE})
             tools = _session_tools(session, viewer)    # a first build adds the geometry tools
 
-            stream = await client.chat.completions.create(
-                model=model,
-                messages=openai_messages,
-                tools=tools,
-                tool_choice="none" if last else "auto",
-                max_completion_tokens=max_out,
-                stream=True,
-            )
+            kwargs = dict(model=model, messages=openai_messages, tools=tools,
+                          tool_choice="none" if last else "auto", max_completion_tokens=max_out, stream=True)
+            try:
+                stream = await client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                # A model that can't see pictures refuses the whole request: go on without them.
+                if "image" not in str(exc).lower() or not _drop_pictures(openai_messages):
+                    raise
+                stream = await client.chat.completions.create(**kwargs)
 
             async for chunk in stream:
                 choice = chunk.choices[0] if chunk.choices else None
@@ -1437,10 +1519,16 @@ async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_mess
                 highlight = result_data.pop("_highlight", None)
                 if highlight:
                     yield f"data: {json.dumps({'highlight': highlight})}\n\n"
+                picture = result_data.pop("_image", None)
+                content: Any = json.dumps(result_data)
+                if picture:
+                    content = [{"type": "text", "text": content},
+                               {"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                                                            "data": base64.b64encode(picture).decode()}}]
                 results.append({
                     "type":        "tool_result",
                     "tool_use_id": tu.id,
-                    "content":     json.dumps(result_data),
+                    "content":     content,
                     "is_error":    "error" in result_data,
                 })
             if _round + 1 == max_rounds:
@@ -1604,7 +1692,9 @@ def _write_view_mesh(session: dict, path: Path) -> None:
 @app.get("/drawing/{session_id}")
 async def view_drawing(session_id: str):
     """A drawing session's drawing flattened to coloured lines and filled areas, in drawing
-    units, for a 2D view. The format is described in draw.drawing_preview."""
+    units, for a 2D view. The format is described in draw.drawing_preview; a drawing on a sheet
+    also has ``sheet``, for the view to show it as white paper: the paper's ``box``, and how wide
+    it is in ``mm``."""
     session = _sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found or expired")
@@ -1750,7 +1840,7 @@ def _tool_draw(args: dict, session: dict) -> dict:
     """make_drawing: draw from a recipe, write the DXF, read it back the way an uploaded DXF is
     read, and make it the session's drawing. The model gets the analysis and where each step
     drew (to check its work); the client gets the new drawing (``_part``), streamed as a
-    ``part`` event."""
+    ``part`` event. ``_image`` is a picture of it for the model, as PNG."""
     from collections import Counter
 
     from .build import RecipeError
@@ -1776,6 +1866,8 @@ def _tool_draw(args: dict, session: dict) -> dict:
     try:
         analysis = load_dxf(path).to_text()
         preview = drawing_preview(drawn.doc)
+        if drawn.sheet_box:
+            preview["sheet"] = {"box": list(drawn.sheet_box), "mm": drawn.paper[0]}
     except Exception as exc:
         return {"error": f"The drawing was made but couldn't be read back: {exc}"}
     for old in session_dir.glob("*.dxf"):
@@ -1809,6 +1901,14 @@ def _tool_draw(args: dict, session: dict) -> dict:
     }
     if drawn.scale:
         out.update(sheet=drawn.sheet, scale=drawn.scale)
+    if drawn.moved:
+        out["moved"] = ("To make room for dimensions and titles the views were moved apart from where the recipe "
+                        f"puts them: {'; '.join(drawn.moved)}. Keep the recipe's own coordinates: this is done every time.")
+    try:
+        from .raster import drawing_png
+        out["_image"] = drawing_png(preview, 2000 if drawn.paper and max(drawn.paper) > 432 else 1500)
+    except Exception as exc:          # the model still has the numbers to go by
+        print(f"No picture of the drawing: {exc}", file=sys.stderr)
     return out
 
 

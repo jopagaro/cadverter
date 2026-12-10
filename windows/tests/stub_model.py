@@ -28,8 +28,14 @@ def plate(thickness: float) -> dict:
 
 GASKET = {"name": "Gasket", "units": "mm", "steps": [
     {"op": "rect", "center": [0, 0], "size": [120, 80], "corner_radius": 8},
-    {"op": "circle", "center": [0, 0], "diameter": 40},
-    {"op": "dimension", "type": "linear", "from": [-60, -40], "to": [60, -40], "offset": -12},
+    {"op": "circle", "center": [0, 0], "diameter": 40, "center_mark": True, "callout": True},
+    {"op": "circle", "center": [-50, -30], "diameter": 6.6, "center_mark": True, "callout": "4x Ø<> THRU",
+     "pattern": {"type": "linear", "direction": [1, 0], "count": 2, "spacing": 100,
+                 "direction2": [0, 1], "count2": 2, "spacing2": 60}},
+    {"op": "dimension", "from": [-60, -40], "to": [60, -40], "side": "bottom"},
+    {"op": "dimension", "from": [60, -40], "to": [60, 40], "side": "right"},
+    {"op": "notes", "items": ["REMOVE ALL BURRS"]},
+    {"op": "sheet", "size": "A4", "title": "Gasket", "material": "EPDM 2 mm"},
 ]}
 
 ANSWER = ("### Done\n\nA **mounting plate** with four clearance holes.\n\n"
@@ -101,8 +107,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def openai(self, body: dict):
         last = body["messages"][-1]
+        pictured = isinstance(last.get("content"), list)      # the drawing it made, shown after the result
         reply = decide({t["function"]["name"] for t in body.get("tools") or []},
-                       last.get("content") or "", last["role"] == "tool")
+                       last.get("content") or "", last["role"] == "tool" or pictured)
 
         def chunk(delta: dict, finish: str | None = None) -> str:
             return "data: " + json.dumps({

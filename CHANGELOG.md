@@ -35,6 +35,16 @@
   DXF and SVG. In the app: Make a 2D drawing (sidebar, empty state, File ▸ Make a New
   Drawing, ⌥⌘N), a 2D view with pan, zoom and fit that follows light and dark mode, and a
   Drawing Info card.
+- **Drawings look drafted.** Layers get the pens, colours and line types their names call for;
+  dimensions take rows of their own beside each view, chains included, and hole callouts and
+  radius labels find a clear place; titled views on a sheet move apart to make room for them.
+  Walls join where they meet and take real doors and windows; there are plan symbols at true
+  size (beds, baths, kitchens, trees, cars), stairs, bolt circles, section lines, view titles,
+  notes, tables, north arrows and scale bars; a sheet has a zoned frame and a title block of
+  what is known, and feet drawings read in feet and inches at imperial scales. The model is
+  shown a picture of each drawing, so it can correct what numbers don't tell it. Both apps show
+  a sheet as white paper, with pens to scale.
+- Fixed: a diameter or radius with its own text printed the sign twice ("4x ØØ6.6").
 - STEP exports name the part after the file instead of "Open CASCADE STEP translator".
 - `GET /models` asks the provider which models a key can actually use, so the picker stops
   going stale between releases. Without a key it returns curated suggestions, flagged as

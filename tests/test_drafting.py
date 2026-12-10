@@ -1,0 +1,306 @@
+"""What the drawer works out by itself: where dimensions and callouts go, how walls meet and what
+stands in their openings, plan symbols, and what goes on a sheet."""
+import io
+import math
+
+import pytest
+
+pytest.importorskip("ezdxf")
+
+from cadvert.build import RecipeError  # noqa: E402
+from cadvert.draw import _text_box, build_drawing, drawing_preview  # noqa: E402
+from cadvert.drafting import SYMBOLS, feet_and_inches  # noqa: E402
+
+PLATE = [{"op": "rect", "center": [0, 0], "size": [120, 80]}]
+
+
+def draw(*steps, **recipe):
+    d = build_drawing({**recipe, "steps": list(steps)})
+    assert d.doc.audit().errors == []
+    return d
+
+
+def texts(d):
+    """Every text on the drawing, those of dimensions included, and its box."""
+    found = []
+    for e in d.doc.modelspace():
+        inside = [e] if e.dxftype() in ("TEXT", "MTEXT") else (
+            d.doc.blocks.get(e.dxf.geometry).query("TEXT MTEXT") if e.dxftype() == "DIMENSION" else [])
+        for t in inside:
+            found.append((t.plain_text() if t.dxftype() == "MTEXT" else t.dxf.text, _text_box(t)))
+    return found
+
+
+def dimension_line(d, n):
+    """Where the n-th dimension's line runs: its x or y."""
+    return d.doc.modelspace().query("DIMENSION")[n].dxf.defpoint
+
+
+# ── dimensions ────────────────────────────────────────────────────────────────
+
+
+def test_dimensions_take_rows_of_their_own():
+    d = draw(*PLATE,
+             {"op": "dimension", "from": [-60, -40], "to": [60, -40], "side": "bottom"},
+             {"op": "dimension", "from": [-50, -30], "to": [50, -30], "side": "bottom"},
+             {"op": "dimension", "from": [60, -40], "to": [60, 40], "side": "right"})
+    whole, between, up = (dimension_line(d, n) for n in range(3))
+    assert whole.y < between.y < -40          # the shorter one nearer the plate
+    assert up.x > 60
+    assert d.warnings == []
+
+
+def test_chain_measures_from_point_to_point_in_one_row():
+    d = draw(*PLATE, {"op": "dimension", "type": "chain", "side": "top",
+                      "points": [[-60, 40], [-50, 40], [50, 40], [60, 40]]})
+    dims = d.doc.modelspace().query("DIMENSION")
+    assert [round(e.get_measurement()) for e in dims] == [10, 100, 10]
+    assert len({round(e.dxf.defpoint.y, 6) for e in dims}) == 1
+
+
+def test_the_sign_before_a_round_dimension_is_printed_once():
+    d = draw({"op": "circle", "center": [0, 0], "diameter": 40},
+             {"op": "dimension", "type": "diameter", "center": [0, 0], "diameter": 40, "text": "4x Ø<>"},
+             {"op": "dimension", "type": "radius", "center": [0, 0], "radius": 20, "text": "R<> TYP"},
+             {"op": "dimension", "type": "diameter", "center": [0, 0], "diameter": 40, "angle": 90})
+    assert [t for t, _ in texts(d)] == ["4x Ø40", "R20 TYP", "Ø40"]
+
+
+def test_feet_and_inches():
+    assert feet_and_inches(12.5) == "12'-6\""
+    assert feet_and_inches(10) == "10'-0\""
+    assert feet_and_inches(11.99999) == "12'-0\""
+    d = draw({"op": "rect", "corner": [0, 0], "size": [12.5, 10]},
+             {"op": "dimension", "from": [0, 0], "to": [12.5, 0]}, {"op": "sheet", "size": "letter"}, units="ft")
+    assert "12'-6\"" in [t for t, _ in texts(d)]
+    assert d.scale.endswith("= 1'-0\"")
+
+
+# ── callouts ──────────────────────────────────────────────────────────────────
+
+
+def test_callout_counts_the_holes_and_stays_clear():
+    d = draw({"op": "rect", "center": [0, 0], "size": [120, 80]},
+             {"op": "circle", "center": [-50, -30], "diameter": 6.6, "center_mark": True, "callout": True,
+              "pattern": {"type": "linear", "direction": [1, 0], "count": 2, "spacing": 100,
+                          "direction2": [0, 1], "count2": 2, "spacing2": 60}},
+             {"op": "circle", "center": [0, 0], "diameter": 40, "callout": "<> THRU"},
+             {"op": "dimension", "from": [-50, -30], "to": [50, -30], "side": "bottom"},
+             {"op": "dimension", "from": [-60, -40], "to": [-60, 40], "side": "left"})
+    found = dict(texts(d))
+    assert "4x Ø6.6" in found and "40 THRU" in found
+    assert d.warnings == []
+    boxes = list(found.values())
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1:]:
+            assert a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1]
+
+
+def test_bolt_circle():
+    d = draw({"op": "bolt_circle", "center": [0, 0], "diameter": 120, "count": 6, "hole": 14})
+    holes = d.doc.modelspace().query("CIRCLE[layer=='OUTLINE']")
+    assert len(holes) == 6 and all(math.isclose(math.hypot(h.dxf.center.x, h.dxf.center.y), 60) for h in holes)
+    assert any("6x Ø14" in t and "Ø120 PCD" in t for t, _ in texts(d))
+
+
+# ── buildings ─────────────────────────────────────────────────────────────────
+
+
+def wall(**fields):
+    return {"op": "wall", "points": [[0, 0], [4000, 0], [4000, 3000], [0, 3000]], "closed": True,
+            "justify": "right", "thickness": 200, **fields}
+
+
+def test_openings_cut_the_wall_and_draw_what_stands_in_it():
+    d = draw(wall(openings=[{"type": "door", "segment": 1, "at": 1000, "width": 900},
+                            {"type": "window", "segment": 3, "at": 2000, "width": 1500}]))
+    assert d.steps[0]["extents"] == [-200, -200, 4200, 3200]
+    msp = d.doc.modelspace()
+    assert len(msp.query("LWPOLYLINE[layer=='WALLS']")) == 2       # two pieces of wall left
+    arc = msp.query("ARC[layer=='DOORS']")[0]
+    assert math.isclose(arc.dxf.radius, 900, rel_tol=1e-3)
+    assert arc.dxf.center.y >= 0                                  # swings into the room (left of the walk)
+    assert len(msp.query("*[layer=='WINDOWS']")) >= 3
+
+
+@pytest.mark.parametrize("opening, words", [
+    ({"type": "door", "at": 200, "width": 900}, "middle of the opening"),
+    ({"type": "hatch", "at": 900, "width": 900}, "must be one of"),
+    ({"type": "door", "segment": 9, "at": 900, "width": 900}, "1 to 4"),
+    ({"type": "door", "at": 900, "wide": 900}, "unknown field"),
+])
+def test_bad_openings_say_what_is_wrong(opening, words):
+    with pytest.raises(RecipeError, match="opening 1") as e:
+        draw(wall(openings=[opening]))
+    assert words in str(e.value) and e.value.step == 1
+
+
+def test_walls_that_meet_join_into_one_outline():
+    d = draw({"op": "wall", "points": [[0, 0], [5000, 0]], "thickness": 200},
+             {"op": "wall", "points": [[2500, 0], [2500, 3000]], "thickness": 100})
+    # Nothing is drawn across the joint: the inner face is broken where the second wall starts.
+    for e in d.doc.modelspace().query("LWPOLYLINE LINE"):
+        if e.dxf.layer != "WALLS":
+            continue
+        pts = [p[:2] for p in e.get_points()] if e.dxftype() == "LWPOLYLINE" else [e.dxf.start[:2], e.dxf.end[:2]]
+        if e.dxftype() == "LWPOLYLINE" and e.closed:
+            pts = pts + pts[:1]
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            assert not (math.isclose(ay, 100) and math.isclose(by, 100) and min(ax, bx) < 2499 and max(ax, bx) > 2501)
+
+
+@pytest.mark.parametrize("name", SYMBOLS)
+def test_every_symbol_draws_at_its_size(name):
+    width, depth, *_ = SYMBOLS[name]
+    d = draw({"op": "symbol", "name": name, "at": [0, 0]})
+    x0, y0, x1, y1 = d.steps[0]["extents"]
+    assert width * 0.9 <= x1 - x0 <= width * 1.15 and depth * 0.85 <= y1 - y0 <= depth * 2.2
+    inches = draw({"op": "symbol", "name": name, "at": [0, 0]}, units="in")
+    a, _, b, _ = inches.steps[0]["extents"]
+    assert math.isclose((b - a) * 25.4, x1 - x0, rel_tol=1e-2)
+
+
+def test_a_symbol_turns_with_its_back_on_the_point():
+    d = draw({"op": "symbol", "name": "bed_single", "at": [0, 500], "angle": 90})     # wall on its left
+    assert d.steps[0]["extents"] == pytest.approx([0, 50, 2000, 950])
+
+
+# ── sheets ────────────────────────────────────────────────────────────────────
+
+
+def inside(box, frame):
+    return box[0] >= frame[0] and box[1] >= frame[1] and box[2] <= frame[2] and box[3] <= frame[3]
+
+
+def test_everything_on_a_sheet_lies_inside_it_and_apart():
+    d = draw(*PLATE,
+             {"op": "section_line", "from": [0, -45], "to": [0, 45], "label": "A", "looking": "left"},
+             {"op": "rect", "corner": [140, -40], "size": [20, 80], "hatch": "ANSI31", "id": "section"},
+             {"op": "view_title", "text": "FRONT VIEW", "under": [0, 0]},
+             {"op": "view_title", "text": "SECTION A-A", "under": "section"},
+             {"op": "dimension", "from": [-60, -40], "to": [60, -40], "side": "bottom"},
+             {"op": "notes", "items": ["REMOVE BURRS", "A long note that has to be broken over several lines " * 4]},
+             {"op": "table", "title": "HOLES", "columns": ["NO.", "SIZE"], "rows": [["1", "6.6"], ["2", "40"]]},
+             {"op": "scale_bar"}, {"op": "north_arrow"},
+             {"op": "sheet", "size": "A3", "title": "Plate", "material": "Steel", "checked_by": "AB"})
+    assert d.scale == "1:1" and d.warnings == []
+    x0, y0, x1, y1 = d.sheet_box
+    assert math.isclose(x1 - x0, 420) and math.isclose(y1 - y0, 297)
+    assert d.extents == pytest.approx(d.sheet_box)
+    found = texts(d)
+    assert all(inside(box, d.sheet_box) for _, box in found)
+    tops = {t: box[3] for t, box in found if t in ("FRONT VIEW", "SECTION A-A")}
+    assert math.isclose(*tops.values(), abs_tol=1)                 # side by side, so level
+    words = " ".join(t for t, _ in found)
+    for expected in ("NOTES", "REMOVE BURRS", "HOLES", "SCALE 1:1", "Steel", "AB", "Plate"):
+        assert expected in words
+    for i, (a_text, a) in enumerate(found):
+        for b_text, b in found[i + 1:]:
+            assert (a[2] <= b[0] + .2 or b[2] <= a[0] + .2 or a[3] <= b[1] + .2 or b[3] <= a[1] + .2), (a_text, b_text)
+
+
+def test_a_scale_is_chosen_that_leaves_room_for_the_notes():
+    plain = [{"op": "rect", "corner": [0, 0], "size": [360, 200]}, {"op": "sheet", "size": "A3"}]
+    many = {"op": "notes", "items": [f"NOTE {n}" for n in range(16)]}
+    assert draw(*plain).scale == "1:1"
+    assert draw(many, *plain).scale == "1:2"
+
+
+def clear_of_each_other(d):
+    found = texts(d)
+    for i, (a_text, a) in enumerate(found):
+        for b_text, b in found[i + 1:]:
+            assert (a[2] <= b[0] + .3 or b[2] <= a[0] + .3 or a[3] <= b[1] + .3 or b[3] <= a[1] + .3), (a_text, b_text)
+
+
+def test_titled_views_move_apart_to_make_room():
+    views = [{"op": "rect", "id": "front", "corner": [0, 0], "size": [60, 60]},
+             {"op": "circle", "center": [20, -35], "diameter": 6, "center_mark": True, "callout": True},
+             {"op": "rect", "id": "plan", "corner": [0, -55], "size": [60, 40]},
+             {"op": "rect", "id": "side", "corner": [75, 0], "size": [40, 60]},
+             {"op": "dimension", "from": [0, 0], "to": [60, 0], "side": "bottom"},
+             {"op": "dimension", "from": [60, 0], "to": [60, 60], "side": "right"},
+             {"op": "dimension", "from": [75, 0], "to": [75, 60], "side": "left"},
+             {"op": "dimension", "from": [0, -55], "to": [60, -55], "side": "bottom"}]
+    titles = [{"op": "view_title", "text": t, "under": i} for t, i in
+              (("FRONT", "front"), ("PLAN", "plan"), ("SIDE", "side"))]
+    sheet = {"op": "sheet", "size": "A3"}
+
+    d = draw(*views, *titles, sheet)
+    front, hole, plan, side = (d.steps[k]["extents"] for k in range(4))
+    assert len(d.moved) == 2 and d.warnings == []
+    clear_of_each_other(d)
+    assert front[1] - plan[3] > 25 and side[0] - front[2] > 25
+    assert (front[0], front[1]) == (plan[0], side[1])                     # still in line
+    assert front[2] - front[0] == plan[2] - plan[0] == 60                 # and nothing stretched
+    assert math.isclose(hole[1] - plan[1], 17 - min(1.2, 1.5), abs_tol=.4)  # the hole went with its view
+    assert [round(e.get_measurement()) for e in d.doc.modelspace().query("DIMENSION")] == [60, 60, 60, 60]
+
+    # Only titled views are separate drawings: a house and its garage stay where they are.
+    assert draw(*views, sheet).moved == []
+    # So do views with a distance between them given.
+    across = {"op": "dimension", "from": [60, 0], "to": [75, 0], "side": "top"}
+    assert not any("right of" in m for m in draw(*views, across, *titles, sheet).moved)
+
+
+def test_radii_about_one_centre_get_labels_of_their_own():
+    d = draw({"op": "polyline", "closed": True, "points": [
+                 [0, 0], [50, 0], {"to": [60, 10], "through": [57.0711, 2.9289]}, [60, 60], [55, 60], [55, 10],
+                 {"to": [50, 5], "through": [53.5355, 6.4645]}, [0, 5]]},
+             {"op": "dimension", "type": "radius", "center": [50, 10], "radius": 5},
+             {"op": "dimension", "type": "radius", "center": [50, 10], "radius": 10})
+    clear_of_each_other(d)
+    for e in d.doc.modelspace().query("DIMENSION"):       # each points at its own arc, not a straight edge
+        x, y = e.dxf.defpoint4.x - 50, e.dxf.defpoint4.y - 10
+        assert x > 0 and y < 0
+
+
+def test_labels_are_kept_clear_of_what_the_trial_found():
+    tagged = draw(wall(openings=[{"type": "door", "at": 2000, "width": 900, "label": "D1"},
+                                 {"type": "window", "segment": 3, "at": 2000, "width": 900, "label": "W1"}]),
+                  {"op": "text", "style": "label", "text": "MASTER BEDROOM 1\n4.0 x 3.0 m", "at": [2000, 1800], "align": "middle_center"},
+                  {"op": "dimension", "type": "chain", "points": [[0, 0], [1550, 0], [2450, 0], [4000, 0]], "side": "bottom"},
+                  {"op": "table", "title": "DOOR AND WINDOW SCHEDULE", "columns": ["NO.", "W"], "rows": [["D1", "900"]]},
+                  {"op": "notes", "items": ["ONE", "TWO", "THREE"]}, {"op": "scale_bar"},
+                  {"op": "sheet", "size": "A4", "orientation": "portrait"})
+    clear_of_each_other(tagged)
+    x0, y0, x1, y1 = tagged.sheet_box
+    edge = (x1 - x0) * 10 / 210                           # the frame stands 10 mm in
+    schedule = next(box for t, box in texts(tagged) if t.startswith("DOOR AND"))
+    assert schedule[2] < x1 - edge
+    name = next(e for e in tagged.doc.modelspace().query("MTEXT") if "MASTER" in e.text)
+    assert name.dxf.width > 10 * name.dxf.char_height     # wide enough to stay on one line
+
+
+def test_a_hatch_leaves_a_gap_behind_a_label():
+    d = draw({"op": "rect", "corner": [0, 0], "size": [10, 12], "hatch": "ANSI31"},
+             {"op": "text", "style": "label", "text": "HOUSE", "at": [5, 6], "align": "middle_center"}, units="m")
+    lines = [line for s in drawing_preview(d.doc)["strokes"] for line in s["p"]]
+    slanted = [p for p in lines if len(p) == 4 and abs(p[0] - p[2]) > .01 and abs(p[1] - p[3]) > .01]
+    assert len(slanted) > 20
+    for ax, ay, bx, by in slanted:
+        for t in (0, .25, .5, .75, 1):
+            assert math.hypot(ax + (bx - ax) * t - 5, ay + (by - ay) * t - 6) > .2
+
+
+def test_layers_look_as_their_names_say():
+    d = draw({"op": "line", "from": [0, 0], "to": [10, 0], "layer": "CENTER"},
+             {"op": "line", "from": [0, 5], "to": [10, 5], "layer": "HIDDEN LINES"},
+             {"op": "line", "from": [0, 9], "to": [10, 9], "layer": "Walls"},
+             layers=[{"name": "HIDDEN LINES", "color": 3}])
+    layers = d.doc.layers
+    assert layers.get("CENTER").dxf.color == 1 and layers.get("CENTER").dxf.linetype.upper() == "CENTER"
+    assert layers.get("HIDDEN LINES").dxf.color == 3          # the recipe's, with the usual line
+    assert layers.get("HIDDEN LINES").dxf.linetype.upper() != "CONTINUOUS"
+    assert layers.get("Walls").dxf.lineweight > layers.get("CENTER").dxf.lineweight
+
+
+def test_picture_of_a_drawing():
+    image = pytest.importorskip("PIL.Image")
+    from cadvert.raster import drawing_png
+
+    d = draw(*PLATE, {"op": "sheet", "size": "A4"})
+    picture = image.open(io.BytesIO(drawing_png(drawing_preview(d.doc), max_px=800))).convert("L")
+    assert max(picture.size) <= 800 and picture.size[0] > picture.size[1]
+    low, high = picture.getextrema()
+    assert low < 60 and high > 250                             # dark lines on white

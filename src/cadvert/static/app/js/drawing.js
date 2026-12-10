@@ -48,6 +48,8 @@ export class DrawingView {
       return all;
     };
     this.bounds = drawing.bounds;
+    this.sheet = drawing.sheet?.box;
+    this.millimetre = drawing.sheet && (this.sheet[2] - this.sheet[0]) / drawing.sheet.mm;
     this.drawing = {
       strokes: drawing.strokes.map((s) => ({ color: s.c, width: s.w, path: join(s.p, false) })),
       fills: drawing.fills.map((f) => ({ color: f.c, path: join(f.p, true) })),
@@ -81,20 +83,33 @@ export class DrawingView {
     canvas.width = Math.round(w * ratio);
     canvas.height = Math.round(h * ratio);
     if (!this.drawing) return;
-    const dark = document.documentElement.dataset.theme === 'dark';
-    const foreground = getComputedStyle(canvas).color;
+    // A sheet is white paper in either theme.
+    const dark = !this.sheet && document.documentElement.dataset.theme === 'dark';
+    const foreground = this.sheet ? '#111' : getComputedStyle(canvas).color;
     const g = canvas.getContext('2d');
     const s = this.scale * ratio;
     g.setTransform(s, 0, 0, -s, canvas.width / 2 - this.x * s, canvas.height / 2 + this.y * s);
     g.lineCap = g.lineJoin = 'round';
+    if (this.sheet) {
+      const [x0, y0, x1, y1] = this.sheet;
+      g.save();
+      g.shadowColor = 'rgb(0 0 0 / 0.3)';
+      g.shadowBlur = 18 * ratio;
+      g.shadowOffsetY = 4 * ratio;
+      g.fillStyle = '#fff';
+      g.fillRect(x0, y0, x1 - x0, y1 - y0);
+      g.restore();
+    }
     for (const fill of this.drawing.fills) {
       g.fillStyle = shown(fill.color, dark, foreground);
       g.fill(fill.path, 'evenodd');
     }
     for (const stroke of this.drawing.strokes) {
       g.strokeStyle = shown(stroke.color, dark, foreground);
-      // Pen widths in millimetres as widths on screen, the same however far it's zoomed.
-      g.lineWidth = Math.min(Math.max(stroke.width * 4, 0.8), 3) / this.scale;
+      // Pen widths are in millimetres. On a sheet they are drawn to scale, as they print; without
+      // one, as widths on screen that stay the same however far it's zoomed.
+      g.lineWidth = this.sheet ? Math.max(stroke.width * this.millimetre, 0.5 / this.scale)
+        : Math.min(Math.max(stroke.width * 4, 0.8), 3) / this.scale;
       g.stroke(stroke.path);
     }
   }

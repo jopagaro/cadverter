@@ -66,8 +66,9 @@ struct DrawingPanel: View {
         return VStack(alignment: .trailing, spacing: 2) {
             if let sheet = s?.sheet, let scale = s?.scale {
                 Text("\(sheet.replacingOccurrences(of: "_", with: " ")) at \(scale)")
+            } else {
+                Text(drawing.sizeLabel)
             }
-            Text(drawing.sizeLabel).foregroundStyle(s?.sheet == nil ? p.text : p.textMuted)
         }
         .typo(10.5, .medium).foregroundStyle(p.text)
         .padding(.horizontal, 10).padding(.vertical, 6)
@@ -173,10 +174,20 @@ enum DrawingRenderer {
     static func draw(_ d: DrawingPreview, in ctx: CGContext, size: CGSize, camera: DrawingCamera,
                      flipped: Bool, dark: Bool, foreground: CGColor) {
         let t = camera.transform(size: size, flipped: flipped)
+        var dark = dark, foreground = foreground
+        if let sheet = d.sheet {
+            (dark, foreground) = (false, CGColor(gray: 0.07, alpha: 1))
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: flipped ? 3 : -3), blur: 14, color: CGColor(gray: 0, alpha: 0.3))
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(sheet.applying(t))
+            ctx.restoreGState()
+        }
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         // Each path is added under the drawing's transform and drawn under the view's, so lines
-        // keep the same width in points however far the view is zoomed.
+        // keep the same width in points however far the view is zoomed. On a sheet they are drawn
+        // to scale instead, as they print.
         for f in d.fills {
             ctx.saveGState(); ctx.concatenate(t); ctx.addPath(f.path); ctx.restoreGState()
             ctx.setFillColor(f.color.cgColor(dark: dark, foreground: foreground))
@@ -185,7 +196,7 @@ enum DrawingRenderer {
         for s in d.strokes {
             ctx.saveGState(); ctx.concatenate(t); ctx.addPath(s.path); ctx.restoreGState()
             ctx.setStrokeColor(s.color.cgColor(dark: dark, foreground: foreground))
-            ctx.setLineWidth(lineWidth(s.width))
+            ctx.setLineWidth(d.sheet == nil ? lineWidth(s.width) : max(s.width * d.millimetre * camera.scale, 0.5))
             ctx.strokePath()
         }
     }

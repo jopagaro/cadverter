@@ -123,48 +123,125 @@ def test_drawing_chat_uses_the_drawing_prompt(client, drawing, monkeypatch):
     assert "show_in_viewer" not in seen["system"]
 
 
-@pytest.mark.asyncio
-async def test_openai_stream_sends_the_drawing(drawing, monkeypatch):
+def obj(**fields):
+    return type("Obj", (), fields)()
+
+
+def fake_openai(monkeypatch, refuses_pictures=False):
+    """An OpenAI client that draws the gasket and then answers. Returns the requests it got."""
     pytest.importorskip("openai")
     import openai as real
 
-    sid, _ = drawing
+    def chunk(content=None, tool_calls=None, finish=None):
+        return obj(choices=[obj(delta=obj(content=content, tool_calls=tool_calls), finish_reason=finish)])
 
-    def chunk(delta, finish=None):
-        return type("C", (), {"choices": [type("Ch", (), {"delta": delta, "finish_reason": finish})()]})()
-
-    def call_delta():
-        fn = type("F", (), {"name": "make_drawing", "arguments": json.dumps(GASKET)})()
-        tc = type("T", (), {"index": 0, "id": "call_1", "function": fn})()
-        return type("D", (), {"content": None, "tool_calls": [tc]})()
-
-    text = type("D", (), {"content": "Drew it.", "tool_calls": None})()
-    rounds = [[chunk(call_delta(), "tool_calls")], [chunk(text, "stop")]]
+    call = obj(index=0, id="call_1", function=obj(name="make_drawing", arguments=json.dumps(GASKET)))
+    rounds = [[chunk(tool_calls=[call], finish="tool_calls")], [chunk(content="Drew it.", finish="stop")]]
     calls = []
-
-    class Stream:
-        def __init__(self, items): self.items = items
-        def __aiter__(self):
-            async def gen():
-                for i in self.items:
-                    yield i
-            return gen()
 
     class Completions:
         async def create(self, **kw):
-            calls.append(kw)
-            return Stream(rounds.pop(0))
+            calls.append({**kw, "messages": list(kw["messages"])})
+            if refuses_pictures and "image_url" in json.dumps(kw["messages"]):
+                raise RuntimeError("Error code: 400 - Invalid content type. image_url is not supported by this model")
+            items = rounds.pop(0)
 
-    class Fake:
-        def __init__(self, api_key=None):
-            self.chat = type("Chat", (), {"completions": Completions()})()
+            async def stream():
+                for item in items:
+                    yield item
+            return stream()
 
-    monkeypatch.setattr(real, "AsyncOpenAI", Fake)
-    out = [c async for c in server._stream_openai(
+    monkeypatch.setattr(real, "AsyncOpenAI", lambda api_key=None: obj(chat=obj(completions=Completions())))
+    return calls
+
+
+async def payloads(stream):
+    return [json.loads(c[6:]) async for c in stream if c.startswith("data: {")]
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_sends_the_drawing(drawing, monkeypatch):
+    sid, _ = drawing
+    calls = fake_openai(monkeypatch)
+    sent = await payloads(server._stream_openai(
         "k", "gpt-5.5", "SYS", [{"role": "user", "content": "gasket"}],
-        server._sessions[sid], True, viewer=True)]
-    payloads = [json.loads(c[6:]) for c in out if c.startswith("data: {")]
-    parts = [p["part"] for p in payloads if "part" in p]
+        server._sessions[sid], True, viewer=True))
+    parts = [p["part"] for p in sent if "part" in p]
     assert len(parts) == 1 and parts[0]["drawing"] is True and parts[0]["version"] == 1
     assert [t["function"]["name"] for t in calls[0]["tools"]] == ["make_drawing"]
     assert calls[0]["max_completion_tokens"] == 16000
+
+    # The model is shown its drawing, after the tool's answer in words; the client isn't.
+    answer, picture = calls[1]["messages"][-2:]
+    assert answer["role"] == "tool" and json.loads(answer["content"])["drawn"] is True
+    assert picture["role"] == "user"
+    assert picture["content"][1]["image_url"]["url"].startswith("data:image/png;base64,iVBOR")
+    assert "base64" not in json.dumps(sent)
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_cannot_see_pictures_still_answers(drawing, monkeypatch):
+    sid, _ = drawing
+    calls = fake_openai(monkeypatch, refuses_pictures=True)
+    sent = await payloads(server._stream_openai(
+        "k", "gpt-5.5", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
+    assert {"content": "Drew it."} in sent and not any("error" in p for p in sent)
+    assert len(calls) == 3 and calls[2]["messages"][-1]["role"] == "tool"
+
+
+@pytest.mark.asyncio
+async def test_claude_is_shown_the_drawing(drawing, monkeypatch):
+    pytest.importorskip("anthropic")
+    import anthropic as real
+
+    sid, _ = drawing
+    use = obj(type="tool_use", id="tu_1", name="make_drawing", input=GASKET)
+    rounds = [obj(stop_reason="tool_use", content=[use]),
+              obj(stop_reason="end_turn", content=[obj(type="text", text="Drew it.")])]
+    calls = []
+
+    class Stream:
+        def __init__(self, final): self.final = final
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+        def __aiter__(self):
+            async def none():
+                for nothing in ():
+                    yield nothing
+            return none()
+        async def get_final_message(self): return self.final
+
+    class Messages:
+        def stream(self, **kw):
+            calls.append({**kw, "messages": list(kw["messages"])})
+            return Stream(rounds.pop(0))
+
+    monkeypatch.setattr(real, "AsyncAnthropic", lambda api_key=None: obj(messages=Messages()))
+    sent = await payloads(server._stream_anthropic(
+        "k", "claude-opus-5", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
+    assert any("part" in p for p in sent) and not any("error" in p for p in sent)
+    words, picture = calls[1]["messages"][-1]["content"][0]["content"]
+    assert json.loads(words["text"])["drawn"] is True and "_image" not in words["text"]
+    assert picture["source"]["media_type"] == "image/png" and picture["source"]["data"].startswith("iVBOR")
+
+
+def test_a_sheet_is_sent_as_the_paper_to_show(client, drawing):
+    sid, _ = drawing
+    session = server._sessions[sid]
+    server._execute_tool(session, "make_drawing", GASKET)
+    assert "sheet" not in client.get(f"/drawing/{sid}").json()
+    server._execute_tool(session, "make_drawing",
+                         {**GASKET, "steps": GASKET["steps"] + [{"op": "sheet", "size": "A4"}]})
+    sheet = client.get(f"/drawing/{sid}").json()["sheet"]
+    x0, y0, x1, y1 = sheet["box"]
+    assert round(x1 - x0) == 297 and round(y1 - y0) == 210 and sheet["mm"] == 297
+
+
+def test_the_instructions_name_every_step_there_is():
+    from cadvert.draw import _FIELDS, build_drawing
+
+    ops = server.DRAW_TOOL["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["op"]["enum"]
+    assert set(ops) == set(_FIELDS)
+    for op in ops:
+        assert op in server._DRAWING_GUIDE
+    assert build_drawing(GASKET).sheet is None          # a sheet is asked for, never added

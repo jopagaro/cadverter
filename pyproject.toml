@@ -42,6 +42,7 @@ graph = [
 # DXF (2D drawing) ingest
 dxf = [
     "ezdxf",
+    "pillow",           # the pictures of a drawing that the AI checks
 ]
 # Full desktop / server install — everything
 full = [

@@ -78,9 +78,9 @@ def test_sheet_picks_a_scale_and_frames_the_drawing():
     assert math.isclose(x1 - x0, 420 * 20) and math.isclose(y1 - y0, 297 * 20)
     titles = {e.dxf.text for e in d.doc.modelspace().query("TEXT[layer=='TITLE']")}
     assert {"Bedroom plan", "A-101", "1:20", "A3"} <= titles
-    # Text sits at 3.5 mm on paper.
+    # Text sits at 3 mm on an A3 sheet.
     mtext = d.doc.modelspace().query("MTEXT")[0]
-    assert math.isclose(mtext.dxf.char_height, 3.5 * 20)
+    assert math.isclose(mtext.dxf.char_height, 3 * 20)
 
 
 def test_sheet_with_a_given_scale():

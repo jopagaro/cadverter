@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import stub_model  # noqa: E402
 
 SAMPLE = Path(__file__).resolve().parents[2] / "samples" / "test_block_with_holes.step"
-DEBUG_PORT = 9222
+DEBUG_PORT = 9222     # run as administrator, the port has to be opened by policy: see windows-app.yml
 KEY = "sk-stub-kept-between-starts"
 
 
@@ -121,7 +121,7 @@ def use(page: Page, pictures: Path, export=None) -> None:
     page.click("[data-design=drawing]")
     expect(page.locator("#chat")).to_contain_text("New drawing.")
     ask(page, "A gasket")
-    expect(page.locator("#viewSize")).to_contain_text("120 ×")
+    expect(page.locator("#viewSize")).to_have_text("A4 landscape at 1:1")
     picture(page, pictures, "5-drawing")
     ok("made a 2D drawing")
 
@@ -168,6 +168,10 @@ def launch(playwright, app: str, *files: str) -> tuple[subprocess.Popen, Page]:
         except (Error, IndexError) as error:
             problem = error
             time.sleep(1)
+    print(subprocess.run(["powershell", "-NoProfile", "-Command",
+                          "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe' OR Name='python.exe'\""
+                          " | ForEach-Object CommandLine"],
+                         capture_output=True, text=True, check=False).stdout, file=sys.stderr)
     running.kill()
     raise TimeoutError(f"the app's page never appeared: {problem}")
 

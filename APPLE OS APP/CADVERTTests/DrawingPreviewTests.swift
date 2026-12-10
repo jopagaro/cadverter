@@ -21,6 +21,27 @@ final class DrawingPreviewTests: XCTestCase {
         XCTAssertEqual(d.sizeLabel, "120 × 80 mm")
     }
 
+    func testASheetIsWhitePaperInDarkMode() throws {
+        let plain = try DrawingPreview(data: Data(json.utf8), sessionId: "d1")
+        XCTAssertNil(plain.sheet)
+        let onSheet = json.replacingOccurrences(of: #""strokes""#, with: #""sheet": {"box": [-60, -40, 60, 40], "mm": 240}, "strokes""#)
+        let d = try DrawingPreview(data: Data(onSheet.utf8), sessionId: "d1")
+        XCTAssertEqual(d.sheet, d.bounds)
+        XCTAssertEqual(d.millimetre, 0.5)
+
+        func corner(_ drawing: DrawingPreview) -> UInt8 {      // brightness near the drawing's lower right
+            let ctx = CGContext(data: nil, width: 240, height: 160, bitsPerComponent: 8, bytesPerRow: 240,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+            var camera = DrawingCamera()
+            camera.fit(drawing.bounds, in: CGSize(width: 240, height: 160))
+            DrawingRenderer.draw(drawing, in: ctx, size: CGSize(width: 240, height: 160), camera: camera, flipped: false,
+                                 dark: true, foreground: CGColor(gray: 0.95, alpha: 1))
+            return ctx.data!.load(fromByteOffset: 240 * 120 + 200, as: UInt8.self)
+        }
+        XCTAssertEqual(corner(plain), 0)
+        XCTAssertEqual(corner(d), 255)
+    }
+
     func testRejectsBadBounds() {
         let bad = #"{"bounds": [0, 0], "strokes": [], "fills": []}"#
         XCTAssertThrowsError(try DrawingPreview(data: Data(bad.utf8), sessionId: "x"))

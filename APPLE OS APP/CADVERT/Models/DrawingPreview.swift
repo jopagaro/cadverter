@@ -23,6 +23,10 @@ struct DrawingPreview {
     var version = 0
     var units: String
     var bounds: CGRect
+    /// The paper, when the drawing is on a sheet: shown white in either appearance.
+    var sheet: CGRect?
+    /// A millimetre on that paper, in drawing units.
+    var millimetre = 1.0
     var strokes: [Stroke]
     var fills: [Fill]
 
@@ -34,6 +38,8 @@ struct DrawingPreview {
             struct F: Decodable { var c: String; var p: [[Double]] }
             var units: String?
             var bounds: [Double]
+            struct Sheet: Decodable { var box: [Double]; var mm: Double }
+            var sheet: Sheet?
             var strokes: [S]
             var fills: [F]
         }
@@ -43,6 +49,10 @@ struct DrawingPreview {
         units = raw.units ?? "mm"
         let b = raw.bounds
         bounds = CGRect(x: b[0], y: b[1], width: max(b[2] - b[0], 1e-9), height: max(b[3] - b[1], 1e-9))
+        if let s = raw.sheet, s.box.count == 4, s.mm > 0 {
+            sheet = CGRect(x: s.box[0], y: s.box[1], width: s.box[2] - s.box[0], height: s.box[3] - s.box[1])
+            millimetre = (s.box[2] - s.box[0]) / s.mm
+        }
         strokes = raw.strokes.map { s in
             let path = CGMutablePath()
             for line in s.p { Self.add(line, to: path, closed: false) }

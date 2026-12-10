@@ -105,8 +105,9 @@ async function showPart() {
     view.load(shown);
     const [x0, y0, z0, x1, y1, z1] = drawing ? [shown.bounds[0], shown.bounds[1], 0, shown.bounds[2], shown.bounds[3], 0] : view.mesh.bbox;
     const sizes = drawing ? [x1 - x0, y1 - y0] : [x1 - x0, y1 - y0, z1 - z0];
-    const scale = s.summary.sheet && s.summary.scale ? `${s.summary.sheet.replaceAll('_', ' ')} at ${s.summary.scale} · ` : '';
-    $('viewSize').textContent = `${scale}${sizes.map(short).join(' × ')} ${shown.units ?? view.mesh.units}`;
+    // A sheet's own size, at full scale, would mean nothing.
+    const sheet = s.summary.sheet && s.summary.scale && `${s.summary.sheet.replaceAll('_', ' ')} at ${s.summary.scale}`;
+    $('viewSize').textContent = sheet || `${sizes.map(short).join(' × ')} ${shown.units ?? view.mesh.units}`;
   } catch (error) {
     if (state.session === s) viewMessage(`Couldn’t show this: ${error.message}`);
   }
