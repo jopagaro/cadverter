@@ -1,0 +1,94 @@
+name: Windows app
+
+# Builds the installer, installs it on a clean Windows machine and uses the app there
+# (windows/tests/app_test.py). The installer and pictures of the app are kept with the run.
+on:
+  push:
+    branches: ['**']
+    paths: ['windows/**', 'src/cadvert/**', 'pyproject.toml', '.github/workflows/windows-app.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - run: python -m pip install uv
+
+      - name: Put the engine together
+        run: uv run windows/scripts/build-engine.py
+
+      - name: Try the engine
+        run: python windows/tests/engine_smoke.py windows/build/engine/python.exe
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            windows/app/target/release/.fingerprint
+            windows/app/target/release/build
+            windows/app/target/release/deps
+          key: windows-app-${{ hashFiles('windows/app/Cargo.lock') }}
+
+      - name: Test the shell
+        working-directory: windows/app
+        run: cargo test --release --locked
+
+      - name: Build the installer
+        working-directory: windows/app
+        run: npx --yes @tauri-apps/cli@2.13.0 build -- --locked
+
+      - name: Install it
+        run: |
+          $setup = Get-Item windows/app/target/release/bundle/nsis/*-setup.exe
+          "$($setup.Name): {0:N0} MB" -f ($setup.Length / 1MB)
+          $result = Start-Process $setup.FullName '/S' -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "The installer ended with code $($result.ExitCode)" }
+          $files = Get-ChildItem "$env:LOCALAPPDATA\CADVERT" -Recurse -File | Measure-Object Length -Sum
+          "Installed: {0:N0} MB in {1:N0} files" -f ($files.Sum / 1MB), $files.Count
+
+      - name: Use the app
+        run: >
+          uv run --no-project --with playwright==1.65.3 --with pywinauto==0.6.9
+          python windows/tests/app_test.py "$env:LOCALAPPDATA\CADVERT\CADVERT.exe" windows/build/screenshots
+
+      - name: Install over it, then remove it
+        run: |
+          $setup = Get-Item windows/app/target/release/bundle/nsis/*-setup.exe
+          Start-Process $setup.FullName '/S' -Wait
+          if (-not (Test-Path "$env:LOCALAPPDATA\CADVERT\engine\python.exe")) { throw 'Updating lost the engine' }
+          $openWith = 'HKCU:\Software\Classes\.step\OpenWithProgids'
+          if (-not (Get-Item $openWith).Property.Contains('CADVERT.Part')) { throw 'Explorer does not offer CADVERT for .step files' }
+
+          # _?= keeps the uninstaller from handing over to a copy of itself, so it can be waited for.
+          Start-Process "$env:LOCALAPPDATA\CADVERT\uninstall.exe" "/S _?=$env:LOCALAPPDATA\CADVERT" -Wait
+          $left = Get-ChildItem "$env:LOCALAPPDATA\CADVERT" -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -ne 'uninstall.exe'
+          if ($left) { throw "Left behind: $($left.FullName -join ', ')" }
+          if ((Get-Item $openWith).Property -contains 'CADVERT.Part') { throw 'Explorer still offers CADVERT' }
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots
+          path: windows/build/screenshots
+          if-no-files-found: ignore
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: CADVERT installer (unsigned)
+          path: windows/app/target/release/bundle/nsis/*-setup.exe
+          compression-level: 0
+          retention-days: 30

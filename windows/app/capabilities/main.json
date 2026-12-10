@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "What the start page and the engine's own page may ask of the app. The window can't show any other page (allowed() in src/main.rs).",
+  "windows": ["main"],
+  "remote": { "urls": ["http://127.0.0.1:*/*"] },
+  "permissions": [
+    "allow-load-key",
+    "allow-save-key",
+    "allow-save-file",
+    "allow-opened-file-name",
+    "allow-opened-file",
+    "allow-engine-log",
+    "allow-restart-engine"
+  ]
+}

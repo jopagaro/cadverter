@@ -29,10 +29,10 @@ def main(python: str) -> None:
     data = tempfile.mkdtemp(prefix="cadvert josé ")
     began = time.time()
     engine = subprocess.Popen(
-        [python, "-u", "-m", "cadvert.desktop", "--port", "0", "--parent-pid", str(os.getpid()),
-         "--data-dir", data],
+        [python, "-I", "-B", "-u", "-X", "utf8", "-m", "cadvert.desktop", "--port", "0",
+         "--parent-pid", str(os.getpid()), "--data-dir", data],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
-        env={**os.environ, **stub_model.environment(stub_model.start()), "PYTHONUTF8": "1"})
+        env={**os.environ, **stub_model.environment(stub_model.start())})
     log = []
     for line in engine.stdout:
         log.append(line)

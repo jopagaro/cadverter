@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>CADVERT</title>
+  <link rel="stylesheet" href="splash.css">
+  <script src="splash.js" defer></script>
+</head>
+<body>
+  <main>
+    <img src="icon.png" alt="" width="72" height="72">
+    <h1>CADVERT</h1>
+    <div id="starting">
+      <p role="status"><span class="spinner"></span>Starting the CAD engine…</p>
+      <p id="slow" hidden>The first start takes longer, up to a few minutes, while Windows checks the new files.</p>
+    </div>
+    <div id="failed" hidden>
+      <p id="reason" role="alert"></p>
+      <button id="retry">Start again</button>
+      <details id="details"><summary>Engine log</summary><pre id="log"></pre></details>
+    </div>
+  </main>
+</body>
+</html>
