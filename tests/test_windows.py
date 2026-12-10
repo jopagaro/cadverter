@@ -120,6 +120,9 @@ def test_desktop_engine(tmp_path):
         assert _get(url + "/config")[0] == 200
         status, headers = _get(url + "/app/")
         assert status == 200 and headers["Cache-Control"] == "no-cache"
+        for script in ("main.js", "vendor/three.js"):
+            status, headers = _get(f"{url}/app/js/{script}")
+            assert status == 200 and headers["Content-Type"].startswith("text/javascript")
         # Its own page may call it; a web site may not, even through a name that points here.
         assert _get(url + "/config", Origin=url)[0] == 200
         assert _get(url + "/config", Origin="https://example.com")[0] == 403

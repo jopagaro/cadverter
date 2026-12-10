@@ -1,1 +1,153 @@
-<!doctype html><title>CADVERT</title>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- Everything the page runs or loads comes from the engine on this computer. ipc: is how the
+       page talks to the desktop app around it. -->
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self' ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'">
+  <title>CADVERT</title>
+  <link rel="icon" href="icon.png">
+  <link rel="stylesheet" href="app.css">
+  <script src="js/theme.js"></script>
+  <script type="module" src="js/main.js"></script>
+</head>
+<body>
+
+<header>
+  <div class="logo"><span class="logo-mark" aria-hidden="true">C</span>CADVERT</div>
+  <span class="spacer"></span>
+  <button class="pill" id="modelPill" title="Which AI answers. Click to change"></button>
+  <button class="icon-button" id="settingsButton" aria-label="Settings" title="Settings (Ctrl+,)">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></svg>
+  </button>
+</header>
+
+<div class="layout">
+  <aside>
+    <h2 class="label">Open a file</h2>
+    <button class="dropzone" id="dropzone">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V5M7 10l5-5 5 5M5 19h14"/></svg>
+      <strong>Drop a file or browse</strong>
+      <span>STEP, IGES or BREP for full analysis</span>
+      <span>STL or OBJ for shape and size</span>
+    </button>
+    <input type="file" id="fileInput" accept=".step,.stp,.iges,.igs,.brep,.stl,.obj" hidden>
+
+    <button class="start" data-design="part">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>
+      <span><strong>Design a new part</strong>Describe it and AI builds the solid</span>
+    </button>
+    <button class="start" data-design="drawing">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM14 7l3 3M4 20h16"/></svg>
+      <span><strong>Make a 2D drawing</strong>Describe it and AI draws a DXF</span>
+    </button>
+
+    <section class="card" id="partCard" hidden>
+      <h2 class="label" id="partCardTitle"></h2>
+      <dl id="partRows"></dl>
+      <div id="featureBlock">
+        <h3 class="label" id="featureTitle"></h3>
+        <dl id="featureRows"></dl>
+      </div>
+      <button class="link" id="hsdButton">View full analysis</button>
+    </section>
+  </aside>
+
+  <main id="main">
+    <section class="view" id="view" hidden aria-label="Part view">
+      <canvas id="canvas3d" aria-label="3D view of the part"></canvas>
+      <canvas id="canvas2d" aria-label="2D view of the drawing"></canvas>
+      <div class="view-message" id="viewMessage" hidden></div>
+      <div class="toolbar">
+        <div class="group" id="presets"></div>
+        <button class="group" id="fitButton" title="Show the whole drawing">Fit</button>
+        <div class="menu">
+          <button class="group" id="exportButton" aria-haspopup="menu" aria-expanded="false">Export</button>
+          <div class="menu-items" id="exportMenu" role="menu" hidden></div>
+        </div>
+      </div>
+      <div class="selection" id="selection" hidden>
+        <div><strong id="selectionTitle"></strong><span id="selectionDetail"></span></div>
+        <button class="button small" id="selectionAsk">Ask about this</button>
+        <button class="icon-button" id="selectionClose" aria-label="Clear the selection">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+      <div class="view-size" id="viewSize"></div>
+      <div class="view-hint" id="viewHint"></div>
+    </section>
+    <div class="divider" id="divider" hidden role="separator" aria-orientation="horizontal" aria-label="Resize the view" tabindex="0"></div>
+
+    <section class="chat" id="chat" aria-live="polite"></section>
+
+    <form class="input" id="inputForm">
+      <textarea id="input" rows="1" maxlength="4000" aria-label="Message" disabled></textarea>
+      <button class="button" id="send" disabled>Send</button>
+    </form>
+  </main>
+</div>
+
+<div class="busy" id="busy" hidden>
+  <div class="busy-box" role="status">
+    <div class="spinner"></div>
+    <strong id="busyTitle"></strong>
+    <span id="busyStage"></span>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" hidden></div>
+
+<dialog id="settings" aria-labelledby="settingsTitle">
+  <form method="dialog" id="settingsForm">
+    <h1 id="settingsTitle">Settings</h1>
+    <p class="notice" id="settingsNotice" hidden></p>
+
+    <fieldset class="choice">
+      <legend class="label">AI</legend>
+      <label><input type="radio" name="provider" value="openai"> OpenAI</label>
+      <label><input type="radio" name="provider" value="anthropic"> Claude</label>
+    </fieldset>
+    <label class="field">
+      <span id="keyLabel"></span>
+      <input type="password" id="key" autocomplete="off" spellcheck="false">
+      <small id="keyHint"></small>
+    </label>
+    <label class="field">
+      <span>Model</span>
+      <select id="model"></select>
+      <small id="modelHint"></small>
+    </label>
+
+    <fieldset class="choice">
+      <legend class="label">Appearance</legend>
+      <label><input type="radio" name="theme" value="system"> System</label>
+      <label><input type="radio" name="theme" value="light"> Light</label>
+      <label><input type="radio" name="theme" value="dark"> Dark</label>
+    </fieldset>
+
+    <div class="actions">
+      <button class="link" type="button" id="logButton" hidden>Engine log</button>
+      <span class="spacer"></span>
+      <button class="button ghost" type="button" id="settingsCancel">Cancel</button>
+      <button class="button" id="settingsSave">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="document" aria-labelledby="documentTitle">
+  <div class="document">
+    <div class="actions">
+      <h1 id="documentTitle"></h1>
+      <span class="spacer"></span>
+      <button class="button ghost" id="documentCopy">Copy</button>
+      <button class="button ghost" id="documentSave">Save…</button>
+      <button class="button" id="documentClose">Close</button>
+    </div>
+    <pre id="documentText" tabindex="0"></pre>
+  </div>
+</dialog>
+
+</body>
+</html>
