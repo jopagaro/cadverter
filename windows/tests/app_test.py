@@ -204,8 +204,9 @@ def export(page: Page, path: Path) -> None:
     dialog = Desktop(backend="win32").window(title="Save As", class_name="#32770")
     dialog.wait("ready", timeout=30)
     name = dialog.child_window(class_name="Edit", found_index=0)
-    assert name.window_text() == "Mounting plate.stl", name.window_text()
-    name.set_edit_text(str(path))
+    # Windows hides the ending unless it is told to show them all, and adds it to what is typed.
+    assert name.window_text() in ("Mounting plate", "Mounting plate.stl"), name.window_text()
+    name.set_edit_text(str(path.with_suffix("")))
     dialog.child_window(title="&Save", class_name="Button").click()
     expect(page.locator("#toast")).to_have_text("Saved", timeout=30_000)
     assert path.stat().st_size > 10_000, path
