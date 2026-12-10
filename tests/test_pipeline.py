@@ -189,3 +189,23 @@ def test_to_graph_exclude_seams(result):
     nx = pytest.importorskip("networkx")
     g = result.to_graph(include_seams=False)
     assert nx.number_of_selfloops(g) == 0
+
+
+@pytest.mark.parametrize("ascii_mode", [True, False])
+def test_stl_triangles_are_counted(tmp_path, ascii_mode):
+    """OpenCASCADE loads an STL without a triangulation, and the count used to be 0."""
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+    from OCP.StlAPI import StlAPI_Writer
+    from cadvert import analyze
+
+    box = BRepPrimAPI_MakeBox(20.0, 30.0, 10.0).Shape()
+    BRepMesh_IncrementalMesh(box, 0.1)
+    writer = StlAPI_Writer()
+    writer.ASCIIMode = ascii_mode
+    path = tmp_path / "box.stl"
+    assert writer.Write(box, str(path))
+
+    result = analyze(path)
+    assert result.metadata.triangle_count == 12
+    assert "Triangles: 12" in result.to_text()

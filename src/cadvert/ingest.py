@@ -372,23 +372,23 @@ def _count_bodies(shape: TopoDS_Shape) -> int:
 
 
 def _count_triangles(shape: TopoDS_Shape) -> int:
-    """Count triangles in the triangulation of a mesh shape."""
-    try:
-        from OCP.BRep import BRep_Tool
-        from OCP.TopAbs import TopAbs_FACE
-        from OCP.TopoDS import TopoDS
-        total = 0
-        exp = TopExp_Explorer(shape, TopAbs_FACE)
-        while exp.More():
-            face = TopoDS.Face_s(exp.Current())
-            loc = face.Location()
-            tri = BRep_Tool.Triangulation_s(face, loc)
-            if tri is not None:
-                total += tri.NbTriangles()
-            exp.Next()
-        return total
-    except Exception:
-        return 0
+    """Count the triangles of a mesh shape.
+
+    OpenCASCADE loads an STL as one flat face per triangle, without a triangulation of its own,
+    so such a face counts as one. A face that does carry a triangulation counts all of it.
+    """
+    from OCP.BRep import BRep_Tool
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    total = 0
+    exp = TopExp_Explorer(shape, TopAbs_FACE)
+    while exp.More():
+        tri = BRep_Tool.Triangulation_s(TopoDS.Face_s(exp.Current()), TopLoc_Location())
+        total += 1 if tri is None else tri.NbTriangles()
+        exp.Next()
+    return total
 
 
 # ---------------------------------------------------------------------------
