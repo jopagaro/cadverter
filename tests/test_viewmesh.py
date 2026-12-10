@@ -162,3 +162,37 @@ def test_show_in_viewer_lights_every_instance_of_a_component(part):
     shown = server._execute_tool(session, "show_in_viewer", {"targets": ["iso 4762 - m8 x 20"]})
     assert shown["_highlight"]["faces"] == [1, 2, 3, 4]
     assert server._execute_tool(session, "show_in_viewer", {"targets": ["plate"]})["_highlight"]["faces"] == [5, 6, 7]
+
+
+def test_an_assembly_says_which_faces_are_whose(part, tmp_path):
+    from cadvert.assemble import build_assembly
+    block = {"steps": [{"op": "box", "size": [20, 20, 5]}]}
+    built = build_assembly({"parts": {
+        "plate": {**block, "color": "#8aa0b4"}, "disc": {"steps": [{"op": "cylinder", "diameter": 10, "height": 5}]}},
+        "place": [{"part": "plate"}, {"part": "disc", "to": "plate.top"}, {"part": "plate", "to": "disc.top"}]})
+    built.write(tmp_path / "a.step")
+    result = cadvert.analyze(tmp_path / "a.step")
+    data = unpack(build_view_mesh(result.shape, result.graph, "mm", result.assembly))
+    runs = data["header"]["components"]
+    assert [(c["name"], c["first"], c["count"]) for c in runs] == [("Plate", 0, 6), ("Disc", 6, 3), ("Plate", 9, 6)]
+    assert runs[0]["color"] == runs[2]["color"] == "#8aa0b4" != runs[1]["color"]
+    assert data["header"]["faces"] == 15
+    # The triangles of the second run are the disc, and nothing else.
+    ranges = data["ranges"].reshape(-1, 2)
+    first, count = ranges[6][0], ranges[6:9, 1].sum()
+    disc = data["positions"].reshape(-1, 3)[data["indices"].reshape(-1, 3)[first:first + count].ravel()]
+    assert np.hypot(disc[:, 0], disc[:, 1]).max() == pytest.approx(5, abs=1e-3)
+    assert disc[:, 2].min() == pytest.approx(5) and disc[:, 2].max() == pytest.approx(10)
+
+    # A single part has none, whether or not it is said to be an assembly of one.
+    assert "components" not in read_header(build_view_mesh(part.shape, part.graph, "mm", part.assembly))
+    assert "components" not in read_header(build_view_mesh(result.shape, result.graph, "mm"))
+
+
+def test_faces_of_mixed_components_come_in_runs():
+    from cadvert.assembly import AssemblyInfo, ComponentInstance
+    from cadvert.viewmesh import component_ranges
+    info = AssemblyInfo(instances=[ComponentInstance(0, "A"), ComponentInstance(1, "B", color="#112233")],
+                        face_owner={1: 0, 2: 0, 3: 1, 5: 0})
+    assert [(c["name"], c["first"], c["count"]) for c in component_ranges(info, 6)] == [
+        ("A", 0, 2), ("B", 2, 1), ("A", 4, 1)]

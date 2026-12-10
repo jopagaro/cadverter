@@ -20,13 +20,58 @@ does — ``TopExp.MapShapes_s`` over ``TopAbs_FACE`` — so the IDs line up by c
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 __all__ = [
     "ComponentInstance", "AssemblyInfo", "StepStructure",
-    "extract_assembly", "read_step_with_structure",
+    "extract_assembly", "read_step_with_structure", "components_summary", "fill_colors",
 ]
+
+# What parts are drawn in when nothing says otherwise: told apart from each other and from the
+# greys of steel hardware, and readable on white and on near-black.
+PALETTE = (
+    "#6a93bf", "#c48a58", "#8bab6b", "#a87bb5", "#d6b558", "#4f9f99", "#bb636b", "#5f6bab", "#d79db8", "#647d42",
+    "#8b6748", "#7fbfb5", "#b7a6e3", "#d8a388", "#3f7f63", "#a34f86", "#a8a35a", "#7a5a96", "#77b6dd",
+)
+_CLEAR, _CLEAR_BESIDE = 20.0, 25.0      # how different two parts' colours should be; two in a row
+
+
+def fill_colors(given: list[str]) -> list[str]:
+    """A colour for every distinct part: *given* in parts-list order, with a colour from the
+    palette wherever it is "".
+
+    Each is the first of the palette that is clearly different from every other colour in the
+    list, and above all from the parts listed next to it. When there are more parts than the
+    palette has colours, the least used come round again."""
+    import numpy as np
+
+    out = list(given)
+    shades = {c: _shade(c) for c in [*PALETTE, *filter(None, given)]}
+    used = Counter(filter(None, given))
+
+    def apart(color: str, others, enough: float) -> float:
+        others = np.array([shades[o] for o in others])
+        return min(1.0, float(np.linalg.norm(others - shades[color], axis=1).min()) / enough) if len(others) else 1.0
+
+    for k, color in enumerate(out):
+        if color:
+            continue
+        beside = [c for c in out[max(0, k - 2):k + 3] if c]
+        out[k] = max(PALETTE, key=lambda c: (round(apart(c, used, _CLEAR) + 2 * apart(c, beside, _CLEAR_BESIDE), 3),
+                                             -used[c]))
+        used[out[k]] += 1
+    return out
+
+
+def _shade(color: str) -> list[float]:
+    """A "#rrggbb" colour as CIE L*a*b*, where distance is how different two colours look."""
+    r, g, b = (v / 3294.6 if v <= 10 else ((v / 255 + 0.055) / 1.055) ** 2.4 for v in bytes.fromhex(color[1:]))
+    x, y, z = (v ** (1 / 3) if v > 0.008856 else 7.787 * v + 16 / 116 for v in (
+        (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.9505, 0.2126 * r + 0.7152 * g + 0.0722 * b,
+        (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.089))
+    return [116 * y - 16, 500 * (x - y), 200 * (y - z)]
 
 
 # CAD translators stamp their own name on a shape that had none. Surfacing
@@ -60,6 +105,8 @@ class ComponentInstance:
     face_ids: list[int] = field(default_factory=list)   # 1-based, matches TopologyGraph
     volume: float = 0.0             # mm³ of the modelled solid
     bbox: Optional[dict] = None     # {"X": (min,max), ...}
+    color: str = ""                 # "#rrggbb" if the file gives the part a colour
+    material: str = ""              # the material's name, if the file has one
 
     @property
     def location(self) -> str:
@@ -73,6 +120,9 @@ class AssemblyInfo:
     instances: list[ComponentInstance] = field(default_factory=list)
     face_owner: dict[int, int] = field(default_factory=dict)   # face id → instance index
     root_name: str = ""
+    # The XDE document the structure was read from: what writes the assembly out again with its
+    # tree, names and colours.
+    document: Any = field(default=None, repr=False, compare=False)
 
     # ── convenience ───────────────────────────────────────────────────────────
     def __bool__(self) -> bool:
@@ -92,13 +142,21 @@ class AssemblyInfo:
 
     def owner_of_faces(self, face_ids) -> Optional[ComponentInstance]:
         """The component a feature belongs to — the one owning most of its faces."""
-        from collections import Counter
         votes = Counter(
             self.face_owner[f] for f in face_ids or () if f in self.face_owner
         )
         if not votes:
             return None
         return self.instances[votes.most_common(1)[0][0]]
+
+    def colors(self) -> list[str]:
+        """A colour for every instance, as "#rrggbb": the file's own, or one from the palette,
+        where every copy of a part gets the same one."""
+        parts: dict[str, str] = {}
+        for inst in self.instances:
+            parts[inst.name] = parts.get(inst.name) or inst.color
+        parts = dict(zip(parts, fill_colors(list(parts.values()))))
+        return [inst.color or parts[inst.name] for inst in self.instances]
 
     def bill_of_materials(self) -> list[dict]:
         """One row per distinct part name, quantity first.
@@ -111,7 +169,8 @@ class AssemblyInfo:
         from collections import defaultdict
 
         rows: dict[str, dict] = defaultdict(
-            lambda: {"name": "", "quantity": 0, "faces_each": 0, "volume_each": 0.0, "locations": set()}
+            lambda: {"name": "", "quantity": 0, "faces_each": 0, "volume_each": 0.0,
+                     "locations": set(), "material": ""}
         )
         for inst in self.instances:
             r = rows[inst.name]
@@ -120,6 +179,7 @@ class AssemblyInfo:
             r["faces_each"] = max(r["faces_each"], len(inst.face_ids))
             r["volume_each"] = max(r["volume_each"], inst.volume)
             r["locations"].add(inst.location)
+            r["material"] = r["material"] or inst.material
         out = []
         for r in rows.values():
             r["locations"] = sorted(r["locations"])
@@ -127,6 +187,25 @@ class AssemblyInfo:
             out.append(r)
         out.sort(key=lambda r: (-r["quantity"], r["name"]))
         return out
+
+
+def components_summary(assembly: Optional[AssemblyInfo], looks: dict | None = None) -> list[dict]:
+    """The distinct parts of an assembly, in the order they first appear, as the apps list them:
+    ``[{"name", "quantity", "color", "material"}]``, without a colour or material nobody gave.
+
+    *looks* is ``{part name: {"color", "material"}}`` for an assembly made here, and wins over
+    what the file says.
+    """
+    rows: dict[str, dict] = {}
+    for inst in assembly.instances if assembly else ():
+        row = rows.setdefault(inst.name, {"name": inst.name, "quantity": 0})
+        row["quantity"] += 1
+        given = (looks or {}).get(inst.name) or {}
+        for key in ("color", "material"):
+            value = given.get(key) or getattr(inst, key)
+            if value and key not in row:
+                row[key] = value
+    return list(rows.values())
 
 
 # ---------------------------------------------------------------------------
@@ -165,8 +244,9 @@ def read_step_with_structure(path) -> StepStructure:
     doc = TDocStd_Document(TCollection_ExtendedString("cadvert"))
     reader = STEPCAFControl_Reader()
     reader.SetNameMode(True)
-    reader.SetColorMode(False)
+    reader.SetColorMode(True)
     reader.SetLayerMode(False)
+    reader.SetMatMode(True)
     if reader.ReadFile(str(path)) != IFSelect_RetDone:
         return StepStructure()
     if not reader.Transfer(doc):
@@ -189,6 +269,88 @@ def read_step_with_structure(path) -> StepStructure:
         for i in range(1, roots.Length() + 1):
             builder.Add(shape, tool.GetShape_s(roots.Value(i)))
     return StepStructure(shape=shape, shape_tool=tool, document=doc)
+
+
+def _color(label) -> str:
+    """The surface colour a label carries itself, as "#rrggbb", or ""."""
+    from OCP.Quantity import Quantity_Color
+    from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_ColorSurf, XCAFDoc_ColorTool
+
+    color = Quantity_Color()
+    if (XCAFDoc_ColorTool.GetColor_s(label, XCAFDoc_ColorSurf, color)
+            or XCAFDoc_ColorTool.GetColor_s(label, XCAFDoc_ColorGen, color)):
+        return Quantity_Color.ColorToHex_s(color, True).ToCString().lower()
+    return ""
+
+
+def _part_look(label) -> tuple[str, str]:
+    """A part's (colour, material): its own, unless its solids or most of its faces have theirs;
+    then the one most of those have."""
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.XCAFDoc import XCAFDoc_ShapeTool
+
+    color, material = _color(label), _material(label)
+    colors, materials, faces = Counter(), Counter(), 0
+    for piece in _pieces(label):
+        if c := _color(piece):
+            colors[c] += 1
+            shape = XCAFDoc_ShapeTool.GetShape_s(piece)
+            faces += not shape.IsNull() and shape.ShapeType() == TopAbs_FACE
+        if not material and (m := _material(piece)):
+            materials[m] += 1
+    if colors and (not color or faces and 2 * faces > _count_faces(XCAFDoc_ShapeTool.GetShape_s(label))):
+        color = colors.most_common(1)[0][0]
+    return color, material or (materials.most_common(1)[0][0] if materials else "")
+
+
+def _count_faces(shape) -> int:
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+
+    n, it = 0, TopExp_Explorer(shape, TopAbs_FACE)
+    while it.More():
+        n += 1
+        it.Next()
+    return n
+
+
+def _pieces(label, most: int = 2000):
+    """The labels of the solids and faces of a part that carry something of their own."""
+    from OCP.TDF import TDF_LabelSequence
+    from OCP.XCAFDoc import XCAFDoc_ShapeTool
+
+    pieces = TDF_LabelSequence()
+    XCAFDoc_ShapeTool.GetSubShapes_s(label, pieces)
+    for i in range(1, min(pieces.Length(), most) + 1):
+        yield pieces.Value(i)
+
+
+def _material(label) -> str:
+    """The name of the material a part refers to, or "".
+
+    Read by walking the label's attributes: asking for a tree node by its ID crashes inside OCP.
+    """
+    from OCP.TDataStd import TDataStd_TreeNode
+    from OCP.TDF import TDF_AttributeIterator
+    from OCP.XCAFDoc import XCAFDoc, XCAFDoc_Material
+
+    link = XCAFDoc.MaterialRefGUID_s()
+    if not label.IsAttribute(link):
+        return ""
+
+    def attributes(of, kind):
+        it = TDF_AttributeIterator(of)
+        while it.More():
+            if isinstance(it.Value(), kind):
+                yield it.Value()
+            it.Next()
+
+    for node in attributes(label, TDataStd_TreeNode):
+        if node.ID().IsSame(link) and node.HasFather():
+            for material in attributes(node.Father().Label(), XCAFDoc_Material):
+                if material.GetName() is not None:
+                    return str(material.GetName().ToCString()).strip()
+    return ""
 
 
 def extract_assembly(shape, shape_tool, *, measure: bool = True,
@@ -222,6 +384,16 @@ def extract_assembly(shape, shape_tool, *, measure: bool = True,
             return "" if _is_placeholder_name(name) else name
         return ""
 
+    looks: dict[int, tuple[str, str]] = {}           # master label tag → (colour, material)
+
+    def look(target, comp) -> tuple[str, str]:
+        """A colour given to this occurrence, else the part's own."""
+        tag = target.Tag()
+        if tag not in looks:
+            looks[tag] = _part_look(target)
+        color, material = looks[tag]
+        return _color(comp) or color, material
+
     measured: dict[str, tuple[float, dict]] = {}     # master label tag → (volume, bbox)
 
     def measure_master(label) -> tuple[float, Optional[dict]]:
@@ -232,21 +404,13 @@ def extract_assembly(shape, shape_tool, *, measure: bool = True,
         if key in measured:
             return measured[key]
         try:
-            from OCP.GProp import GProp_GProps
-            from OCP.BRepGProp import BRepGProp
-            from OCP.Bnd import Bnd_Box
-            from OCP.BRepBndLib import BRepBndLib
+            from .utils import extent, volume_properties
 
             master = XCAFDoc_ShapeTool.GetShape_s(label)
-            props = GProp_GProps()
-            BRepGProp.VolumeProperties_s(master, props)
-            vol = abs(props.Mass())
-            box = Bnd_Box()
-            BRepBndLib.Add_s(master, box)
-            bbox = None
-            if not box.IsVoid():
-                x0, y0, z0, x1, y1, z1 = box.Get()
-                bbox = {"X": (x0, x1), "Y": (y0, y1), "Z": (z0, z1)}
+            if master is None or master.IsNull():
+                return 0.0, None
+            vol = abs(volume_properties(master).Mass())
+            bbox = extent(master)
             measured[key] = (vol, bbox)
             return vol, bbox
         except Exception:
@@ -254,6 +418,8 @@ def extract_assembly(shape, shape_tool, *, measure: bool = True,
             return 0.0, None
 
     def attribute(instance: ComponentInstance, located_shape) -> None:
+        if located_shape is None or located_shape.IsNull():
+            return
         exp = TopExp_Explorer(located_shape, TopAbs_FACE)
         while exp.More():
             idx = fmap.FindIndex(exp.Current())
@@ -281,8 +447,9 @@ def extract_assembly(shape, shape_tool, *, measure: bool = True,
                 continue
 
             vol, bbox = measure_master(target)
-            inst = ComponentInstance(index=len(info.instances), name=name,
-                                     path=path, volume=vol, bbox=bbox)
+            color, material = look(target, comp)
+            inst = ComponentInstance(index=len(info.instances), name=name, path=path,
+                                     volume=vol, bbox=bbox, color=color, material=material)
             info.instances.append(inst)
             try:
                 placed = XCAFDoc_ShapeTool.GetShape_s(target).Moved(comp_loc)
@@ -300,8 +467,9 @@ def extract_assembly(shape, shape_tool, *, measure: bool = True,
         else:
             # A single part: one instance covering everything.
             vol, bbox = measure_master(root)
-            inst = ComponentInstance(index=len(info.instances),
-                                     name=label_name(root) or "", volume=vol, bbox=bbox)
+            color, material = look(root, root)
+            inst = ComponentInstance(index=len(info.instances), name=label_name(root) or "",
+                                     volume=vol, bbox=bbox, color=color, material=material)
             info.instances.append(inst)
             attribute(inst, XCAFDoc_ShapeTool.GetShape_s(root))
 
@@ -315,4 +483,6 @@ def extract_assembly(shape, shape_tool, *, measure: bool = True,
             for f in inst.face_ids:
                 info.face_owner[f] = new_index
             inst.index = new_index
+    from OCP.TDocStd import TDocStd_Document
+    info.document = TDocStd_Document.Get_s(shape_tool.Label())
     return info

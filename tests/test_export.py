@@ -190,3 +190,67 @@ def test_exporting_leaves_the_view_mesh_alone(part):
     before = triangles()
     _export("stl", part)
     assert triangles() == before
+
+
+# ── An assembly with names, colours and materials ────────────────────────────
+
+@pytest.fixture(scope="module")
+def coloured(tmp_path_factory):
+    """Two plates of one kind and one of another, through a STEP file as a user's would come."""
+    from cadvert.assemble import build_assembly
+
+    def block(height, **look):
+        return {"steps": [{"op": "box", "size": [40, 40, height]}], **look}
+
+    built = build_assembly({"name": "Stapel ü", "parts": {
+        "plate": block(5, color="#ff0000", material="Stahl ß"), "spacer": block(10, name="Distanz Ø40", color="#336699")},
+        "place": [{"part": "plate"}, {"part": "spacer", "to": "plate.top"}, {"part": "plate", "to": "spacer.top"}]})
+    path = tmp_path_factory.mktemp("assembly") / "in.step"
+    built.write(path)
+    return cadvert.analyze(path)
+
+
+def test_step_of_an_assembly_keeps_its_tree(coloured, tmp_path):
+    data = export_part("step", coloured.shape, name="Stapel ü", assembly=coloured.assembly)
+    assert data.isascii() and b"Distanz \\X2\\00D8\\X0\\40" in data
+    assert data.count(b"= PRODUCT(") == 3                        # two parts and the whole
+    path = tmp_path / "again.step"
+    path.write_bytes(data)
+    again = cadvert.analyze(path).assembly
+    assert again.root_name == "Stapel ü"
+    for a, b in zip(again.instances, coloured.assembly.instances, strict=True):
+        assert (a.name, a.path, a.color, a.material) == (b.name, b.path, b.color, b.material)
+        assert all(a.bbox[k] == pytest.approx(b.bbox[k], abs=1e-6) for k in "XYZ")
+    assert [(i.name, i.color, i.material) for i in again.instances] == [
+        ("Plate", "#ff0000", "Stahl ß"), ("Distanz Ø40", "#336699", ""), ("Plate", "#ff0000", "Stahl ß")]
+
+
+def test_3mf_and_glb_carry_the_parts_colours(coloured):
+    data = export_part("3mf", coloured.shape, name="Stapel", assembly=coloured.assembly)
+    assert [name for name, _, _ in _read_3mf(data)] == ["Plate 1", "Distanz Ø40", "Plate 2"]
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        root = ET.fromstring(z.read("3D/3dmodel.model"))
+    [bases] = root.findall("m:resources/m:basematerials", NS)
+    colors = [b.get("displaycolor") for b in bases]
+    objects = root.findall("m:resources/m:object", NS)
+    assert bases.get("id") not in [o.get("id") for o in objects]
+    assert all(o.get("pid") == bases.get("id") for o in objects)
+    assert [colors[int(o.get("pindex"))] for o in objects] == ["#FF0000", "#336699", "#FF0000"]
+
+    data = export_part("glb", coloured.shape, name="Stapel", assembly=coloured.assembly)
+    (n,) = struct.unpack_from("<I", data, 12)
+    gltf = json.loads(data[20:20 + n])
+    used = [gltf["materials"][m["primitives"][0]["material"]]["pbrMetallicRoughness"]["baseColorFactor"]
+            for m in gltf["meshes"]]
+    assert used[0] == used[2] == [1, 0, 0, 1]
+    assert used[1] == pytest.approx([0.0331, 0.13287, 0.31855, 1], abs=1e-4)      # linear light, as glTF has it
+
+
+def test_parts_list_has_materials_when_there_are_any(coloured):
+    def rows(assembly):
+        data = export_part("bom.csv", coloured.shape, assembly=assembly)
+        return list(csv.DictReader(io.StringIO(data.decode("utf-8-sig"))))
+
+    assert [(r["Part"], r["Quantity"], r["Material"]) for r in rows(coloured.assembly)] == [
+        ("Plate", "2", "Stahl ß"), ("Distanz Ø40", "1", "")]
+    assert "Material" not in rows(_three_blocks()[1])[0]

@@ -52,6 +52,7 @@ class Body:
     positions: np.ndarray       # (V, 3) float64, millimetres
     triangles: np.ndarray       # (T, 3) int64, wound outward
     normals: np.ndarray         # (V, 3) float64, smooth within a face
+    color: str = ""             # "#rrggbb", for the formats that have colour
 
 
 # ── Entry point ──────────────────────────────────────────────────────────────
@@ -69,6 +70,8 @@ def export_part(kind: str, shape, *, name: str = "Part", graph=None, features=No
     if kind == "step":
         if is_mesh:
             raise ExportError("A mesh has no solid geometry to write as STEP")
+        if assembly and assembly.instance_count > 1 and assembly.document is not None:
+            return document_bytes(assembly.document, name, originating_system)
         return step_bytes(shape, name=name, originating_system=originating_system)
 
     bodies = tessellate(shape, name=name, assembly=assembly)
@@ -120,6 +123,7 @@ def tessellate(shape, *, name: str = "Part", assembly=None) -> list[Body]:
             groups.setdefault(owner.get(i, -1), []).append((pts, tris))
 
     names = _body_names(assembly, name)
+    colors = dict(enumerate(assembly.colors())) if assembly and assembly.instance_count > 1 else {}
     bodies = []
     for key in sorted(groups):
         positions, triangles, normals, base = [], [], [], 0
@@ -129,7 +133,7 @@ def tessellate(shape, *, name: str = "Part", assembly=None) -> list[Body]:
             triangles.append(tris + base)
             base += len(pts)
         bodies.append(Body(names.get(key, name), np.concatenate(positions),
-                           np.concatenate(triangles), np.concatenate(normals)))
+                           np.concatenate(triangles), np.concatenate(normals), colors.get(key, "")))
     return bodies
 
 
@@ -159,7 +163,7 @@ def weld(body: Body, tolerance: float = 1e-5) -> Body:
     inverse = inverse.reshape(-1)
     tris = inverse[body.triangles]
     keep = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])
-    return Body(body.name, body.positions[first], tris[keep], np.zeros((len(first), 3)))
+    return Body(body.name, body.positions[first], tris[keep], np.zeros((len(first), 3)), body.color)
 
 
 def open_edges(triangles: np.ndarray) -> int:
@@ -192,13 +196,19 @@ def stl_bytes(bodies: list[Body], name: str = "Part") -> bytes:
 def threemf_bytes(bodies: list[Body]) -> bytes:
     """3MF, one object per body, so a slicer can place or skip components separately."""
     objects, items = [], []
+    colors = list(dict.fromkeys(b.color for b in bodies if b.color))
+    palette = len(bodies) + 1           # the colours' own resource, after the objects' numbers
     for n, body in enumerate(bodies, start=1):
+        paint = f' pid="{palette}" pindex="{colors.index(body.color)}"' if body.color else ""
         vertices = _repeat('<vertex x="%.5f" y="%.5f" z="%.5f"/>', body.positions)
         triangles = _repeat('<triangle v1="%d" v2="%d" v3="%d"/>', body.triangles)
-        objects.append(f'<object id="{n}" type="model" name={quoteattr(body.name)}><mesh>'
+        objects.append(f'<object id="{n}" type="model" name={quoteattr(body.name)}{paint}><mesh>'
                        f"<vertices>{vertices}</vertices><triangles>{triangles}</triangles>"
                        "</mesh></object>")
         items.append(f'<item objectid="{n}"/>')
+    if colors:
+        bases = "".join(f'<base name="{c}" displaycolor="{c.upper()}"/>' for c in colors)
+        objects.insert(0, f'<basematerials id="{palette}">{bases}</basematerials>')
     model = ('<?xml version="1.0" encoding="UTF-8"?>\n'
              '<model unit="millimeter" xml:lang="en-US" '
              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
@@ -248,6 +258,7 @@ def glb_bytes(bodies: list[Body]) -> bytes:
     """Binary glTF 2.0 for the web: metres, Y up, one mesh node per body."""
     blob = bytearray()
     views, accessors, meshes, nodes = [], [], [], []
+    colors = list(dict.fromkeys(b.color for b in bodies))
 
     def add(array: np.ndarray, target: int) -> int:
         while len(blob) % 4:
@@ -268,7 +279,8 @@ def glb_bytes(bodies: list[Body]) -> bytes:
             {"bufferView": add(idx, 34963), "componentType": 5125, "count": len(idx), "type": "SCALAR"},
         ]
         meshes.append({"name": body.name, "primitives": [
-            {"attributes": {"POSITION": p, "NORMAL": p + 1}, "indices": p + 2, "material": 0}]})
+            {"attributes": {"POSITION": p, "NORMAL": p + 1}, "indices": p + 2,
+             "material": colors.index(body.color)}]})
         nodes.append({"name": body.name, "mesh": len(meshes) - 1})
 
     # The root turns CAD's Z-up millimetres into glTF's Y-up metres.
@@ -280,8 +292,9 @@ def glb_bytes(bodies: list[Body]) -> bytes:
         "scenes": [{"nodes": [len(nodes) - 1]}],
         "nodes": nodes,
         "meshes": meshes,
-        "materials": [{"name": "Part", "doubleSided": False, "pbrMetallicRoughness": {
-            "baseColorFactor": [0.72, 0.74, 0.77, 1.0], "metallicFactor": 0.3, "roughnessFactor": 0.5}}],
+        "materials": [{"name": c or "Part", "doubleSided": False, "pbrMetallicRoughness": {
+            "baseColorFactor": _linear(c) if c else [0.72, 0.74, 0.77, 1.0],
+            "metallicFactor": 0.3, "roughnessFactor": 0.5}} for c in colors],
         "accessors": accessors,
         "bufferViews": views,
         "buffers": [{"byteLength": len(blob)}],
@@ -298,7 +311,31 @@ def glb_bytes(bodies: list[Body]) -> bytes:
     ])
 
 
+def _linear(color: str) -> list[float]:
+    """A "#rrggbb" colour as glTF's linear RGBA."""
+    out = []
+    for v in bytes.fromhex(color[1:]):
+        c = v / 255
+        out.append(round(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4, 5))
+    return out + [1.0]
+
+
 # ── STEP ─────────────────────────────────────────────────────────────────────
+
+def document_bytes(document, name: str | None = None, originating_system: str | None = None) -> bytes:
+    """An assembly as a STEP file, from the XDE document that holds its tree, names, colours and
+    materials. Each distinct part is written once, however many copies of it there are."""
+    from OCP.STEPCAFControl import STEPCAFControl_Writer
+
+    writer = STEPCAFControl_Writer()
+    writer.SetNameMode(True)
+    writer.SetColorMode(True)
+    writer.SetMaterialMode(True)
+    if not writer.Transfer(document):
+        raise ExportError("OpenCascade couldn't convert the assembly to STEP")
+    _label_file(writer.ChangeWriter().Model(), name, originating_system)
+    return _escaped(_written(writer))
+
 
 def step_bytes(shape, name: str | None = None, originating_system: str | None = None) -> bytes:
     """The solid as an AP214 STEP file, in millimetres.
@@ -306,8 +343,6 @@ def step_bytes(shape, name: str | None = None, originating_system: str | None = 
     With *name*, the file's product is called that instead of OpenCascade's default
     ("Open CASCADE STEP translator 7.9 1"), which CAD programs show as the part name.
     """
-    import os
-    import tempfile
     from OCP.IFSelect import IFSelect_RetDone
     from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 
@@ -316,6 +351,15 @@ def step_bytes(shape, name: str | None = None, originating_system: str | None = 
         raise ExportError("OpenCascade couldn't convert the part to STEP")
     if name or originating_system:
         _label_step(writer.Model(), name, originating_system)
+    return _written(writer)
+
+
+def _written(writer) -> bytes:
+    """What a STEP writer writes, by way of a file: the only place it can write to."""
+    import os
+    import tempfile
+    from OCP.IFSelect import IFSelect_RetDone
+
     fd, path = tempfile.mkstemp(suffix=".step")
     os.close(fd)
     try:
@@ -329,24 +373,41 @@ def step_bytes(shape, name: str | None = None, originating_system: str | None = 
 
 def _label_step(model, name: str | None, originating_system: str | None) -> None:
     """Name the product and say which program wrote the file."""
-    from OCP.APIHeaderSection import APIHeaderSection_MakeHeader
     from OCP.StepBasic import StepBasic_Product
     from OCP.TCollection import TCollection_HAsciiString
 
-    import unicodedata
+    name = _ascii(name)
+    _label_file(model, name, originating_system)
+    for i in range(1, model.NbEntities() + 1) if name else ():
+        entity = model.Value(i)
+        if isinstance(entity, StepBasic_Product):
+            entity.SetName(TCollection_HAsciiString(name))
+            entity.SetId(TCollection_HAsciiString(name))
+
+
+def _label_file(model, name: str | None, originating_system: str | None) -> None:
+    from OCP.APIHeaderSection import APIHeaderSection_MakeHeader
+    from OCP.TCollection import TCollection_HAsciiString
 
     header = APIHeaderSection_MakeHeader(model)
-    # STEP strings are ASCII here; "Ø" or "ü" would otherwise reach the file raw.
-    name = unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().strip()
-    if name:
+    if name := _ascii(name):
         header.SetName(TCollection_HAsciiString(name))
-        for i in range(1, model.NbEntities() + 1):
-            entity = model.Value(i)
-            if isinstance(entity, StepBasic_Product):
-                entity.SetName(TCollection_HAsciiString(name))
-                entity.SetId(TCollection_HAsciiString(name))
     if originating_system:
         header.SetOriginatingSystem(TCollection_HAsciiString(originating_system))
+
+
+def _ascii(name: str | None) -> str:
+    """STEP strings are ASCII here; "Ø" or "ü" would otherwise reach the file raw."""
+    import unicodedata
+    return unicodedata.normalize("NFKD", name or "").encode("ascii", "ignore").decode().strip()
+
+
+def _escaped(step: bytes) -> bytes:
+    """A STEP file with the letters its names may have beyond ASCII written the way the standard
+    has it (``\\X2\\00FC\\X0\\``); OpenCascade writes them raw, which other programs misread."""
+    import re
+    return re.sub(rb"[\x80-\xff]+", lambda m: b"\\X2\\" + m[0].decode("utf-8", "replace").encode("utf-16-be").hex()
+                  .upper().encode() + b"\\X0\\", step)
 
 
 # ── Tables ───────────────────────────────────────────────────────────────────
@@ -355,10 +416,13 @@ def bom_csv(assembly) -> bytes:
     """The bill of materials: one row per distinct part, most used first."""
     if not assembly or assembly.instance_count < 2:
         raise ExportError("This file is a single part, so it has no bill of materials")
-    rows = [["Item", "Part", "Quantity", "Volume each (mm³)", "Volume total (mm³)", "Where"]]
-    for n, r in enumerate(assembly.bill_of_materials(), start=1):
+    parts = assembly.bill_of_materials()
+    material = any(r["material"] for r in parts)         # no column for what no part has
+    rows = [["Item", "Part", "Quantity", "Volume each (mm³)", "Volume total (mm³)", "Where"]
+            + ["Material"] * material]
+    for n, r in enumerate(parts, start=1):
         rows.append([n, r["name"], r["quantity"], _num(r["volume_each"]), _num(r["volume_total"]),
-                     "; ".join(r["locations"])])
+                     "; ".join(r["locations"])] + [r["material"]] * material)
     return _csv(rows)
 
 

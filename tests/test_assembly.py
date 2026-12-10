@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 import cadvert
-from cadvert.assembly import AssemblyInfo, ComponentInstance, extract_assembly
+from cadvert.assembly import PALETTE, AssemblyInfo, ComponentInstance, components_summary, extract_assembly, fill_colors
 
 SAMPLES = Path(__file__).parent.parent / "samples"
 SAMPLE = SAMPLES / "test_block_with_holes.step"
@@ -50,6 +50,46 @@ class TestDataModel:
         assert a.owner_of_faces([1, 2, 3]).name == "A"
         assert a.owner_of_faces([3]).name == "B"
         assert a.owner_of_faces([99]) is None
+
+    def test_summary_lists_each_part_once_with_what_is_known(self):
+        a = AssemblyInfo(instances=[
+            ComponentInstance(0, "Plate", color="#112233", material="Steel"),
+            ComponentInstance(1, "Screw"), ComponentInstance(2, "Screw"), ComponentInstance(3, "Pin")])
+        assert components_summary(a) == [
+            {"name": "Plate", "quantity": 1, "color": "#112233", "material": "Steel"},
+            {"name": "Screw", "quantity": 2}, {"name": "Pin", "quantity": 1}]
+        # What a design says wins over what its file says.
+        looks = {"Plate": {"material": "Brass"}, "Screw": {"color": "#445566", "material": ""}, "Gone": {"color": "#000000"}}
+        assert components_summary(a, looks) == [
+            {"name": "Plate", "quantity": 1, "color": "#112233", "material": "Brass"},
+            {"name": "Screw", "quantity": 2, "color": "#445566"}, {"name": "Pin", "quantity": 1}]
+        assert components_summary(None) == components_summary(AssemblyInfo()) == []
+
+    def test_parts_without_a_colour_get_one_each(self):
+        a = AssemblyInfo(instances=[
+            ComponentInstance(0, "Plate", color="#112233"), ComponentInstance(1, "Screw"),
+            ComponentInstance(2, "Pin"), ComponentInstance(3, "Screw")])
+        assert a.colors() == ["#112233", PALETTE[0], PALETTE[1], PALETTE[0]]
+
+    def test_colours_chosen_keep_clear_of_those_given(self):
+        from cadvert.assembly import _shade
+
+        def apart(a, b):
+            return sum((x - y) ** 2 for x, y in zip(_shade(a), _shade(b))) ** 0.5
+
+        assert _shade("#ffffff") == pytest.approx([100, 0, 0], abs=0.02)
+        assert _shade("#ff0000") == pytest.approx([53.24, 80.09, 67.2], abs=0.05)
+        # A cover on a blue-grey base isn't given the palette's blue.
+        base, cover = fill_colors(["#6f95b8", ""])
+        assert base == "#6f95b8" and apart(base, cover) > 30
+        assert fill_colors(["", "#6f95b8"])[0] == cover
+        # With screws and nuts in the list as well, a dozen parts are still told apart.
+        steel = ["#5b6067", "#8f969d", "#a3a9ae", "#b4b9bd", "#c6cbd0"]
+        chosen = fill_colors([""] * 12 + steel)
+        assert all(apart(a, b) > 15 for k, a in enumerate(chosen[:12]) for b in chosen[:k] + steel)
+        # More parts than colours: they repeat, but never side by side.
+        many = fill_colors([""] * 60)
+        assert set(many) == set(PALETTE) and all(apart(a, b) > 15 for a, b in zip(many, many[1:]))
 
 
 class TestRealFile:
@@ -113,3 +153,53 @@ def test_component_tools_handle_a_file_without_structure():
     session = {"graph": None, "assembly": None, "units": "mm"}
     assert "error" in _execute_tool(session, "get_component", {"name": "x"})
     assert "error" in _execute_tool(session, "compute_mass", {})
+
+
+def _coloured_step(path, whole=None, faces=()):
+    """A box and a pin under one roof, the box coloured as a whole or by face."""
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCylinder
+    from OCP.Quantity import Quantity_Color, Quantity_TOC_sRGB
+    from OCP.TCollection import TCollection_ExtendedString
+    from OCP.TDataStd import TDataStd_Name
+    from OCP.TDocStd import TDocStd_Document
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.XCAFDoc import XCAFDoc_ColorSurf, XCAFDoc_DocumentTool
+
+    from cadvert.export import document_bytes
+
+    doc = TDocStd_Document(TCollection_ExtendedString("XmlOcaf"))
+    shapes, colors = (tool(doc.Main()) for tool in (XCAFDoc_DocumentTool.ShapeTool_s, XCAFDoc_DocumentTool.ColorTool_s))
+
+    def rgb(text):
+        return Quantity_Color(*(v / 255 for v in bytes.fromhex(text[1:])), Quantity_TOC_sRGB)
+
+    root = shapes.NewShape()
+    TDataStd_Name.Set_s(root, TCollection_ExtendedString("Machine"))
+    box = BRepPrimAPI_MakeBox(10.0, 10.0, 10.0).Shape()
+    for name, shape in (("Box", box), ("Pin", BRepPrimAPI_MakeCylinder(2.0, 30.0).Shape())):
+        label = shapes.AddShape(shape, False)
+        TDataStd_Name.Set_s(label, TCollection_ExtendedString(name))
+        shapes.AddComponent(root, label, TopLoc_Location())
+        if name == "Box":
+            if whole:
+                colors.SetColor(label, rgb(whole), XCAFDoc_ColorSurf)
+            it = TopExp_Explorer(shape, TopAbs_FACE)
+            for color in faces:
+                colors.SetColor(shapes.AddSubShape(label, it.Current()), rgb(color), XCAFDoc_ColorSurf)
+                it.Next()
+    shapes.UpdateAssemblies()
+    path.write_bytes(document_bytes(doc, "Machine"))
+
+
+@pytest.mark.parametrize("given, seen", [
+    ({"whole": "#8aa0b4"}, "#8aa0b4"),
+    ({"faces": ["#ff0000", "#336699", "#336699", "#336699", "#336699"]}, "#336699"),      # most of its faces
+    ({"whole": "#8aa0b4", "faces": ["#ff0000", "#ff0000"]}, "#8aa0b4"),                     # only a mark on it
+])
+def test_a_part_has_the_colour_one_sees_most(tmp_path, given, seen):
+    _coloured_step(tmp_path / "a.step", **given)
+    info = cadvert.analyze(tmp_path / "a.step").assembly
+    assert [(i.name, i.color) for i in info.instances] == [("Box", seen), ("Pin", "")]
+    assert info.colors() == [seen, PALETTE[1]]           # the palette's blue is too near these

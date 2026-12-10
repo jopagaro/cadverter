@@ -18,7 +18,9 @@ Binary layout (little-endian), version 1:
     float32[3P]             edge points
     uint32[2S]              edge segments, as pairs of edge-point indices
 
-The header carries the counts (V, T, F, P, S), the bounding box and the units.
+The header carries the counts (V, T, F, P, S), the bounding box and the units. An assembly's also
+has ``components``: ``[{"name", "color", "first", "count"}, …]``, one per placed copy in face
+order, where ``first`` is the 0-based index of its first face and ``count`` how many follow on.
 """
 
 from __future__ import annotations
@@ -31,11 +33,12 @@ import numpy as np
 MAGIC = b"CVM1"
 
 
-def build_view_mesh(shape, graph=None, units: str = "mm") -> bytes:
+def build_view_mesh(shape, graph=None, units: str = "mm", assembly=None) -> bytes:
     """Tessellate *shape* for display and pack it in the format described above.
 
     *graph* (a TopologyGraph) is optional; with it, seam edges — the line where a cylinder's
-    surface wraps onto itself — are left out, as every CAD viewer does.
+    surface wraps onto itself — are left out, as every CAD viewer does. *assembly* (an
+    AssemblyInfo) adds which faces belong to which component, and its colour.
     """
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
     from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
@@ -92,6 +95,8 @@ def build_view_mesh(shape, graph=None, units: str = "mm") -> bytes:
         "edge_segments": int(len(edge_segments)),
         "bbox": [float(v) for v in (*lo, *hi)],
     }
+    if assembly and assembly.instance_count > 1:
+        header["components"] = component_ranges(assembly, len(ranges))
     head = json.dumps(header).encode()
     head += b" " * (-len(head) % 4)
     return b"".join([
@@ -99,6 +104,28 @@ def build_view_mesh(shape, graph=None, units: str = "mm") -> bytes:
         pos.tobytes(), nrm.tobytes(), idx.tobytes(), ranges.tobytes(),
         edge_points.astype(np.float32).tobytes(), edge_segments.astype(np.uint32).tobytes(),
     ])
+
+
+def component_ranges(assembly, faces: int) -> list[dict]:
+    """Which run of faces each placed component is, for a view to colour or pick it whole.
+
+    Faces are numbered component by component, so a component is one run; a file that mixes them
+    gives a component with several runs an entry for each, and faces of no component have none.
+    """
+    colors = assembly.colors()
+    out: list[dict] = []
+    last = None
+    for face in range(1, faces + 1):
+        owner = assembly.face_owner.get(face)
+        if owner is None:
+            last = None
+        elif owner == last:
+            out[-1]["count"] += 1
+        else:
+            out.append({"name": assembly.instances[owner].name, "color": colors[owner],
+                        "first": face - 1, "count": 1})
+            last = owner
+    return out
 
 
 def read_header(data: bytes) -> dict:
