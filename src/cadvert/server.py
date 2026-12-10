@@ -586,9 +586,8 @@ BUILDINGS:
 counter-clockwise on the rooms' inside faces use "right", on the outside faces "left"). Walls are \
 filled grey, and walls that meet join cleanly. Never split a wall or draw a door by hand — cut \
 "openings": [{"type": "door" | "double_door" | "sliding_door" | "garage_door" | "window" | \
-"opening", "segment": 1 (which stretch of the run: 1 is first point to second), "at": distance \
-from that stretch's start to the MIDDLE of the opening, "width", "hinge": "start" | "end" (the \
-jamb nearer the stretch's start or its end), "swing": "left" | "right" (the side it opens to, \
+"opening", "at": [x, y] on the wall, the MIDDLE of the opening, "width", "hinge": "start" | "end" \
+(the jamb nearer the start or the end of that stretch, walking along the points), "swing": "left" | "right" (the side it opens to, \
 walking along the points), "label": "D1"}].
 - symbol: "name", "at", "angle", optional "size" [width, depth]. Its real size is built in. "at" \
 is the middle of its BACK edge, which at angle 0 is the top: it stands against a wall above it, \
@@ -603,7 +602,8 @@ ANNOTATION:
 row of its own on that side of the view, the shortest nearest. (Give "offset" instead only to put \
 one somewhere special, such as inside a room: the distance from the points to the dimension line, \
 + up or right, - down or left.) "type": "chain" with "points" [[x, y], …] measures from each to \
-the next in one row — use it for rooms, openings and hole spacings. Others: "aligned" (along a \
+the next in one row — use it for rooms and hole spacings. For a wall's openings use "type": "chain", \
+"along": the wall's id, and "side": its points are found for you, from corner to corner. Others: "aligned" (along a \
 slope, with "offset"); "radius" or "diameter" ("center" and "radius" or "diameter"; the label \
 finds its place); "angular" ("center", "from", "to" — a point on each arm, counter-clockwise). \
 "text" replaces the number, "<>" in it being the measured value: "<> TYP", "Ø<> H7". The R or Ø of \
@@ -649,8 +649,9 @@ needed to make it given once — overall sizes, hole sizes as callouts, hole pos
 depths; a section for anything that can't be seen from outside; material, finish and tolerances in \
 the title block, the rest as notes.
 - A floor plan: walls with real openings, furniture and fixtures in every room with room to walk \
-and for doors to open, a "label" in the middle of each room clear of the furniture, a chain for \
-the rooms or openings and one overall dimension on two sides, a north arrow and a scale bar.
+and for doors to open, worktops as rects on a FIXTURES layer behind the sink and hob, a "label" in \
+the middle of each room clear of the furniture, a chain "along" each outside wall that has openings \
+and one overall dimension on two sides, a north arrow and a scale bar.
 - A site plan: PROPERTY boundary, buildings with a light hatch or none, setbacks to the boundary, \
 road, drive, trees, areas in the labels, a north arrow and a scale bar.
 - Capitals for notes and labels on the drawing."""

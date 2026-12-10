@@ -162,7 +162,7 @@ class Drafting:
             raise RecipeError("\"openings\" must be a list, e.g. [{\"type\": \"door\", \"at\": 900, \"width\": 900}]")
         for k, o in enumerate(openings, start=1):
             try:
-                cuts.append(self._opening_cut(o, pts, segments))
+                cuts.append(self._opening_cut(o, pts, segments, max(map(abs, sides))))
             except RecipeError as exc:
                 raise RecipeError(f"opening {k}: {exc}") from None
         cuts.sort(key=lambda c: (c[0], c[1]))
@@ -210,7 +210,7 @@ class Drafting:
         return pieces, jambs
 
     @staticmethod
-    def _opening_cut(o, pts: list, segments: int) -> tuple[int, float, float, dict]:
+    def _opening_cut(o, pts: list, segments: int, thickness: float) -> tuple[int, float, float, dict]:
         if not isinstance(o, dict):
             raise RecipeError("each opening is an object with \"type\", \"at\" and \"width\"")
         bad = set(o) - {"type", "segment", "at", "width", "hinge", "swing", "label", "id", "note"}
@@ -223,11 +223,28 @@ class Drafting:
             raise RecipeError("\"hinge\" must be \"start\" or \"end\": the jamb nearer the segment's start or its end")
         if o.get("swing", "left") not in ("left", "right"):
             raise RecipeError("\"swing\" must be \"left\" or \"right\": the side the door opens to, walking along the wall")
+        spot = o.get("at") if isinstance(o.get("at"), list) else None
         seg = o.get("segment", 1)
         if isinstance(seg, bool) or not isinstance(seg, int) or not 1 <= seg <= segments:
             raise RecipeError(f"\"segment\" must be a whole number from 1 to {segments} (segment 1 runs from the "
                               "first point to the second)")
-        width, middle = _number(o, "width"), _number(o, "at")
+        width = _number(o, "width")
+        if spot is None:
+            middle = _number(o, "at")
+        elif not _is_point(spot):
+            raise RecipeError("\"at\" must be a point [x, y] on the wall, or the distance along the segment")
+        else:
+            along = []                # (how far the point is from a segment, the segment, how far along it)
+            for k in range(1, segments + 1):
+                (ax, ay), (bx, by) = pts[k - 1], pts[k % len(pts)]
+                length = math.hypot(bx - ax, by - ay)
+                s = ((spot[0] - ax) * (bx - ax) + (spot[1] - ay) * (by - ay)) / length
+                t = min(max(s, 0.0), length)
+                along.append((math.dist(spot, (ax + (bx - ax) * t / length, ay + (by - ay) * t / length)), k, s))
+            away, seg, middle = min(a for a in along if "segment" not in o or a[1] == seg)
+            if away > thickness * 1.05:
+                raise RecipeError(f"[{spot[0]:g}, {spot[1]:g}] isn't on this wall: its nearest stretch, segment {seg}, "
+                                  f"is {away:g} away")
         if width <= 0:
             raise RecipeError("\"width\" must be more than zero")
         a, b = pts[seg - 1], pts[seg % len(pts)]
@@ -235,7 +252,8 @@ class Drafting:
         s0, s1 = middle - width / 2, middle + width / 2
         if s0 < -1e-6 * length or s1 > length * (1 + 1e-6):
             raise RecipeError(f"it runs from {s0:g} to {s1:g} along segment {seg}, which is {length:g} long "
-                              "(\"at\" is the distance from the segment's start to the middle of the opening)")
+                              "(\"at\" is the middle of the opening: a point [x, y] on the wall, or the distance "
+                              "from the segment's start)")
         return seg - 1, max(s0, 0.0), min(s1, length), o
 
     def draw_opening(self, o: dict, one, two) -> list:
@@ -535,13 +553,14 @@ class Drafting:
 
     def plan_dimensions(self, views: list) -> None:
         """Give every dimension without an "offset" a side of its view and a row there: the
-        shortest nearest the shape, chains in one row, none crossing another."""
+        shortest nearest the shape, chains in one row and inside the overall size, none crossing
+        another."""
         rows: dict[tuple, list[list[tuple[float, float]]]] = {}
         waiting = []
         for i, s in self.dimensions:
             if not self._places_itself(s):
                 continue
-            points = self._measured(s)
+            points = self._guarded(i, s, lambda s=s: self._measured(s))
             x = (min(p[0] for p in points), max(p[0] for p in points))
             y = (min(p[1] for p in points), max(p[1] for p in points))
             box = self._guarded(i, s, lambda s=s: self._around(s)) or self._view_of(points, views)
@@ -552,8 +571,10 @@ class Drafting:
                 side = ("top" if middle[0] > middle[1] + 1e-9 else "bottom") if wide else (
                     "left" if middle[0] < middle[1] - 1e-9 else "right")
             lo, hi = x if side in ("top", "bottom") else y
-            waiting.append((hi - lo, i, side, box, lo, hi))
-        for length, i, side, box, lo, hi in sorted(waiting, key=lambda w: (round(w[0], 9), w[1])):
+            stops = sorted(p[0] if side in ("top", "bottom") else p[1] for p in points)
+            longest = max(b - a for a, b in zip(stops, stops[1:]))
+            waiting.append(((round(longest, 9), len(points) == 2, i), side, box, lo, hi))
+        for (_, _, i), side, box, lo, hi in sorted(waiting, key=lambda w: w[0]):
             taken = rows.setdefault((side, box), [])
             # Beyond every row that holds something this one spans, so no extension line is crossed.
             row = 0
@@ -578,9 +599,42 @@ class Drafting:
         (ax, ay), (bx, by) = s["from"], s["to"]
         return abs(ax - bx) < 1e-9 or abs(ay - by) < 1e-9
 
-    @staticmethod
-    def _measured(s: dict) -> list:
+    def _measured(self, s: dict) -> list:
+        if "along" in s:
+            return self._wall_stops(s)
         return [tuple(p) for p in s["points"]] if s.get("type") == "chain" else [tuple(s["from"]), tuple(s["to"])]
+
+    def _wall_stops(self, s: dict) -> list:
+        """The ends of a wall's stretches that face a side, and of the openings in them: what a
+        chain "along" it measures, so its numbers are those of the wall as drawn."""
+        side, name = SIDES[str(s["side"]).lower()], s["along"]
+        runs = [self.runs[i] for i, op in self.ops.items() if op.get("id") == name and i in self.runs]
+        if not runs:
+            raise RecipeError(f"no wall has the \"id\" {name!r}")
+        k = 0 if side in ("top", "bottom") else 1              # the way the chain runs
+        sign = 1 if side in ("top", "right") else -1
+        facing = []
+        for pts, closed, cuts in runs:
+            turn = sum(ax * by - bx * ay for (ax, ay), (bx, by) in zip(pts, pts[1:] + pts[:1]))
+            for seg, (a, b) in enumerate(zip(pts, pts[1:] + (pts[:1] if closed else []))):
+                if abs(a[1 - k] - b[1 - k]) > 1e-6 * math.dist(a, b):
+                    continue                                   # not square to this side
+                # Walking round a ring, what is outside lies to one hand.
+                out = a[0] - b[0] if k == 0 else b[1] - a[1]
+                if closed and out * turn * sign <= 0:
+                    continue
+                u = [(b[0] - a[0]) / math.dist(a, b), (b[1] - a[1]) / math.dist(a, b)]
+                ends = [(a[0] + u[0] * d, a[1] + u[1] * d) for n, s0, s1 in cuts if n == seg for d in (s0, s1)]
+                facing.append((a[1 - k] * sign, [a, *ends, b]))
+            if not closed and facing:
+                furthest = max(level for level, _ in facing)
+                facing = [f for f in facing if f[0] == furthest]
+        stops: dict[float, tuple] = {}
+        for level, points in sorted(facing, key=lambda f: f[0]):
+            stops.update({round(p[k], 6): tuple(p) for p in points})
+        if len(stops) < 2:
+            raise RecipeError(f"{name!r} has no straight stretch facing the {side}")
+        return [stops[v] for v in sorted(stops)]
 
     def _around(self, s: dict):
         """The box of the step(s) a dimension is asked to stand next to."""
@@ -625,7 +679,17 @@ class Drafting:
                 low, high = sorted((a[1 - across], b[1 - across]))
                 reach = {"top": high - box[3], "bottom": box[1] - low, "left": box[0] - low, "right": high - box[2]}[side]
                 return max(reach / f, 0.0) + SECTION_MM
-        return 4.0 if self.tagged else 0.0
+        # The number stands between the line and the shape on two of the sides: keep it off the
+        # end of a centre line there.
+        clear = FIRST_ROW_MM - (5.0 if side in ("right", "bottom") else 1.0)
+        reach = 0.0
+        for e in self.axes:
+            (ax, ay, _), (bx, by, _) = e.dxf.start, e.dxf.end
+            low, high = (min(ax, bx), min(ay, by)), (max(ax, bx), max(ay, by))
+            if low[0] < box[2] and high[0] > box[0] and low[1] < box[3] and high[1] > box[1]:
+                out = {"top": high[1] - box[3], "bottom": box[1] - low[1], "left": box[0] - low[0], "right": high[0] - box[2]}[side]
+                reach = max(reach, out / f if out / f < FIRST_ROW_MM * 1.5 else 0.0)
+        return max(reach - clear, (4.0 if upright else 7.0) if self.tagged else 0.0)
 
     # ── callouts that find their own room ─────────────────────────────────────
 
@@ -1108,8 +1172,9 @@ def spread(steps: list, room: tuple[list, list]) -> list:
                 s[key] = point(s[key])
         if isinstance(s.get("points"), list):
             s["points"] = [step(p) if isinstance(p, dict) else point(p) for p in s["points"]]
-        if isinstance(s.get("holes"), list):
-            s["holes"] = [step(h) for h in s["holes"]]
+        for key in ("holes", "openings"):
+            if isinstance(s.get(key), list):
+                s[key] = [step(h) for h in s[key]]
         pattern, mirror = s.get("pattern"), s.get("mirror")
         if isinstance(pattern, dict) and pattern.get("type") == "polar":
             s["pattern"] = {**pattern, "center": point(pattern.get("center", [0.0, 0.0]))}

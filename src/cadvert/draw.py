@@ -97,7 +97,7 @@ _FIELDS = {
     "text":        {"text", "at", "height", "align", "angle", "style"} | _STYLE | _COPY,
     "leader":      {"points", "at", "text", "height"} | _STYLE,
     "center_mark": {"center", "size"} | _STYLE | _COPY,
-    "dimension":   {"type", "from", "to", "points", "side", "around", "offset", "center", "radius",
+    "dimension":   {"type", "from", "to", "points", "along", "side", "around", "offset", "center", "radius",
                     "diameter", "angle", "text"} | {"layer", "color"},
     "view_title":  {"text", "at", "under"},
     "notes":       {"items", "title", "at"},
@@ -264,6 +264,8 @@ class _Drawing(Drafting):
         self.notes_box = None                 # where notes go on it: x, y, width
         self.table_drop = 0.0
         self.paper_unit = 1.0                 # drawing units per paper millimetre
+        self.runs: dict[int, tuple] = {}      # walls: their points, whether a ring, and the cuts in them
+        self.axes: list = []                  # centre lines
         self.tagged = False                   # doors or windows have tags
         self.beside: list[tuple] = []         # (point, box): annotation, and what it belongs to
         self.titled: set[tuple] = set()       # the views with a title
@@ -462,15 +464,17 @@ class _Drawing(Drafting):
                 raise RecipeError("two consecutive points are the same")
         t = _positive(s, "thickness")
         justify = s.get("justify", "center")
-        sides = {"center": (t / 2, -t / 2), "left": (0.0, t), "right": (0.0, -t)}.get(justify)
+        sides = {"center": (t / 2, -t / 2), "left": (0.0, t), "right": (0.0, -t)}.get(str(justify))
         if sides is None:
             raise RecipeError("\"justify\" must be \"center\", \"left\" or \"right\"")
         attribs = self._attribs(s, "WALLS")
         self.architectural = True
         openings = s.get("openings") or []
         jambs: list = []
+        cuts: list = []
         if openings:
             pieces, jambs = self.wall_chunks(pts, sides, closed, openings)
+            cuts = [self._opening_cut(o, pts, len(pts) if closed else len(pts) - 1, t)[:3] for o in openings]
             loops = [("poly", [(x, y, 0.0) for x, y in piece], True) for piece in pieces]
         else:
             one, two = ([tuple(v)[:2] for v in offset_vertices_2d(pts, off, closed=closed)] for off in sides)
@@ -479,6 +483,7 @@ class _Drawing(Drafting):
                          ("poly", [(x, y, 0.0) for x, y in two], True)]
             else:
                 loops = [("poly", [(x, y, 0.0) for x, y in one + two[::-1]], True)]
+        self.runs[self.step] = ([tuple(p)[:2] for p in pts], closed, cuts)
         made = [self._add_loop(loop, attribs) for loop in loops]
         hatch = s.get("hatch", {"pattern": "solid", "color": 253})
         if hatch not in (None, False, "none"):
@@ -737,7 +742,11 @@ class _Drawing(Drafting):
             box = (min(xs), min(ys), max(xs), max(ys))
         span = max(box[2] - box[0], box[3] - box[1], MIN_SIZE)
         # Centre lines reach past the shape they belong to; dimensions line up on the shape.
-        solid = [e for e in geometry if e.dxf.layer.upper() not in ("CENTER", "SECTION")] or geometry
+        def axis(e) -> bool:
+            return bool(re.search(r"CENT(ER|RE)|AXIS|AXES|PCD", e.dxf.layer.upper()))
+
+        self.axes = [e for e in geometry if e.dxftype() == "LINE" and axis(e)]
+        solid = [e for e in geometry if not axis(e) and e.dxf.layer.upper() != "SECTION"] or geometry
         self.view_boxes = self.views(solid, span) or [box]
         self.plan_dimensions(self.view_boxes)
 
@@ -961,7 +970,7 @@ class _Drawing(Drafting):
                                     f"{paper}:{real}")
             return real / paper / self.mm_per_unit
         # Room the dimension rows need, whatever the scale.
-        rows = {side: FIRST_ROW_MM + n * ROW_MM - ROW_MM / 2 + (SECTION_MM if any(op == "section_line" for _, op, _ in self.late) else 4 if self.tagged else 0)
+        rows = {side: FIRST_ROW_MM + n * ROW_MM - ROW_MM / 2 + (SECTION_MM if any(op == "section_line" for _, op, _ in self.late) else 0 if not self.tagged else 4 if side in ("top", "bottom") else 7)
                 for side, n in self.row_counts.items() if n}
         feet = self.units == "ft" or (self.units == "in" and self.architectural)
         scales = IMPERIAL_SCALES if feet else [(p, r, f"{p}:{r}") for p, r in _SCALES]
@@ -1402,10 +1411,17 @@ def _check_dimension(s: dict) -> None:
             raise RecipeError("give \"side\" (the dimension finds its own row) or \"offset\", not both")
         if kind in ("aligned", "radius", "diameter", "angular"):
             raise RecipeError(f"{kind} dimensions don't take a \"side\"")
-    if kind == "chain":
+    if "along" in s:
+        if kind not in ("linear", "chain"):
+            raise RecipeError("only a chain runs \"along\" a wall")
+        if not isinstance(s["along"], str) or "side" not in s:
+            raise RecipeError("a chain \"along\" a wall needs that wall's \"id\" and the \"side\" to measure")
+        if {"points", "from", "to"} & set(s):
+            raise RecipeError("a chain \"along\" a wall finds its own points: leave yours out")
+    elif kind == "chain":
         raw = s.get("points")
-        if not isinstance(raw, list) or len(raw) < 3:
-            raise RecipeError("a chain needs \"points\": at least three, measured one to the next")
+        if not isinstance(raw, list) or len(raw) < 2:
+            raise RecipeError("a chain needs \"points\", measured one to the next, or \"along\": a wall's \"id\"")
         for k, p in enumerate(raw):
             _vec2(p, f"points[{k}]")
     elif kind in ("linear", "horizontal", "vertical", "aligned"):

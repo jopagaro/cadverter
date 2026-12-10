@@ -283,6 +283,69 @@ def test_a_hatch_leaves_a_gap_behind_a_label():
             assert math.hypot(ax + (bx - ax) * t - 5, ay + (by - ay) * t - 6) > .2
 
 
+ROOM = {"op": "wall", "id": "walls", "points": [[0, 0], [4000, 0], [4000, 3500], [0, 3500]], "closed": True,
+        "thickness": 150, "justify": "right"}
+
+
+def measured(d, horizontal=None):
+    """Each linear dimension as (height or position of its line, what it measures)."""
+    found = []
+    for e in d.doc.modelspace().query("DIMENSION"):
+        flat = abs(e.dxf.get("angle", 0)) < 1
+        if horizontal in (None, flat):
+            found.append((e.dxf.defpoint.y if flat else e.dxf.defpoint.x, round(e.get_measurement())))
+    return found
+
+
+def test_openings_stand_at_a_point_on_the_drawing():
+    # The third stretch runs right to left; the point says where the window is all the same.
+    openings = [{"type": "window", "at": [1800, 3500], "width": 1200}, {"type": "door", "at": [4075, 900], "width": 800}]
+    by_point = draw({**ROOM, "openings": openings})
+    by_distance = draw({**ROOM, "openings": [{**openings[0], "segment": 3, "at": 2200},
+                                             {**openings[1], "segment": 2, "at": 900}]})
+    assert by_point.steps[0] == by_distance.steps[0]
+    lines = [drawing_preview(d.doc)["strokes"] for d in (by_point, by_distance)]
+    assert lines[0] == lines[1]
+    with pytest.raises(RecipeError, match="isn't on this wall"):
+        draw({**ROOM, "openings": [{"type": "door", "at": [2000, 1500], "width": 800}]})
+
+
+def test_a_chain_along_a_wall_measures_the_wall_as_drawn():
+    walls = {**ROOM, "openings": [{"type": "window", "at": [1800, 3500], "width": 1200},
+                                  {"type": "door", "at": [3300, 0], "width": 900}]}
+    chain = {"op": "dimension", "type": "chain", "along": "walls"}
+    assert [v for _, v in measured(draw(walls, {**chain, "side": "top"}))] == [1200, 1200, 1600]
+    assert [v for _, v in measured(draw(walls, {**chain, "side": "bottom"}))] == [2850, 900, 250]
+    assert [v for _, v in measured(draw(walls, {**chain, "side": "left"}))] == [3500]
+    # Drawn the other way round, and one corner cut out: the same wall, both of the stretches at the top.
+    ell = {**ROOM, "points": [[0, 0], [0, 3500], [2500, 3500], [2500, 2000], [4000, 2000], [4000, 0]], "justify": "left",
+           "openings": [{"type": "window", "at": [1000, 3500], "width": 1000}]}
+    assert [v for _, v in measured(draw(ell, {**chain, "side": "top"}))] == [500, 1000, 1000, 1500]
+    with pytest.raises(RecipeError, match="no wall has the"):
+        draw(walls, {**chain, "along": "house", "side": "top"})
+    with pytest.raises(RecipeError, match="finds its own points"):
+        draw(walls, {**chain, "side": "top", "points": [[0, 0], [1, 0]]})
+
+
+def test_the_overall_size_goes_outside_the_chain():
+    d = draw({"op": "rect", "corner": [0, 0], "size": [180, 30]},
+             {"op": "dimension", "from": [0, 0], "to": [180, 0], "side": "bottom"},
+             {"op": "dimension", "type": "chain", "points": [[0, 0], [40, 0], [140, 0], [180, 0]], "side": "bottom"})
+    rows = measured(d)
+    overall = next(y for y, v in rows if v == 180)
+    assert all(y > overall for y, v in rows if v != 180)
+
+
+def test_a_centre_line_stays_out_of_the_numbers():
+    d = draw({"op": "rect", "corner": [0, 0], "size": [180, 30]},
+             {"op": "line", "from": [-8, 15], "to": [188, 15], "layer": "CENTERLINE"},
+             {"op": "dimension", "from": [180, 0], "to": [180, 30], "side": "right", "text": "Ø<>"},
+             {"op": "dimension", "from": [0, 0], "to": [0, 30], "side": "left"}, {"op": "sheet", "size": "A3"})
+    for text, (x0, y0, x1, y1) in texts(d):
+        if "30" in text:
+            assert x0 > 188 or x1 < -8
+
+
 def test_layers_look_as_their_names_say():
     d = draw({"op": "line", "from": [0, 0], "to": [10, 0], "layer": "CENTER"},
              {"op": "line", "from": [0, 5], "to": [10, 5], "layer": "HIDDEN LINES"},
