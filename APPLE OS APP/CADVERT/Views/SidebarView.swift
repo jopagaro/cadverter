@@ -13,7 +13,10 @@ struct SidebarView: View {
                     DropzoneView()
                 }
                 if model.serverConfig?.design == true {
-                    DesignButton()
+                    DesignButton(kind: .part)
+                }
+                if model.serverConfig?.drawing == true {
+                    DesignButton(kind: .drawing)
                 }
                 if let done = model.doneLabel {
                     ProgressRow(label: done, percent: 100)
@@ -92,19 +95,25 @@ struct DropzoneView: View {
 
 /// Start a part from a description instead of a file.
 struct DesignButton: View {
+    var kind: DesignKind
     @Environment(AppModel.self) private var model
     @Environment(\.palette) private var p
     @State private var hover = false
 
+    private var enabled: Bool { kind == .drawing ? model.canDraw : model.canDesign }
+
     var body: some View {
-        Button { Task { await model.newDesign() } } label: {
+        Button { Task { await model.newDesign(kind) } } label: {
             HStack(spacing: 8) {
-                Image(systemName: "wand.and.stars")
+                Image(systemName: kind == .drawing ? "pencil.and.ruler" : "wand.and.stars")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(hover ? p.accent : p.textMuted)
+                    .frame(width: 16)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Design a new part").typo(12, .medium).foregroundStyle(p.text)
-                    Text("Describe it and AI builds the solid").typo(10, .medium).foregroundStyle(p.textDim)
+                    Text(kind == .drawing ? "Make a 2D drawing" : "Design a new part")
+                        .typo(12, .medium).foregroundStyle(p.text)
+                    Text(kind == .drawing ? "Describe it and AI draws a DXF" : "Describe it and AI builds the solid")
+                        .typo(10, .medium).foregroundStyle(p.textDim)
                 }
                 Spacer(minLength: 0)
             }
@@ -115,11 +124,12 @@ struct DesignButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!model.canDesign || model.streaming)
-        .opacity(model.canDesign ? 1 : 0.5)
+        .disabled(!enabled || model.streaming)
+        .opacity(enabled ? 1 : 0.5)
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.15), value: hover)
-        .help("Start a new part from a description")
+        .help(kind == .drawing ? "Start a new 2D drawing from a description"
+                               : "Start a new part from a description")
     }
 }
 
@@ -153,13 +163,20 @@ struct PartInfoCard: View {
     var body: some View {
         let s = session.summary
         VStack(alignment: .leading, spacing: 0) {
-            SectionLabel(text: "Part Info").padding(.bottom, 10)
+            SectionLabel(text: session.isDrawing ? "Drawing Info" : "Part Info").padding(.bottom, 10)
 
             InfoRow(key: "File") { Text(session.filename).lineLimit(1).truncationMode(.middle) }
             InfoRow(key: "Format") { Badge(text: session.format, style: session.isMesh ? .orange : .blue) }
             if let schema = s.schema, !schema.isEmpty { InfoRow(key: "Schema") { Text(schema) } }
             InfoRow(key: "Units") { Text(session.units) }
-            if !session.isMesh {
+            if session.isDrawing {
+                if let n = s.entities { InfoRow(key: "Entities") { Text("\(n)") } }
+                if let n = s.layers { InfoRow(key: "Layers") { Text("\(n)") } }
+                if let sheet = s.sheet {
+                    InfoRow(key: "Sheet") { Text(sheet.replacingOccurrences(of: "_", with: " ")) }
+                }
+                if let scale = s.scale { InfoRow(key: "Scale") { Text(scale) } }
+            } else if !session.isMesh {
                 if let f = s.faces { InfoRow(key: "Faces") { Text("\(f)") } }
                 if let e = s.edges { InfoRow(key: "Edges") { Text("\(e)") } }
                 if let b = s.bodies { InfoRow(key: "Bodies") { Text("\(b)") } }
@@ -172,7 +189,7 @@ struct PartInfoCard: View {
             let feats = s.sortedFeatures
             if !feats.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    SectionLabel(text: "Detected Features").padding(.bottom, 6)
+                    SectionLabel(text: session.isDrawing ? "Contents" : "Detected Features").padding(.bottom, 6)
                     ForEach(feats, id: \.name) { f in
                         HStack {
                             Text(f.name.replacingOccurrences(of: "_", with: " "))

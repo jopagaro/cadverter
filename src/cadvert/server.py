@@ -3,7 +3,9 @@
 Endpoints:
   GET  /                        → UI (index.html)
   POST /convert                 → upload CAD file, run full pipeline, return Tier 0 + images
-  POST /design                  → start a design session: the model builds a part from a recipe
+  POST /design                  → start a design session: the model builds a part (or, with
+                                  {"kind": "drawing"}, draws a 2D drawing) from a recipe
+  GET  /drawing/{session_id}    → a drawing session's drawing as lines and fills, for a 2D view
   POST /chat/{session_id}       → stream an LLM response (OpenAI or Claude) with Tier 0 context + tool calling
   POST /tool/{session_id}       → run one geometry tool directly (for clients running their own LLM)
   GET  /tools                   → tool definitions
@@ -507,6 +509,114 @@ BUILD_TOOL = {
 }
 BUILD_TOOL_NAME = BUILD_TOOL["function"]["name"]
 
+_DRAWING_GUIDE = """\
+Draw, or redraw, the 2D drawing from a recipe: optional layers, then an ordered list of steps. \
+Always send the WHOLE recipe — it replaces the previous drawing. Returns an analysis of what was \
+drawn (extents, layers, every dimension's measured value, the texts, circles), where each step \
+drew, and warnings — or the step that failed and why.
+
+CONVENTIONS: "units": "mm" (default), "cm", "m", "in" or "ft". Every coordinate and size is in \
+those units at FULL SIZE — never pre-scale; a sheet's scale takes care of printing. Points are \
+[x, y], X to the right, Y up. Angles are degrees, counter-clockwise from +X.
+
+LAYERS: "layers": [{"name": "WALLS", "color": "red" | 1-255 | "#rrggbb", "linetype": \
+"continuous" | "dashed" | "hidden" | "center" | "phantom" | "dot" | "dashdot", "lineweight": 0.5 \
+(pen width in mm)}]. Every step takes "layer" (a new name is made on first use) and may override \
+"color", "linetype" and "lineweight". CENTER (red centre lines), HIDDEN (dashed), DIMENSIONS, \
+HATCH and TEXT are ready to use.
+
+SHAPES:
+- line: "from", "to".
+- polyline: "points" [[x, y], …], where a point may instead be {"to": [x, y], "through": [x, y]} — \
+an arc from the previous point; "closed": true; "corner_radius": r rounds the corners between \
+straight segments.
+- rect: "size" [w, h], placed by "corner" (lower-left) or "center"; "corner_radius"; "angle".
+- circle: "center", "diameter" (or "radius"); "center_mark": true adds centre lines.
+- arc: "center", "radius", "start_angle", "end_angle" (counter-clockwise) — or "from", "through", "to".
+- ellipse: "center", "size" [w, h], "angle".
+- slot: "center", "length" (end to end), "width", "angle".
+- polygon (regular): "center", "sides", "across_flats" (or "diameter" across corners), "angle".
+- wall: two parallel lines — "points" along the wall, "thickness", "justify": "center" | "left" | \
+"right" (the side of the points the wall lies on, walking along them), "closed": true for a ring \
+of walls. A run's points turn corners, so draw walls that meet as one run (corners then join \
+cleanly); split a run only to leave an opening for a door or window.
+- center_mark: "center", "size" (the diameter it marks).
+Closed shapes (rect, circle, ellipse, slot, polygon, a closed polyline) and walls take "hatch": \
+"solid", a pattern ("ANSI31" general section, "ANSI37" crosshatch, "AR-CONC" concrete, "AR-SAND", \
+"EARTH", "BRICK", "STEEL", …) or {"pattern", "scale", "angle", "color"}. Hatch spacing is set from \
+the drawing's scale; "scale" only multiplies it (2 = twice as far apart), so leave it out. Closed shapes also take \
+"holes": [shapes, each with its own "op"] — drawn, and left out of the hatch — and "outline": false \
+to draw only the hatch.
+
+ANNOTATION — text and dimension sizes are worked out from the drawing's scale; leave "height" out \
+unless the user asks for a size:
+- text: "text" ("\\n" starts a new line), "at", "align": "left" | "center" | "right" | \
+"middle_center" | "top_left" | … | "bottom_right", "angle", "height".
+- dimension: "type" "linear" (the default: horizontal or vertical when the points line up, \
+otherwise aligned), "horizontal", "vertical" or "aligned", with "from", "to" and "offset" — the \
+distance from the measured points to the dimension line, + above / to the right, − below / to the \
+left (for an aligned one, + is to the left walking from → to); "radius" or "diameter", with "center", "radius" (or "diameter") and the leader's "angle"; \
+"angular", with "center", "from" and "to" (a point on each arm, measured counter-clockwise from \
+"from") and "offset" (the arc's radius). "text" replaces the number; "<>" in it is the measured \
+value, e.g. "<> TYP" or "4x Ø<>". A dimension labelled like this ("DOOR <>") needs no separate \
+text saying the same; keep every label clear of the others and of the lines.
+- leader: "points" starting at the arrow's tip, "text" at the last point.
+
+COPIES (shapes and text): "pattern": {"type": "linear", "direction": [dx, dy], "count": n, \
+"spacing": s, optional "direction2", "count2", "spacing2"} or {"type": "polar", "count": n, \
+"center": [x, y], "angle": 360} — the first copy is the original; "mirror": {"x": value} adds a \
+copy mirrored across the vertical line x = value ({"y": value}: the horizontal line).
+
+SHEET (optional, once): {"op": "sheet", "size": "A4" | "A3" | "A2" | "A1" | "A0" | "letter" | \
+"tabloid" | "ANSI B" … | "ARCH D" …, "orientation": "landscape" | "portrait", "scale": "1:50" \
+(left out: the largest standard scale that fits), "title", "number", "revision", "drawn_by", \
+"date", "company", "material"} — a border and title block around the drawing, sized to print at \
+that scale.
+
+Any step may carry an "id" (errors and warnings name it) and a "note".
+
+GOOD PRACTICE: work out every coordinate before writing steps, with the origin at a sensible \
+corner or centre; put things on layers (OUTLINE, HIDDEN, CENTER, DIMENSIONS, TEXT — or WALLS, \
+DOORS, WINDOWS, FURNITURE for plans); dimension the sizes someone would make it from, outside the \
+shape, a few text heights away; add a sheet when the user wants something to print or send."""
+
+DRAW_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "make_drawing",
+        "description": _DRAWING_GUIDE,
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name":  {"type": "string", "description": "Short name for the drawing, e.g. 'Kitchen plan'"},
+                "units": {"type": "string", "enum": ["mm", "cm", "m", "in", "ft"], "description": "Default mm"},
+                "layers": {
+                    "type": "array",
+                    "description": "Layers to set up before drawing (optional)",
+                    "items": {"type": "object", "properties": {"name": {"type": "string"}},
+                              "required": ["name"]},
+                },
+                "steps": {
+                    "type": "array",
+                    "description": "The steps, in order",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": {"type": "string", "enum": [
+                                "line", "polyline", "rect", "circle", "arc", "ellipse", "slot",
+                                "polygon", "wall", "center_mark", "text", "dimension", "leader",
+                                "sheet"]},
+                        },
+                        "required": ["op"],
+                    },
+                },
+            },
+            "required": ["name", "steps"],
+        },
+    },
+}
+DRAW_TOOL_NAME = DRAW_TOOL["function"]["name"]
+
 
 # ── LLM providers ─────────────────────────────────────────────────────────────
 # Two hosted providers share the same tool set. Clients pick one with `X-Provider`
@@ -546,6 +656,8 @@ def _anthropic_tools(viewer: bool = False, tools: list[dict] | None = None) -> l
 def _session_tools(session: dict, viewer: bool = False) -> list[dict]:
     """The tools for this session, in OpenAI format. A design session always has build_part,
     and the geometry tools once there is a part to look at — so the list can grow mid-turn."""
+    if session.get("drawing"):
+        return [DRAW_TOOL]
     if session.get("design"):
         if session.get("graph") is None:
             return [BUILD_TOOL]
@@ -556,7 +668,7 @@ def _session_tools(session: dict, viewer: bool = False) -> list[dict]:
 async def _run_tool(session: dict, name: str, args: dict) -> dict:
     """A tool call from the chat loop. Building a part takes long enough to move off the event
     loop; the lookups are quick and run in place."""
-    if name == BUILD_TOOL_NAME:
+    if name in (BUILD_TOOL_NAME, DRAW_TOOL_NAME):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(_executor, _execute_tool, session, name, args)
     return _execute_tool(session, name, args)
@@ -674,8 +786,47 @@ def _system_prompt(tier0: str, rich: bool = False, viewer: bool = False) -> str:
     )
 
 
+def _drawing_prompt(session: dict, rich: bool = False) -> str:
+    """The system prompt for a drawing session: draw what the user describes."""
+    recipe = session.get("recipe")
+    current = (
+        "\n<CURRENT_RECIPE>\n" + json.dumps(recipe, indent=1) + "\n</CURRENT_RECIPE>\n"
+        "\n<CURRENT_DRAWING>\n" + (session.get("tier0") or "") + "\n</CURRENT_DRAWING>"
+        if recipe else
+        "\nNothing has been drawn yet."
+    )
+    return (
+        "You are an expert drafter working in CADVERT. You make 2D drawings by writing recipes "
+        "for the make_drawing tool, which draws them as a DXF file the user sees in a 2D view and "
+        "can open in AutoCAD, BricsCAD, DraftSight, LibreCAD or any other CAD program (any of them "
+        "saves it as DWG).\n\n"
+        "HOW TO WORK:\n"
+        "- When the user describes a drawing, work it out and call make_drawing straight away with "
+        "the complete recipe. Fill in what they left out with sound, conventional choices (standard "
+        "door and wall sizes, clearance holes, a tidy layout, dimensions on the key sizes) and say "
+        "briefly what you assumed. Ask a question first only if the request is too vague to draw.\n"
+        "- make_drawing answers with an analysis of what was drawn: the extents, every dimension's "
+        "measured value, the texts, and where each step drew. Check them against the request — "
+        "overall size, counts, positions, dimensions reading the values you meant — and read any "
+        "warnings. If something is wrong, fix the recipe and draw again before you answer.\n"
+        "- To change the drawing, call make_drawing with the whole current recipe, edited. Keep "
+        "everything the user didn't ask to change exactly as it was.\n"
+        "- You can't draw 3D models, photos or pictures, or insert blocks from other files. For a "
+        "3D part, the user can start a part design instead. Say so and draw the nearest thing that "
+        "works.\n"
+        "- Reply in a few lines: what you drew, its key dimensions, and your assumptions. Don't "
+        "show the recipe or any JSON unless the user asks for it.\n"
+        + "\n"
+        + _ANSWER_STYLE
+        + (_RICH_FORMATTING if rich else "")
+        + current
+    )
+
+
 def _design_prompt(session: dict, rich: bool = False, viewer: bool = False) -> str:
     """The system prompt for a design session: make the part the user describes."""
+    if session.get("drawing"):
+        return _drawing_prompt(session, rich)
     recipe = session.get("recipe")
     has_part = session.get("graph") is not None
     current = (
@@ -734,8 +885,10 @@ async def config():
         },
         "tools": sorted(TOOL_NAMES),
         "max_file_mb": MAX_FILE_MB,
-        # This engine can make parts (POST /design and the build_part tool).
+        # This engine can make parts (POST /design and the build_part tool), and drawings
+        # (POST /design with {"kind": "drawing"} and the make_drawing tool).
         "design": True,
+        "drawing": True,
     })
 
 
@@ -827,38 +980,63 @@ async def design(request: Request):
     build_part; each successful build streams a ``part`` event carrying this same payload for
     the new part, so the client can refresh the 3D view and the part card.
 
-    Body (optional): ``{"recipe": {...}}`` starts the session with that part already built —
-    how a client brings a design back after the engine restarts.
+    Body (optional): ``{"kind": "drawing"}`` starts a 2D drawing instead of a part; its chat
+    offers make_drawing, and the drawing is served by ``GET /drawing/{session_id}``.
+    ``{"recipe": {...}}`` starts the session with that part (or drawing) already made — how a
+    client brings a design back after the engine restarts.
     """
-    recipe = None
+    recipe, kind = None, "part"
     if await request.body():
         try:
             body = await request.json()
         except Exception:
             raise HTTPException(status_code=400, detail="Body must be JSON")
-        recipe = body.get("recipe") if isinstance(body, dict) else None
+        if isinstance(body, dict):
+            recipe = body.get("recipe")
+            kind = body.get("kind") or "part"
+    if kind not in ("part", "drawing"):
+        raise HTTPException(status_code=400, detail='"kind" must be "part" or "drawing"')
 
     session_id = str(uuid.uuid4())
     (UPLOAD_DIR / session_id).mkdir(parents=True)
-    _sessions[session_id] = {
-        "id":            session_id,
-        "design":        True,
-        "version":       0,
-        "name":          "New part",
-        "message_count": 0,
-        "hsd":           "",
-        "tier0":         "",
-        "graph":         None,
-        "shape":         None,
-        "is_mesh":       False,
-        "format":        DESIGN_FORMAT,
-        "units":         "mm",
-        "summary":       {"format": DESIGN_FORMAT, "units": "mm", "is_mesh": False},
-    }
+    if kind == "drawing":
+        _sessions[session_id] = {
+            "id":            session_id,
+            "design":        True,
+            "drawing":       True,
+            "version":       0,
+            "name":          "New drawing",
+            "message_count": 0,
+            "hsd":           "",
+            "tier0":         "",
+            "graph":         None,
+            "shape":         None,
+            "is_mesh":       False,
+            "format":        DRAWING_FORMAT,
+            "units":         "mm",
+            "summary":       {"format": DRAWING_FORMAT, "units": "mm", "is_mesh": False},
+        }
+    else:
+        _sessions[session_id] = {
+            "id":            session_id,
+            "design":        True,
+            "version":       0,
+            "name":          "New part",
+            "message_count": 0,
+            "hsd":           "",
+            "tier0":         "",
+            "graph":         None,
+            "shape":         None,
+            "is_mesh":       False,
+            "format":        DESIGN_FORMAT,
+            "units":         "mm",
+            "summary":       {"format": DESIGN_FORMAT, "units": "mm", "is_mesh": False},
+        }
     _session_timestamps[session_id] = time.time()
     if recipe:
         loop = asyncio.get_running_loop()
-        out = await loop.run_in_executor(_executor, _tool_build, recipe, _sessions[session_id])
+        make = _tool_draw if kind == "drawing" else _tool_build
+        out = await loop.run_in_executor(_executor, make, recipe, _sessions[session_id])
         if "error" in out:
             _sessions.pop(session_id, None)
             _session_timestamps.pop(session_id, None)
@@ -869,10 +1047,27 @@ async def design(request: Request):
 
 # What a design session's part is called where an upload says "STEP" or "IGES".
 DESIGN_FORMAT = "Generated"
+DRAWING_FORMAT = "Drawing"
 
 
 def _session_payload(session_id: str, session: dict) -> dict:
     """A design session as /convert would describe it, plus its recipe and version."""
+    if session.get("drawing"):
+        return {
+            "session_id": session_id,
+            "hsd":        session.get("hsd") or "",
+            "tier0":      session.get("tier0") or "",
+            "images":     [],
+            "format":     DRAWING_FORMAT,
+            "is_mesh":    False,
+            "filename":   f"{session.get('name') or 'New drawing'}.dxf",
+            "units":      session.get("units") or "mm",
+            "summary":    session.get("summary") or {},
+            "design":     True,
+            "drawing":    True,
+            "version":    session.get("version", 0),
+            "recipe":     session.get("recipe"),
+        }
     return {
         "session_id": session_id,
         "hsd":        session.get("hsd") or "",
@@ -1344,14 +1539,41 @@ def _write_view_mesh(session: dict, path: Path) -> None:
     tmp.replace(path)
 
 
+@app.get("/drawing/{session_id}")
+async def view_drawing(session_id: str):
+    """A drawing session's drawing flattened to coloured lines and filled areas, in drawing
+    units, for a 2D view. The format is described in draw.drawing_preview."""
+    session = _sessions.get(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found or expired")
+    if not session.get("preview"):
+        raise HTTPException(status_code=404, detail="Nothing has been drawn yet")
+    return JSONResponse(session["preview"])
+
+
+# A drawing saves as the DXF itself, or as an SVG to view, print or put on the web.
+DRAWING_EXPORTS = {"dxf": (".dxf", "image/vnd.dxf"), "svg": (".svg", "image/svg+xml")}
+
+
 @app.get("/export/{session_id}/{kind}")
 async def export_part(session_id: str, kind: str):
     """The part as a file to save: a mesh (stl, 3mf, obj, glb), a STEP file, or a table
-    (bom.csv, features.csv). Formats are described in export.py."""
+    (bom.csv, features.csv); a drawing as DXF or SVG. Formats are described in export.py."""
     from .export import FORMATS, ExportError
     session = _sessions.get(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session not found or expired")
+    if session.get("drawing"):
+        if kind not in DRAWING_EXPORTS:
+            raise HTTPException(status_code=422, detail="A drawing saves as DXF or SVG")
+        if not session.get("dxf_path"):
+            raise HTTPException(status_code=422, detail="Nothing has been drawn yet — describe a drawing first")
+        loop = asyncio.get_event_loop()
+        data = await loop.run_in_executor(_executor, _export_drawing, session, kind)
+        suffix, media_type = DRAWING_EXPORTS[kind]
+        name = (session.get("name") or "Drawing") + suffix
+        return Response(content=data, media_type=media_type,
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
     if kind not in FORMATS:
         raise HTTPException(status_code=400, detail=f"Unknown export format {kind!r}")
     loop = asyncio.get_event_loop()
@@ -1364,6 +1586,13 @@ async def export_part(session_id: str, kind: str):
     name = stem + {"bom.csv": " BOM.csv", "features.csv": " features.csv"}.get(kind, suffix)
     return Response(content=data, media_type=media_type,
                     headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"})
+
+
+def _export_drawing(session: dict, kind: str) -> bytes:
+    if kind == "dxf":
+        return Path(session["dxf_path"]).read_bytes()
+    from .draw import drawing_svg
+    return drawing_svg(session["drawing_doc"], session.get("paper")).encode("utf-8")
 
 
 def _export(session: dict, kind: str) -> bytes:
@@ -1418,6 +1647,8 @@ def _execute_tool(session: dict, tool_name: str, args: dict) -> dict:
     units        = session.get("units", "mm")
     assembly     = session.get("assembly")
 
+    if session.get("drawing") and tool_name in TOOL_NAMES | {SHOW_TOOL_NAME, BUILD_TOOL_NAME}:
+        return {"error": "This is a 2D drawing; the part tools don't apply — use make_drawing."}
     if graph is None and tool_name in TOOL_NAMES | {SHOW_TOOL_NAME} and session.get("design"):
         return {"error": "No part has been built yet — call build_part first."}
     try:
@@ -1444,10 +1675,78 @@ def _execute_tool(session: dict, tool_name: str, args: dict) -> dict:
             return _tool_show(args, session)
         elif tool_name == BUILD_TOOL_NAME:
             return _tool_build(args, session)
+        elif tool_name == DRAW_TOOL_NAME:
+            return _tool_draw(args, session)
         else:
             return {"error": f"Unknown tool: {tool_name}"}
     except Exception as exc:
         return {"error": f"Tool error: {exc}"}
+
+
+def _tool_draw(args: dict, session: dict) -> dict:
+    """make_drawing: draw from a recipe, write the DXF, read it back the way an uploaded DXF is
+    read, and make it the session's drawing. The model gets the analysis and where each step
+    drew (to check its work); the client gets the new drawing (``_part``), streamed as a
+    ``part`` event."""
+    from collections import Counter
+
+    from .build import RecipeError
+    from .draw import build_drawing, drawing_preview, write_dxf
+    from .dxf import load_dxf
+
+    session_id = session.get("id")
+    if not session.get("drawing") or not session_id:
+        return {"error": "Drawings can only be made in a drawing session."}
+    try:
+        drawn = build_drawing(args)
+    except RecipeError as exc:
+        out = {"error": str(exc)}
+        if exc.step:
+            out["step"] = exc.step
+        return out
+
+    session_dir = UPLOAD_DIR / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^A-Za-z0-9 _.-]+", "", drawn.name).strip(" .") or "Drawing"
+    path = session_dir / f"{stem}.dxf"
+    write_dxf(drawn.doc, path)
+    try:
+        analysis = load_dxf(path).to_text()
+        preview = drawing_preview(drawn.doc)
+    except Exception as exc:
+        return {"error": f"The drawing was made but couldn't be read back: {exc}"}
+    for old in session_dir.glob("*.dxf"):
+        if old != path:
+            old.unlink(missing_ok=True)
+
+    counts = Counter(e.dxftype() for e in drawn.doc.modelspace())
+    layers = [layer.dxf.name for layer in drawn.doc.layers if layer.dxf.name != "Defpoints"]
+    summary = {"format": DRAWING_FORMAT, "units": drawn.units, "is_mesh": False,
+               "entities": drawn.entity_count, "layers": len(layers), "features": dict(counts)}
+    if drawn.scale:
+        summary.update(scale=drawn.scale, sheet=drawn.sheet)
+    version = int(session.get("version", 0)) + 1
+    for key in [k for k in session if k not in ("id", "design", "drawing", "message_count")]:
+        del session[key]
+    session.update(
+        name=drawn.name, recipe=args, version=version, hsd=analysis, tier0=analysis,
+        graph=None, shape=None, is_mesh=False, format=DRAWING_FORMAT, units=drawn.units,
+        summary=summary, dxf_path=str(path), preview=preview, paper=drawn.paper,
+        drawing_doc=drawn.doc,
+    )
+    out = {
+        "drawn":    True,
+        "version":  version,
+        "name":     drawn.name,
+        "entities": drawn.entity_count,
+        "warnings": drawn.warnings,
+        "steps":    drawn.steps,
+        "analysis": analysis,
+        "_part":    _session_payload(session_id, session),
+    }
+    if drawn.scale:
+        out.update(sheet=drawn.sheet, scale=drawn.scale)
+    return out
 
 
 def _tool_build(args: dict, session: dict) -> dict:
@@ -1457,7 +1756,7 @@ def _tool_build(args: dict, session: dict) -> dict:
     from .build import RecipeError, build_part, write_step
 
     session_id = session.get("id")
-    if not session.get("design") or not session_id:
+    if not session.get("design") or session.get("drawing") or not session_id:
         return {"error": "Parts can only be built in a design session."}
     try:
         built = build_part(args)

@@ -102,12 +102,16 @@ struct PartSession: Equatable {
     var isDesign: Bool
     /// Builds so far in a design session; each one replaces the part.
     var version: Int
+    /// A design session making a 2D drawing (a DXF) rather than a part.
+    var isDrawing: Bool
 
     init(_ r: ConvertResponse) {
         id = r.sessionId; filename = r.filename; hsd = r.hsd; tier0 = r.tier0; images = r.images
         format = r.format; isMesh = r.isMesh; units = r.units; summary = r.summary
-        isDesign = r.design ?? false; version = r.version ?? 0
+        isDesign = r.design ?? false; version = r.version ?? 0; isDrawing = r.drawing ?? false
     }
+
+    var kind: DesignKind { isDrawing ? .drawing : .part }
 
     var stem: String { (filename as NSString).deletingPathExtension }
 
@@ -117,8 +121,14 @@ struct PartSession: Equatable {
 
     /// The `.msg-system` line shown after a successful upload (or a design's first build).
     var systemSummaryLine: String {
+        if isDrawing, !hasPart {
+            return "New drawing · Describe what to draw — a part with dimensions, a floor plan, a layout — and it will be drawn as a DXF you can open in AutoCAD or any CAD program."
+        }
         if isDesign, !hasPart {
             return "New part · Describe what you need — size, holes, material thickness — and it will be built as a solid you can save as STEP."
+        }
+        if isDrawing {
+            return "\(filename) · \(summary.entities ?? 0) entities · \(summary.layers ?? 0) layers · \(units)"
         }
         if isMesh {
             return "\(filename) · \(format) (mesh) · Ask about shape and size."
@@ -153,10 +163,26 @@ enum SuggestedDesigns {
     ]
 }
 
+/// What a design session makes: a solid part, or a 2D drawing.
+enum DesignKind: Equatable {
+    case part, drawing
+}
+
+/// Offered as chips when a drawing session starts.
+enum SuggestedDrawings {
+    static let all = [
+        "A 120 × 80 mm gasket with four M6 holes and a 40 mm centre hole, dimensioned",
+        "A 4 × 3 m bedroom floor plan with a door, a window and room labels",
+        "A flange drawing on an A3 sheet with a title block",
+        "A site plan: a 20 × 30 m plot with a 10 × 12 m house set 5 m back from the road",
+    ]
+}
+
 /// Copied from index.html `_toolLabel`.
 enum ToolLabels {
     static let map: [String: String] = [
         "build_part":        "Building the part",
+        "make_drawing":      "Drawing",
         "get_feature":       "Fetching feature geometry",
         "get_face":          "Reading face geometry",
         "get_edge":          "Reading edge geometry",

@@ -81,10 +81,11 @@ final class ModelsDecodingTests: XCTestCase {
 
     func testServerConfigDecodes() throws {
         let cfg = try JSONDecoder().decode(ServerConfig.self,
-            from: Data(#"{"local_only": true, "max_file_mb": 500, "design": true}"#.utf8))
+            from: Data(#"{"local_only": true, "max_file_mb": 500, "design": true, "drawing": true}"#.utf8))
         XCTAssertEqual(cfg.localOnly, true)
         XCTAssertEqual(cfg.maxFileMB, 500)
         XCTAssertEqual(cfg.design, true)
+        XCTAssertEqual(cfg.drawing, true)
     }
 
     func testServerConfigToleratesMissingFields() throws {
@@ -94,6 +95,7 @@ final class ModelsDecodingTests: XCTestCase {
         XCTAssertNil(cfg.localOnly)
         XCTAssertNil(cfg.providers)
         XCTAssertNil(cfg.design)      // an older engine: no Design button
+        XCTAssertNil(cfg.drawing)
     }
 
     func testErrorMapping() {

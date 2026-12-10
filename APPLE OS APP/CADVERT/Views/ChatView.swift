@@ -63,14 +63,23 @@ struct EmptyStateView: View {
                     .buttonStyle(PrimaryButtonStyle())
                     .padding(.top, 8)
             }
-            if model.serverConfig?.design == true {
-                Button { Task { await model.newDesign() } } label: {
-                    Label("Or design a new part", systemImage: "wand.and.stars")
+            HStack(spacing: 8) {
+                if model.serverConfig?.design == true {
+                    Button { Task { await model.newDesign(.part) } } label: {
+                        Label("Or design a new part", systemImage: "wand.and.stars")
+                    }
+                    .buttonStyle(GhostButtonStyle())
+                    .disabled(!model.canDesign)
                 }
-                .buttonStyle(GhostButtonStyle())
-                .disabled(!model.canDesign)
-                .padding(.top, isCompact ? 2 : 8)
+                if model.serverConfig?.drawing == true {
+                    Button { Task { await model.newDesign(.drawing) } } label: {
+                        Label("Make a drawing", systemImage: "pencil.and.ruler")
+                    }
+                    .buttonStyle(GhostButtonStyle())
+                    .disabled(!model.canDraw)
+                }
             }
+            .padding(.top, isCompact ? 2 : 8)
             Button("New here? See how it works →") { model.sheet = .about }
                 .buttonStyle(PlainTextButtonStyle())
                 .typo(12, .semibold)

@@ -12,9 +12,11 @@ struct ServerConfig: Decodable, Equatable {
     var maxFileMB: Int?
     /// The engine can make parts from a description (`POST /design`). Absent on older engines.
     var design: Bool?
+    /// The engine can make 2D drawings (`POST /design` with `"kind": "drawing"`).
+    var drawing: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case providers, tools, design
+        case providers, tools, design, drawing
         case localOnly = "local_only"
         case maxFileMB = "max_file_mb"
     }
@@ -93,9 +95,15 @@ struct PartSummary: Decodable, Equatable {
     /// Set for an assembly: how many components, and how many distinct parts among them.
     var components: Int?
     var parts: Int?
+    /// Set for a drawing: how many entities and layers, and the sheet and scale if it has one.
+    var entities: Int?
+    var layers: Int?
+    var sheet: String?
+    var scale: String?
 
     enum CodingKeys: String, CodingKey {
         case format, schema, units, faces, edges, bodies, triangles, features, components, parts
+        case entities, layers, sheet, scale
         case isMesh = "is_mesh"
         case gdtCount = "gdt_count"
     }
@@ -125,9 +133,11 @@ struct ConvertResponse: Decodable, Equatable {
     var design: Bool?
     /// How many times the part has been built (0 before the first build).
     var version: Int?
+    /// A design session that makes a 2D drawing (shown by `GET /drawing`) instead of a part.
+    var drawing: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case hsd, tier0, images, format, filename, units, summary, design, version
+        case hsd, tier0, images, format, filename, units, summary, design, version, drawing
         case sessionId = "session_id"
         case isMesh = "is_mesh"
     }

@@ -42,6 +42,26 @@ final class SSEParserTests: XCTestCase {
         XCTAssertTrue(session.systemSummaryLine.hasPrefix("New part"))
     }
 
+    func testDrawingPartLine() throws {
+        let line = #"data: {"part": {"session_id": "d1", "hsd": "DRAWING: Gasket", "tier0": "DRAWING: Gasket", "images": [], "format": "Drawing", "is_mesh": false, "filename": "Gasket.dxf", "units": "mm", "summary": {"format": "Drawing", "entities": 5, "layers": 3, "features": {"CIRCLE": 3, "LWPOLYLINE": 1, "DIMENSION": 1}, "sheet": "A3 landscape", "scale": "1:1"}, "design": true, "drawing": true, "version": 1, "recipe": {"name": "Gasket", "steps": [{"op": "rect", "size": [120, 80]}]}}}"#
+        guard case .part(let r, _)? = SSEParser.parse(line: line) else { return XCTFail("not a part event") }
+        let session = PartSession(r)
+        XCTAssertTrue(session.isDrawing && session.isDesign && session.hasPart)
+        XCTAssertEqual(session.kind, .drawing)
+        XCTAssertEqual(session.summary.entities, 5)
+        XCTAssertEqual(session.summary.scale, "1:1")
+        XCTAssertTrue(session.systemSummaryLine.contains("5 entities"))
+        // A drawing saves as DXF or SVG, never as a mesh or STEP.
+        XCTAssertEqual(PartExport.allCases.filter { $0.isAvailable(for: session) }, [.dxf, .svg])
+    }
+
+    func testEmptyDrawingHasNoDrawing() throws {
+        let json = #"{"session_id": "d2", "hsd": "", "tier0": "", "images": [], "format": "Drawing", "is_mesh": false, "filename": "New drawing.dxf", "units": "mm", "summary": {}, "design": true, "drawing": true, "version": 0}"#
+        let session = PartSession(try JSONDecoder().decode(ConvertResponse.self, from: Data(json.utf8)))
+        XCTAssertFalse(session.hasPart)
+        XCTAssertTrue(session.systemSummaryLine.hasPrefix("New drawing"))
+    }
+
     func testErrorLine() {
         XCTAssertEqual(SSEParser.parse(line: #"data: {"error": "boom"}"#), .error("boom"))
     }

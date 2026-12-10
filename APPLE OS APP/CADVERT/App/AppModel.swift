@@ -56,6 +56,9 @@ final class AppModel {
 
     // 3D view
     var mesh: PartMesh?
+    /// A drawing session's drawing, for the 2D view. Its loading state is `meshState`, which
+    /// stands for whichever view the session shows.
+    var drawing: DrawingPreview?
     var meshState: MeshState = .none
     var selectedFace: FaceInfo?
     /// What the last answer pointed to in the view, until a click or the card's × clears it.
@@ -106,6 +109,7 @@ final class AppModel {
 
     /// Whether the engine can make a part from a description (`POST /design`).
     var canDesign: Bool { connection.isReady && serverConfig?.design == true && processing == nil }
+    var canDraw: Bool { connection.isReady && serverConfig?.drawing == true && processing == nil }
 
     enum StatusTone { case ok, busy, bad, off }
 
@@ -474,16 +478,19 @@ final class AppModel {
         draft = ""
         doneLabel = nil
         mesh = nil
+        drawing = nil
         meshState = .none
         clearSelection()
     }
 
     // MARK: - Designing a part
 
-    /// Start a part from a description: an empty design session the model builds into.
-    func newDesign() async {
-        guard let client, canDesign else {
-            showToast(connection.isReady ? "This engine can't design parts — update it to the latest CADVERT"
+    /// Start a part (or a 2D drawing) from a description: an empty design session the model
+    /// builds into.
+    func newDesign(_ kind: DesignKind = .part) async {
+        guard let client, kind == .drawing ? canDraw : canDesign else {
+            let what = kind == .drawing ? "make drawings" : "design parts"
+            showToast(connection.isReady ? "This engine can't \(what) — update it to the latest CADVERT"
                                          : CadvertError.notConnected.localizedDescription)
             return
         }
@@ -493,15 +500,15 @@ final class AppModel {
         resetSession()
         showPartSheet = false
         do {
-            let r = try await client.design()
+            let r = try await client.design(kind: kind)
             session = PartSession(r)
             transcript = [
                 .system(id: UUID(), text: session!.systemSummaryLine),
-                .chips(id: UUID(), questions: SuggestedDesigns.all),
+                .chips(id: UUID(), questions: kind == .drawing ? SuggestedDrawings.all : SuggestedDesigns.all),
             ]
             inputFocusRequest += 1
         } catch {
-            showToast("Couldn't start a new part — \(error.localizedDescription)")
+            showToast("Couldn't start a new \(kind == .drawing ? "drawing" : "part") — \(error.localizedDescription)")
         }
     }
 
@@ -511,22 +518,45 @@ final class AppModel {
         session = PartSession(r)
         designRecipe = recipe
         clearSelection()
-        loadMesh()
+        if session?.isDrawing == true { loadDrawing() } else { loadMesh() }
     }
 
     /// After the engine restarts (a key was saved), carry the design on in a new session: the
     /// part rebuilt from its last recipe, and the conversation kept.
-    private func resumeDesign(recipe: Data?, transcript kept: [ChatItem]) async {
+    private func resumeDesign(_ kind: DesignKind, recipe: Data?, transcript kept: [ChatItem]) async {
         guard let client else { return }
         do {
-            let r = try await client.design(recipe: recipe)
+            let r = try await client.design(kind: kind, recipe: recipe)
             resetSession()
             session = PartSession(r)
             designRecipe = recipe
             transcript = kept
-            if session?.hasPart == true { loadMesh() }
+            if session?.hasPart == true {
+                if kind == .drawing { loadDrawing() } else { loadMesh() }
+            }
         } catch {
-            showToast("Couldn't restore the part — \(error.localizedDescription)")
+            showToast("Couldn't restore the \(kind == .drawing ? "drawing" : "part") — \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - 2D view
+
+    func loadDrawing() {
+        guard let client, let id = session?.id else { return }
+        let version = session?.version ?? 0
+        meshState = .loading
+        Task {
+            do {
+                var d = try await client.drawing(sessionId: id)
+                // A drawing redrawn while this was loading has a newer one on its way.
+                guard session?.id == id, session?.version == version else { return }
+                d.version = version
+                drawing = d
+                meshState = .ready
+            } catch {
+                guard session?.id == id, session?.version == version else { return }
+                meshState = .failed(error.localizedDescription)
+            }
         }
     }
 
@@ -651,7 +681,8 @@ final class AppModel {
         // The on-device model can't call build_part; making a part needs a hosted model.
         if provider == .apple, session.isDesign {
             draft = text
-            showToast("Designing a part needs Claude or OpenAI — choose one in Settings")
+            showToast(session.isDrawing ? "Making a drawing needs Claude or OpenAI — choose one in Settings"
+                                        : "Designing a part needs Claude or OpenAI — choose one in Settings")
             sheet = .settings
             return
         }
@@ -786,12 +817,13 @@ final class AppModel {
         if settings.engineMode == .local {
             let reimport = lastImport
             // The restart loses the engine's sessions; a design is rebuilt from its recipe.
-            let design = session?.isDesign == true ? (recipe: designRecipe, transcript: transcript) : nil
+            let design = session?.isDesign == true
+                ? (kind: session?.kind ?? .part, recipe: designRecipe, transcript: transcript) : nil
             await connect()
             if connection.isReady, let (data, name) = reimport {
                 await importData(data, filename: name)   // resends pendingMessage when done
             } else if connection.isReady, let design {
-                await resumeDesign(recipe: design.recipe, transcript: design.transcript)
+                await resumeDesign(design.kind, recipe: design.recipe, transcript: design.transcript)
                 if let pending = pendingMessage { pendingMessage = nil; send(pending) }
             } else if !connection.isReady {
                 showToast(connection.failureMessage ?? "Engine failed to restart")

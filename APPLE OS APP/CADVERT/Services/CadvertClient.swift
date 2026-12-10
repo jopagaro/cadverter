@@ -35,12 +35,17 @@ struct CadvertClient {
 
     /// `POST /design` — start a session for a part the model will build from a description,
     /// or with *recipe* (JSON from a `part` event) already built.
-    func design(recipe: Data? = nil) async throws -> ConvertResponse {
+    func design(kind: DesignKind = .part, recipe: Data? = nil) async throws -> ConvertResponse {
         var req = request("/design", method: "POST")
+        var body: [String: Any] = [:]
+        if kind == .drawing { body["kind"] = "drawing" }
         if let recipe, let object = try? JSONSerialization.jsonObject(with: recipe) {
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: ["recipe": object])
+            body["recipe"] = object
             req.timeoutInterval = 120
+        }
+        if !body.isEmpty {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         let (data, resp) = try await Self.session.data(for: req)
         try Self.check(resp, data)
@@ -148,6 +153,17 @@ struct CadvertClient {
         let (data, resp) = try await Self.session.data(for: req)
         try Self.check(resp, data)
         do { return try PartMesh(data: data, sessionId: sessionId) } catch { throw CadvertError.invalidResponse }
+    }
+
+    /// `GET /drawing/{session}` — a drawing session's drawing as lines and fills for the 2D view.
+    func drawing(sessionId: String) async throws -> DrawingPreview {
+        var req = request("/drawing/\(sessionId)")
+        req.timeoutInterval = 120
+        // Redrawn under the same URL each time; never answer from a cached copy.
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let (data, resp) = try await Self.session.data(for: req)
+        try Self.check(resp, data)
+        do { return try DrawingPreview(data: data, sessionId: sessionId) } catch { throw CadvertError.invalidResponse }
     }
 
     /// `GET /export/{session}/{kind}` — the part written as a file to save (see `PartExport`).

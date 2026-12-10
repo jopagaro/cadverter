@@ -150,7 +150,11 @@ struct PartExportItems: View {
     let model: AppModel
 
     var body: some View {
-        if let session = model.session {
+        if let session = model.session, session.isDrawing {
+            Section("Drawing") {
+                ForEach(PartExport.drawingFiles) { item($0) }
+            }
+        } else if let session = model.session {
             Section("Part") {
                 ForEach(PartExport.files) { kind in
                     if kind.isAvailable(for: session) { item(kind) }

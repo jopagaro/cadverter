@@ -22,6 +22,19 @@
   named after itself. Nothing the model writes is run as code: `cadvert.build` checks every
   step against a fixed vocabulary and reports the step that failed and why. In the app:
   Design a new part (sidebar, empty state, File ▸ Design a New Part, ⇧⌘N).
+- **Make a 2D drawing from a description.** `POST /design` with `{"kind": "drawing"}` starts
+  a drawing session whose chat offers a `make_drawing` tool: a JSON recipe of lines,
+  polylines with arcs, rectangles, circles, arcs, ellipses, slots, polygons, walls, centre
+  marks, text, dimensions (linear, aligned, radius, diameter, angular), leaders, hatching,
+  linear/polar patterns and mirrors, and an optional sheet (A0–A4, ANSI, ARCH) with a border
+  and title block at an automatic or chosen scale. `cadvert.draw` writes it as a DXF that
+  AutoCAD, BricsCAD and other CAD programs open; text, dimension, linetype and hatch sizes
+  follow the drawing's scale. The model reads back the DXF analysis and is warned about
+  steps drawn far from the rest, labels printed over one another, and odd hatch spacing.
+  `GET /drawing/{id}` returns the drawing as vector paths for a client to show; exports are
+  DXF and SVG. In the app: Make a 2D drawing (sidebar, empty state, File ▸ Make a New
+  Drawing, ⌥⌘N), a 2D view with pan, zoom and fit that follows light and dark mode, and a
+  Drawing Info card.
 - STEP exports name the part after the file instead of "Open CASCADE STEP translator".
 - `GET /models` asks the provider which models a key can actually use, so the picker stops
   going stale between releases. Without a key it returns curated suggestions, flagged as

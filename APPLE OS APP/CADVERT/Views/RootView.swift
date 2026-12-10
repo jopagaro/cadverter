@@ -111,8 +111,10 @@ struct MainArea: View {
                     let total = Double(geo.size.height)
                     let range = 160.0 ... max(160, total - 240)
                     let share = isCompact ? 0.4 : viewerFraction
-                    ViewerPanel()
-                        .frame(height: min(max(total * share, range.lowerBound), range.upperBound))
+                    Group {
+                        if model.session?.isDrawing == true { DrawingPanel() } else { ViewerPanel() }
+                    }
+                    .frame(height: min(max(total * share, range.lowerBound), range.upperBound))
                     if isCompact { Hairline() } else {
                         ViewerDivider(fraction: $viewerFraction, total: total, range: range)
                     }

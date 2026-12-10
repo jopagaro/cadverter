@@ -96,15 +96,18 @@ struct AppCommands: Commands {
                 .keyboardShortcut("o", modifiers: .command)
             Button("New Session") { model.newSession() }
                 .keyboardShortcut("n", modifiers: .command)
-            Button("Design a New Part") { Task { await model.newDesign() } }
+            Button("Design a New Part") { Task { await model.newDesign(.part) } }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(!model.canDesign || model.streaming)
+            Button("Make a New Drawing") { Task { await model.newDesign(.drawing) } }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+                .disabled(!model.canDraw || model.streaming)
         }
         CommandGroup(after: .importExport) {
             Button("Export HSD…") { model.showHSDExporter = true }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(model.session?.hasPart != true)
-            Menu("Export Part") { PartExportItems(model: model) }
+            Menu(model.session?.isDrawing == true ? "Export Drawing" : "Export Part") { PartExportItems(model: model) }
                 .disabled(model.session?.hasPart != true || model.exporting != nil)
             Button("Copy HSD") { model.copyHSD() }
                 .keyboardShortcut("c", modifiers: [.command, .shift])

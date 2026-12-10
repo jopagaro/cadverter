@@ -8,6 +8,9 @@ struct InputBar: View {
 
     private var placeholder: String {
         guard let s = model.session, s.isDesign else { return "Ask about this part..." }
+        if s.isDrawing {
+            return s.hasPart ? "Ask about the drawing, or describe a change..." : "Describe what to draw..."
+        }
         return s.hasPart ? "Ask about the part, or describe a change..." : "Describe the part you need..."
     }
 
