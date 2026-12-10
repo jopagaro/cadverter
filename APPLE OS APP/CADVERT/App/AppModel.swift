@@ -169,6 +169,9 @@ final class AppModel {
     /// (Terminal: `open -a CADVERT --args --open part.step`; Simulator:
     /// `xcrun simctl launch <udid> com.conviviumllc.cadvert --open <path>` or env CADVERT_OPEN_FILE).
     func importLaunchFileIfAny() async {
+        #if os(macOS)
+        if await runDemoScriptIfAny() { return }
+        #endif
         let args = CommandLine.arguments
         var path: String?
         if let i = args.firstIndex(where: { $0 == "--open" || $0 == "-open" }), i + 1 < args.count { path = args[i + 1] }

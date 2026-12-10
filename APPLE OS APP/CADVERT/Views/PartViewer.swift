@@ -1047,8 +1047,40 @@ final class ViewerController: NSObject {
             }
             let radius = min(max(region.radius * 2.5, mesh.radius * 0.3), mesh.radius)
             look(at: region.center, radius: radius, from: direction, up: SIMD3(0, 0, 1), animated: true)
+        #if DEBUG
+        case .orbit(let degrees, let seconds):
+            orbit(degrees: degrees, seconds: seconds)
+        #endif
         }
     }
+
+    #if DEBUG
+    private var orbitTask: Task<Void, Never>?
+
+    /// Demo recordings: a smooth turntable spin round the vertical axis through the orbit target.
+    private func orbit(degrees: Float, seconds: Double) {
+        guard let view else { return }
+        orbitTask?.cancel()
+        let center = SIMD3<Float>(view.defaultCameraController.target)
+        let start = cameraNode.simdPosition - center
+        let began = CACurrentMediaTime()
+        view.rendersContinuously = true
+        orbitTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled {
+                let t = min(1, (CACurrentMediaTime() - began) / max(seconds, 0.1))
+                let e = Float(0.5 - 0.5 * cos(Double.pi * t))
+                let eye = center + simd_quatf(angle: degrees * .pi / 180 * e, axis: SIMD3(0, 0, 1)).act(start)
+                SCNTransaction.begin()
+                SCNTransaction.animationDuration = 0
+                self.cameraNode.simdPosition = eye
+                self.cameraNode.simdOrientation = Self.orientation(from: eye, to: center, up: SIMD3(0, 0, 1))
+                SCNTransaction.commit()
+                if t >= 1 { self.view?.rendersContinuously = false; return }
+                try? await Task.sleep(for: .milliseconds(8))
+            }
+        }
+    }
+    #endif
 
     /// Put the camera on *direction* from *center*, just far enough back to fit a sphere of *radius*.
     private func look(at center: SIMD3<Float>, radius: Float, from direction: SIMD3<Float>, up: SIMD3<Float>,

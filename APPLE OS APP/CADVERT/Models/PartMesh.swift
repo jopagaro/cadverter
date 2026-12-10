@@ -205,6 +205,10 @@ struct ViewCommand: Equatable {
     enum Target: Equatable {
         case preset(ViewPreset)
         case faces([Int])
+        #if DEBUG
+        /// Demo recordings only (see DemoDirector): turn round the vertical axis over some seconds.
+        case orbit(degrees: Float, seconds: Double)
+        #endif
     }
     var target: Target
     var animated = true
@@ -216,6 +220,10 @@ struct ViewCommand: Equatable {
     }
 
     init(faces: [Int]) { target = .faces(faces) }
+
+    #if DEBUG
+    init(orbit degrees: Float, seconds: Double) { target = .orbit(degrees: degrees, seconds: seconds) }
+    #endif
 }
 
 enum MeshState: Equatable {
