@@ -49,7 +49,11 @@ _PLANES = {
 }
 
 _SOLID_OPS = {"box", "cylinder", "cone", "sphere", "extrude", "revolve"}
-_COMMON = {"op", "id", "note"}
+_COMMON = {"op", "id", "note", "repeat"}
+# Modules with steps of their own. Each has SOLIDS and EDITS ({op: its fields}), make(op, step)
+# → a solid (which then takes "mode" and "pattern" like any other) and edit(op, step, body,
+# warnings, label) → the changed body. ``shapes`` also has PROFILES and outline().
+_MODULES = ("threads", "shapes")
 _FIELDS = {
     "box":      _COMMON | {"mode", "size", "center", "corner", "pattern"},
     "cylinder": _COMMON | {"mode", "diameter", "radius", "height", "base", "axis", "pattern"},
@@ -84,6 +88,38 @@ class RecipeError(ValueError):
         self.step = step
 
 
+def _module_for(kind: str, name: str):
+    """The module whose *kind* table (SOLIDS, EDITS, PROFILES) has *name*, or None."""
+    from importlib import import_module
+    for m in _MODULES:
+        module = import_module(f".{m}", __package__)
+        if name in getattr(module, kind, {}):
+            return module
+    return None
+
+
+def step_fields(op) -> set | None:
+    """The fields a step may have, or None for an op that doesn't exist."""
+    if not isinstance(op, str):
+        return None
+    if op in _FIELDS:
+        return _FIELDS[op]
+    if module := _module_for("SOLIDS", op):
+        return _COMMON | {"mode", "pattern"} | module.SOLIDS[op]
+    if module := _module_for("EDITS", op):
+        return _COMMON | module.EDITS[op]
+    return None
+
+
+def step_names() -> list[str]:
+    from importlib import import_module
+    names = set(_FIELDS)
+    for m in _MODULES:
+        module = import_module(f".{m}", __package__)
+        names |= set(module.SOLIDS) | set(module.EDITS)
+    return sorted(names)
+
+
 @dataclass
 class BuildResult:
     shape: object                       # TopoDS_Shape, millimetres
@@ -95,8 +131,12 @@ class BuildResult:
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 
-def build_part(recipe: dict) -> BuildResult:
-    """Build the solid a recipe describes. Raises RecipeError naming the step that failed."""
+def build_part(recipe: dict, names: dict | None = None) -> BuildResult:
+    """Build the solid a recipe describes. Raises RecipeError naming the step that failed.
+
+    *names* are parameters already worked out (an assembly's), which the recipe's own add to.
+    """
+    from .formula import FormulaError, instances, read_params
     if not isinstance(recipe, dict):
         raise RecipeError("The recipe must be a JSON object with a \"steps\" list")
     steps = recipe.get("steps")
@@ -108,6 +148,10 @@ def build_part(recipe: dict) -> BuildResult:
     if units not in ("mm", "in"):
         raise RecipeError("\"units\" must be \"mm\" or \"in\"")
     name = str(recipe.get("name") or "Part").strip()[:80] or "Part"
+    try:
+        names = {**(names or {}), **read_params(recipe.get("params"), names)}
+    except FormulaError as exc:
+        raise RecipeError(str(exc)) from None
 
     body = None
     warnings: list[str] = []
@@ -117,13 +161,17 @@ def build_part(recipe: dict) -> BuildResult:
             if not isinstance(step, dict):
                 raise RecipeError("each step must be an object with an \"op\"")
             op = step.get("op")
-            if op not in _FIELDS:
-                raise RecipeError(f"unknown op {op!r}; use one of {', '.join(sorted(_FIELDS))}")
-            unknown = set(step) - _FIELDS[op]
+            fields = step_fields(op)
+            if fields is None:
+                raise RecipeError(f"unknown op {op!r}; use one of {', '.join(step_names())}")
+            unknown = set(step) - fields
             if unknown:
                 raise RecipeError(f"unknown field(s) {', '.join(sorted(unknown))}; "
-                                  f"{op} takes {', '.join(sorted(_FIELDS[op] - _COMMON))}")
-            body = _run_step(op, step, body, warnings, label)
+                                  f"{op} takes {', '.join(sorted(fields - _COMMON))}")
+            for s in instances(step, names):
+                body = _run_step(op, s, body, warnings, label)
+        except FormulaError as exc:
+            raise RecipeError(f"{label}: {exc}", step=i) from None
         except RecipeError as exc:
             raise RecipeError(f"{label}: {exc}", step=i) from None
         except Exception as exc:          # OpenCascade's own failures
@@ -153,14 +201,15 @@ def write_step(shape, path, name: str = "Part") -> None:
 # ── Steps ────────────────────────────────────────────────────────────────────
 
 def _run_step(op: str, s: dict, body, warnings: list[str], label: str):
-    if op in _SOLID_OPS or op == "hole":
+    module = None if op in _FIELDS else _module_for("SOLIDS", op)
+    if op in _SOLID_OPS or op == "hole" or module:
         if op == "hole":
             if body is None:
                 raise RecipeError("there is no part yet to drill — add material first")
             groups = _hole_tools(s, body)          # one group of tools per hole
             mode = "cut"
         else:
-            groups = [[_primitive(op, s)]]
+            groups = [[module.make(op, s) if module else _primitive(op, s)]]
             mode = s.get("mode", "add")
             if mode not in ("add", "cut", "intersect"):
                 raise RecipeError("\"mode\" must be \"add\", \"cut\" or \"intersect\"")
@@ -209,6 +258,8 @@ def _run_step(op: str, s: dict, body, warnings: list[str], label: str):
         return _shell(body, _length(s, "thickness"), s.get("open", []))
     if op == "mirror":
         return _mirror(body, s)
+    if module := _module_for("EDITS", op):
+        return module.edit(op, s, body, warnings, label)
     raise RecipeError(f"unknown op {op!r}")
 
 
@@ -491,14 +542,16 @@ def _profile_face(profile, plane: str, offset: float):
     """A planar face (possibly with holes in it) in the sketch plane."""
     if not isinstance(profile, dict):
         raise RecipeError("\"profile\" must be an object with a \"type\"")
+    from . import shapes
     kind = profile.get("type")
-    if kind not in _PROFILE_FIELDS:
-        raise RecipeError(f"profile type must be one of {', '.join(sorted(_PROFILE_FIELDS))}")
-    unknown = set(profile) - _PROFILE_FIELDS[kind]
+    known = {**_PROFILE_FIELDS, **shapes.PROFILES}
+    if not isinstance(kind, str) or kind not in known:
+        raise RecipeError(f"profile type must be one of {', '.join(sorted(known))}")
+    unknown = set(profile) - known[kind]
     if unknown:
         raise RecipeError(f"unknown profile field(s) {', '.join(sorted(unknown))}; a {kind} takes "
-                          f"{', '.join(sorted(_PROFILE_FIELDS[kind] - {'type'}))}")
-    face = _outline_face(profile, kind, plane, offset)
+                          f"{', '.join(sorted(known[kind] - {'type'}))}")
+    face = (shapes.outline if kind in shapes.PROFILES else _outline_face)(profile, kind, plane, offset)
     holes = profile.get("holes") or []
     if not isinstance(holes, list):
         raise RecipeError("profile \"holes\" must be a list of profiles")
