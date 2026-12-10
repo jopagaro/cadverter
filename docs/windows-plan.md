@@ -61,7 +61,7 @@ CADVERT.exe (windows/app, Rust)
 * **Engine** — a whole CPython with the dependencies beside it, as in the Mac app, not a
   PyInstaller bundle (those unpack themselves on start and set off virus scanners).
   `windows/scripts/build-engine.py` assembles it from pinned, hashed downloads, and drops what's
-  never loaded: 163 of VTK's 209 libraries, matplotlib, Tk. 484 MB installed, against
+  never loaded: 162 of VTK's 209 libraries, matplotlib, Tk. 485 MB installed, against
   about 540 MB on the Mac, which still draws the parts' images with VTK.
 * **Privacy** — the engine listens on this computer only, and refuses any request that doesn't
   come from its own page, so a web site open in a browser can't reach it. The window can't

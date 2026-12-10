@@ -153,29 +153,37 @@ def prune_vtk(site: Path) -> None:
     """Keep only the VTK libraries OpenCascade itself loads. VTK is here because OpenCascade's
     Python module is linked against it; the engine draws nothing with it (the app has its own
     3D view, and cadvert.desktop turns the rendered views off)."""
-    import pefile
-
     libraries = {p.name.lower(): p for p in [*site.rglob("*.dll"), *site.rglob("*.pyd")]}
-    tables = [pefile.DIRECTORY_ENTRY[f"IMAGE_DIRECTORY_ENTRY_{t}"] for t in ("IMPORT", "DELAY_IMPORT")]
     needed, todo = set(), list((site / "OCP").rglob("*.pyd"))
     if not todo:
         sys.exit("OpenCascade's module isn't where it was; check prune_vtk()")
     while todo:
         path = todo.pop()
-        if path in needed:
-            continue
-        needed.add(path)
-        with pefile.PE(str(path), fast_load=True) as pe:
-            pe.parse_data_directories(tables)
-            for entry in getattr(pe, "DIRECTORY_ENTRY_IMPORT", []) + getattr(pe, "DIRECTORY_ENTRY_DELAY_IMPORT", []):
-                found = libraries.get(entry.dll.decode().lower())
-                if found:
-                    todo.append(found)
+        if path not in needed:
+            needed.add(path)
+            todo += [libraries[name] for name in imported_libraries(path) if name in libraries]
     for path in (site / "vtk.libs").iterdir():
         if path not in needed:
             path.unlink()
     shutil.rmtree(site / "vtkmodules")
     (site / "vtk.py").unlink()
+
+
+def imported_libraries(path: Path) -> set[str]:
+    """The DLLs a module or DLL is linked against, read from its import tables: an array of
+    records (20 bytes, or 32 for libraries loaded on first use) that each point to a name.
+    pefile's own listing stops at 8,192 functions, and OpenCascade's module imports more."""
+    import pefile
+
+    names = set()
+    with pefile.PE(str(path), fast_load=True) as pe:
+        for table, size, name_at in (("IMPORT", 20, 12), ("DELAY_IMPORT", 32, 4)):
+            entry = pefile.DIRECTORY_ENTRY[f"IMAGE_DIRECTORY_ENTRY_{table}"]
+            at = pe.OPTIONAL_HEADER.DATA_DIRECTORY[entry].VirtualAddress
+            while at and (name := int.from_bytes(pe.get_data(at, size)[name_at:name_at + 4], "little")):
+                names.add(pe.get_string_at_rva(name).decode().lower())
+                at += size
+    return names
 
 
 def compile_all() -> None:
