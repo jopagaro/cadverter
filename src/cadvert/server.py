@@ -1110,6 +1110,16 @@ def _session_payload(session_id: str, session: dict) -> dict:
     }
 
 
+def _recent_messages(messages: list[dict]) -> list[dict]:
+    """The last MAX_HISTORY_MESSAGES of a conversation, from a question on: Claude refuses one that
+    starts with an answer, which is where a plain cut lands in every chat past 15 questions."""
+    if len(messages) <= MAX_HISTORY_MESSAGES:
+        return messages
+    recent = messages[-MAX_HISTORY_MESSAGES:]
+    start = next((i for i, m in enumerate(recent) if m.get("role") == "user"), 0)
+    return recent[start:]
+
+
 @app.post("/chat/{session_id}")
 async def chat(
     session_id: str,
@@ -1155,10 +1165,11 @@ async def chat(
         raise HTTPException(status_code=404, detail="Session not found or expired")
 
     body = await request.json()
-    user_messages: list[dict] = body.get("messages", [])
-    user_messages = user_messages[-MAX_HISTORY_MESSAGES:]
+    user_messages = _recent_messages(body.get("messages", []))
     for msg in user_messages:
-        if isinstance(msg.get("content"), str) and len(msg["content"]) > MAX_MESSAGE_CHARS:
+        # Only what the user typed: the model's own long answers come back as history.
+        if (msg.get("role") == "user" and isinstance(msg.get("content"), str)
+                and len(msg["content"]) > MAX_MESSAGE_CHARS):
             raise HTTPException(
                 status_code=400,
                 detail=f"Message too long — maximum {MAX_MESSAGE_CHARS} characters.",

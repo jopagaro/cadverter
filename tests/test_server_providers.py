@@ -440,3 +440,36 @@ async def test_stream_sends_the_highlight_to_the_app_not_the_model(monkeypatch):
 
     told = json.loads(_FakeAnthropic.next_messages.calls[1]["messages"][-1]["content"][0]["content"])
     assert told == {"shown": ["F3", "F9"], "faces": 2}       # the face list is for the app only
+
+
+# ── Long conversations ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("provider", ["anthropic", "openai"])
+def test_long_chats_keep_going(client, monkeypatch, provider):
+    """A chat is cut to its last 30 messages, and Claude takes only one that starts with a question:
+    from the 16th question on, the cut used to start with an answer and the chat stopped working.
+    A long answer stopped it too, as if the user had typed too much."""
+    sent = []
+
+    async def fake_stream(key, model, system, messages, *args, **kwargs):
+        sent.append(messages)
+        yield "data: [DONE]\n\n"
+
+    monkeypatch.setattr(server, f"_stream_{provider}", fake_stream)
+    monkeypatch.setitem(server._sessions, "long", {"tier0": "PART: x", "is_mesh": False})
+    headers = {"X-Provider": provider, "X-OpenAI-Key": "sk-x", "X-Anthropic-Key": "sk-ant-x"}
+
+    def ask(messages):
+        return client.post("/chat/long", json={"messages": messages}, headers=headers)
+
+    history = []
+    for n in range(1, 41):
+        history.append({"role": "user", "content": f"question {n}"})
+        assert ask(history).status_code == 200
+        assert sent[-1][0]["role"] == "user", f"question {n}: the chat starts with an answer"
+        assert sent[-1][-1]["content"] == f"question {n}"
+        assert len(sent[-1]) >= min(len(history), server.MAX_HISTORY_MESSAGES - 1)
+        history.append({"role": "assistant", "content": "x" * (server.MAX_MESSAGE_CHARS + 1)})
+
+    history.append({"role": "user", "content": "x" * (server.MAX_MESSAGE_CHARS + 1)})
+    assert ask(history).status_code == 400        # what the user types still has a limit
