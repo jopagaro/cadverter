@@ -81,7 +81,8 @@ def main():
     print(fmt_line, file=sys.stderr)
     if metadata.schema:
         print(f"  Schema: {metadata.schema}", file=sys.stderr)
-    print(f"  Units:  {metadata.units}", file=sys.stderr)
+    print(f"  Units:  {metadata.units}" + (f" (drawn in {metadata.file_units})" if metadata.file_units != metadata.units
+                                           and not metadata.is_mesh else ""), file=sys.stderr)
     if body_count:
         print(f"  Bodies: {body_count}", file=sys.stderr)
     if metadata.gdt_annotations:
@@ -185,6 +186,7 @@ def main():
         units=metadata.units,
         gdt_annotations=metadata.gdt_annotations if metadata.gdt_annotations else None,
         mesh_info=_mesh_info(metadata, shape) if metadata.is_mesh else None,
+        metadata=metadata,
     )
 
     if args.nurbs_detail and graph is not None:

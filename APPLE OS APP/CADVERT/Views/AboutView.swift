@@ -47,12 +47,12 @@ struct AboutView: View {
                             Text("Instead of *\"a bracket with some holes,\"* your model gets this:")
                                 .typo(12.5, .medium).foregroundStyle(p.textMuted).padding(.top, 4)
                             Sample("""
-                            THROUGH HOLE  d=8.000mm  depth=20.000mm  [5/16"]
-                            PATTERN       2× through hole  d=8.000mm
-                            Wall thickness:  bore → outer surface  = 11.000 mm
-                            Hole-to-hole center distance           = 30.000 mm
+                            THROUGH HOLE  d=8.000mm  depth=20.000mm
+                            PATTERN       2× through hole ∅8.000 mm: 30.000 mm apart along X
+                            Nearest sides 15.000 and 20.000mm from the center, 11.000mm of material
+                            Neighbours: 30.000mm center to center, 22.000mm of material between them
                             """)
-                            Para("It recognized the through holes, matched the diameter to a standard 5/16\" drill, spotted the pattern, and computed the exact wall thickness — the dimensions a machinist or a DFM reviewer actually signs off on.")
+                            Para("It recognized the through holes, spotted the pattern, and computed the exact wall thickness — the dimensions a machinist or a DFM reviewer actually signs off on.")
                         }
 
                         // How to use

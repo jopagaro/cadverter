@@ -59,8 +59,11 @@ class PartMetadata:
     """File-level metadata from any supported CAD format."""
     source_format: str = "STEP"     # "STEP", "IGES", "BREP", "STL", "OBJ"
     is_mesh: bool = False           # True → mesh pipeline, False → B-REP pipeline
+    # The units of every number in the analysis. A CAD file is converted to millimetres as it is
+    # read, whatever it was drawn in; `file_units` is what that was.
     units: str = "mm"
     unit_scale_to_mm: float = 1.0
+    file_units: str = "mm"
     schema: str = ""                # AP203 / AP214 / AP242 (STEP only)
     originating_system: str = ""
     description: str = ""
@@ -146,11 +149,11 @@ def _load_step(path: Path) -> tuple[TopoDS_Shape, int, PartMetadata]:
 
         struct = read_step_with_structure(path)
         if struct and not struct.shape.IsNull() and _count_faces(struct.shape) > 0:
-            assembly = extract_assembly(struct.shape, struct.shape_tool)
-            if assembly:
+            # With no usable structure, one body is the same either way; anything more complicated
+            # falls through to the plain read.
+            assembly = extract_assembly(struct.shape, struct.shape_tool) or None
+            if assembly or _count_bodies(struct.shape) == 1:
                 shape = struct.shape
-            else:
-                assembly = None      # no usable structure; fall through to the plain read
     except Exception:
         shape, assembly = None, None
 
@@ -231,7 +234,7 @@ def _load_iges(path: Path) -> tuple[TopoDS_Shape, int, PartMetadata]:
     body_count = _count_bodies(shape)
     meta = PartMetadata(source_format="IGES", units="mm", unit_scale_to_mm=1.0)
     # IGES files sometimes encode units in their global section
-    meta.units, meta.unit_scale_to_mm = _parse_iges_units(path)
+    meta.file_units, _ = _parse_iges_units(path)
     return shape, body_count, meta
 
 
@@ -436,10 +439,10 @@ def _parse_step_metadata(path: Path) -> PartMetadata:
     meta.description = _parse_description(text)
     meta.components = _parse_components(text)
     meta.project = _parse_project(text)
-    meta.units, meta.unit_scale_to_mm = _parse_units(text)
+    meta.file_units, to_mm = _parse_units(text)
 
     if _is_ap242(meta.schema):
-        meta.gdt_annotations = _parse_gdt_ap242(text)
+        meta.gdt_annotations = _parse_gdt_ap242(text, to_mm)
 
     return meta
 
@@ -569,6 +572,20 @@ _NAMED_UNIT_MM = {
 
 
 def _parse_units(text: str) -> tuple[str, float]:
+    # The length unit the geometry is said to be in. An inch is defined from the millimetre, so a
+    # file in inches has both, and only the one named here counts.
+    lengths = {m[1]: m[2] for m in re.finditer(r"(#\d+)\s*=\s*\(([^;]*?\bLENGTH_UNIT\s*\(\s*\)[^;]*?)\)\s*;", text, re.IGNORECASE)}
+    for used in re.finditer(r"GLOBAL_UNIT_ASSIGNED_CONTEXT\s*\(\s*\(([^)]*)\)", text, re.IGNORECASE):
+        for ref in re.findall(r"#\d+", used[1]):
+            if ref not in lengths:
+                continue
+            if m := re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'([^']+)'", lengths[ref], re.IGNORECASE):
+                for key, (mm_val, short) in _NAMED_UNIT_MM.items():
+                    if key in m[1].upper():
+                        return short, mm_val
+            if m := re.search(r"SI_UNIT\s*\(\s*([^,)]*)\s*,\s*([^)]*)\s*\)", lengths[ref], re.IGNORECASE):
+                return _si_decode(m[1].strip(), m[2].strip())
+
     # Compound entity form: LENGTH_UNIT() ... SI_UNIT(.PREFIX.,.UNIT.)
     m = re.search(
         r"LENGTH_UNIT\s*\(\s*\).*?SI_UNIT\s*\(\s*([^,)]*)\s*,\s*([^)]*)\s*\)",
@@ -629,11 +646,12 @@ _GDT_SYMBOLS: dict[str, str] = {
 }
 
 
-def _parse_gdt_ap242(text: str) -> list[GDTAnnotation]:
+def _parse_gdt_ap242(text: str, to_mm: float = 1.0) -> list[GDTAnnotation]:
+    """The tolerances in a file, in millimetres like the geometry they belong to."""
     entity_map = _build_entity_map(text)
     annotations: list[GDTAnnotation] = []
-    annotations.extend(_extract_plus_minus(entity_map))
-    annotations.extend(_extract_geometric_tolerances(entity_map))
+    annotations.extend(_extract_plus_minus(entity_map, to_mm))
+    annotations.extend(_extract_geometric_tolerances(entity_map, to_mm))
     return annotations
 
 
@@ -647,7 +665,7 @@ def _build_entity_map(text: str) -> dict[int, tuple[str, str]]:
     return entity_map
 
 
-def _extract_plus_minus(entity_map: dict) -> list[GDTAnnotation]:
+def _extract_plus_minus(entity_map: dict, to_mm: float) -> list[GDTAnnotation]:
     annotations = []
     for eid, (ename, args) in entity_map.items():
         if ename != "PLUS_MINUS_TOLERANCE":
@@ -667,6 +685,7 @@ def _extract_plus_minus(entity_map: dict) -> list[GDTAnnotation]:
                 v = abs(float(nums[0]))
                 lower, upper = -v, v
         if upper is not None:
+            lower, upper = (None if v is None else round(v * to_mm, 6) for v in (lower, upper))
             sym = f"+{upper}/{lower}" if lower != -upper else f"±{upper}"
             tol = (abs(lower or 0) + abs(upper)) / 2
             annotations.append(GDTAnnotation(
@@ -677,7 +696,7 @@ def _extract_plus_minus(entity_map: dict) -> list[GDTAnnotation]:
     return annotations
 
 
-def _extract_geometric_tolerances(entity_map: dict) -> list[GDTAnnotation]:
+def _extract_geometric_tolerances(entity_map: dict, to_mm: float) -> list[GDTAnnotation]:
     annotations = []
     for eid, (ename, args) in entity_map.items():
         symbol = _GDT_SYMBOLS.get(ename)
@@ -694,6 +713,8 @@ def _extract_geometric_tolerances(entity_map: dict) -> list[GDTAnnotation]:
                 if sub_nums:
                     tol_value = float(sub_nums[0])
                     break
+        if tol_value is not None:
+            tol_value = round(tol_value * to_mm, 6)
         datum_refs = _resolve_datum_refs(refs, entity_map)
         face_ids = _resolve_to_advanced_faces(refs, entity_map)
         sym_str = f"{symbol}{tol_value}" if tol_value is not None else symbol

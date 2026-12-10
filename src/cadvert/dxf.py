@@ -172,6 +172,8 @@ class DxfResult:
                 m = e.params.get("measurement")
                 txt = e.params.get("text", "")
                 mstr = f"{m:.3f}" if isinstance(m, (int, float)) else "?"
+                if shown := e.params.get("shown"):
+                    return f"  {shown:.3f} (drawn {mstr} {self.units} long)" + (f'  "{txt}"' if txt else "")
                 return f"  {mstr} {self.units}" + (f'  "{txt}"' if txt else "")
 
             lines += listed(dims, dimension)
@@ -413,6 +415,10 @@ def _read_entity(e) -> DxfEntity:
     elif kind == "DIMENSION":
         try:
             p["measurement"] = float(e.get_measurement())
+            # A detail drawn five times larger than life measures too much; its style says by how much.
+            factor = abs(e.override().get("dimlfac", 1.0)) or 1.0
+            if e.dimtype not in (2, 5) and abs(factor - 1) > 1e-9:          # angles have no scale
+                p["shown"] = p["measurement"] * factor
         except Exception:
             pass
         try:

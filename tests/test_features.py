@@ -222,3 +222,291 @@ def test_chamfered_edge_is_a_chamfer(tmp_path):
     feats = features_of(ch.Shape(), tmp_path)
     assert len(of_type(feats, "CHAMFER")) == 1
     assert not of_type(feats, "POCKET")
+
+
+# ── Modelled threads ─────────────────────────────────────────────────────────
+
+def threaded(tmp_path, *steps):
+    from cadvert.build import build_part
+    return features_of(build_part({"steps": [{"op": "box", "size": [60, 40, 12]}, *steps]}).shape, tmp_path)
+
+
+@pytest.mark.parametrize("hole, kind, drill, depth, says", [
+    ({"thread": "M4", "depth": 9}, "BLIND_HOLE", 3.3, 9, "tapped M4, 7.6"),
+    ({"thread": "M4", "depth": 9, "thread_depth": 9}, "BLIND_HOLE", 3.3, 9, "tapped M4"),
+    ({"thread": "M6"}, "THROUGH_HOLE", 5, 12, "tapped M6"),
+    ({"thread": "M6", "thread_depth": 6, "hand": "left"}, "THROUGH_HOLE", 5, 12, "tapped M6 left-hand, 6.0"),
+    ({"thread": "1/4-20"}, "THROUGH_HOLE", 5.08, 12, "tapped 1/4-20"),
+    ({"thread": "M10x1"}, "THROUGH_HOLE", 9, 12, "tapped M10x1"),
+    ({"thread": "M8", "clearance": 0.1}, "THROUGH_HOLE", 6.95, 12, "tapped M8"),
+])
+def test_a_modelled_thread_is_a_tapped_hole(tmp_path, hole, kind, drill, depth, says):
+    # These used to be "BLIND HOLE, depth=0": only the plain end of the hole was recognized.
+    feats = threaded(tmp_path, {"op": "hole", "at": [0, 0, 12], **hole})
+    [f] = [f for f in feats if "thread" in f.parameters]
+    assert f.feature_type == kind
+    assert f.parameters["diameter"] == pytest.approx(drill, abs=1e-3)
+    assert f.parameters["depth"] == pytest.approx(depth, abs=1e-3)
+    assert f.standard_match.startswith(says)
+    assert f.parameters["axis_origin"][:2] == pytest.approx((0, 0), abs=1e-6)
+    assert len(of_type(feats, "BLIND_HOLE")) + len(of_type(feats, "THROUGH_HOLE")) == 1
+
+
+def test_a_counterbored_tapped_hole_is_one_feature(tmp_path):
+    feats = threaded(tmp_path, {"op": "hole", "thread": "M4", "at": [0, 0, 12], "counterbore": {"diameter": 8, "depth": 4}})
+    [f] = [f for f in feats if f.feature_type != "FILLET"]
+    p = f.parameters
+    assert f.feature_type == "COUNTERBORE" and p["thread"] == "M4" and p["through"]
+    assert (p["bore_diameter"], p["cbore_diameter"], p["cbore_depth"], p["thread_depth"], p["depth"]) == pytest.approx(
+        (3.3, 8, 4, 8, 12), abs=1e-3)
+
+
+def test_tapped_holes_make_a_pattern_and_open_into_a_round_side(tmp_path):
+    feats = threaded(tmp_path, {"op": "hole", "thread": "M4", "depth": 8, "at": [[x, 0, 12] for x in (-20, 0, 20)]},
+                     {"op": "cylinder", "diameter": 16, "height": 20, "base": [0, 0, 12]},
+                     {"op": "hole", "thread": "M5", "at": [8, 0, 24], "direction": "-x", "depth": 7})
+    assert [p.parameters["count"] for p in of_type(feats, "PATTERN")] == [3]
+    [side] = [f for f in feats if f.parameters.get("thread") == "M5"]
+    assert side.feature_type == "BLIND_HOLE" and side.parameters["depth"] == pytest.approx(7, abs=0.6)
+
+
+def test_a_screw_thread_is_a_boss_and_other_windings_are_neither(tmp_path):
+    feats = threaded(tmp_path, {"op": "threaded_rod", "size": "M8", "length": 20, "base": [0, 0, 12]})
+    [rod] = of_type(feats, "BOSS")
+    assert rod.standard_match == "M8 thread"
+    assert (rod.parameters["diameter"], rod.parameters["height"]) == pytest.approx((8, 20), abs=1e-3)
+    feats = threaded(tmp_path, {"op": "helix", "profile": {"type": "circle", "diameter": 3, "center": [10, 8]},
+                                "pitch": 5, "turns": 3},
+                     {"op": "gear", "module": 1, "teeth": 12, "width": 5, "helix_angle": 20, "base": [0, 0, 30]})
+    assert not [f for f in feats if "thread" in f.parameters]
+
+
+def test_a_thread_of_no_standard_gives_its_numbers(tmp_path):
+    [hole] = threaded(tmp_path, {"op": "hole", "thread": "M17.3x1.3", "at": [0, 0, 12]})
+    assert (hole.parameters["major_diameter"], hole.parameters["lead"]) == pytest.approx((17.3, 1.3), abs=1e-3)
+    assert hole.parameters["thread"].startswith("∅17.3")
+
+
+def test_a_tapped_hole_across_a_round_bar(tmp_path):
+    # Both ends of it run out through a curved surface, so neither is a circle.
+    from cadvert.build import build_part
+    bar = build_part({"steps": [{"op": "cylinder", "diameter": 20, "height": 60, "axis": "+x", "base": [-30, 0, 0]},
+                                {"op": "hole", "thread": "M6", "at": [0, 0, 10]},
+                                {"op": "hole", "diameter": 5, "at": [20, 0, 10]}]}).shape
+    feats = features_of(bar, tmp_path)
+    tapped, plain = sorted(of_type(feats, "THROUGH_HOLE"), key=lambda f: "thread" not in f.parameters)
+    assert tapped.parameters["thread"] == "M6" and "thread" not in plain.parameters
+    assert tapped.parameters["depth"] == pytest.approx(20) == plain.parameters["depth"]
+    assert [b.parameters["height"] for b in of_type(feats, "BOSS")] == pytest.approx([60])
+
+
+# ── Sizes that used to come out wrong ────────────────────────────────────────
+
+def built(tmp_path, *steps, **kw):
+    from cadvert.build import build_part
+    return features_of(build_part({"steps": list(steps), **kw}).shape, tmp_path)
+
+
+PLATE = {"op": "box", "size": [80, 60, 12]}
+
+
+def test_a_chamfer_is_as_wide_as_its_leg(tmp_path):
+    # These used to be as "wide" as the edge they run along: w=77.700mm.
+    corners = [{"op": "fillet", "radius": 5, "edges": {"parallel_to": "z"}}]
+    for steps in ([PLATE], [PLATE, *corners], [{"op": "cylinder", "diameter": 30, "height": 12}]):
+        feats = built(tmp_path, *steps, {"op": "chamfer", "distance": 0.5, "edges": {"on_face": "+z"}})
+        chamfers = of_type(feats, "CHAMFER")
+        assert chamfers, steps
+        for c in chamfers:
+            assert c.parameters["width"] == pytest.approx(0.5, abs=1e-3)
+            assert c.parameters["legs"] == pytest.approx((0.5, 0.5), abs=1e-3)
+
+
+def test_a_chamfer_round_a_hole_belongs_to_the_hole(tmp_path):
+    feats = built(tmp_path, PLATE, {"op": "hole", "diameter": 8, "at": [0, 0, 12]},
+                  {"op": "chamfer", "distance": 1, "edges": {"type": "circle", "radius": 4, "near": [4, 0, 12]}})
+    [hole] = feats
+    assert hole.feature_type == "THROUGH_HOLE"
+    assert (hole.parameters["depth"], hole.parameters["mouth_chamfer"]) == pytest.approx((12, 1))
+
+
+def test_a_countersink_has_its_own_depth(tmp_path):
+    [sink] = built(tmp_path, PLATE, {"op": "hole", "diameter": 5.5, "at": [0, 0, 12], "countersink": {"diameter": 11}})
+    p = sink.parameters
+    assert sink.feature_type == "COUNTERSINK" and p["through"]
+    assert (p["bore_diameter"], p["sink_diameter"], p["sink_depth"], p["depth"], p["cone_half_angle"]) == pytest.approx(
+        (5.5, 11, 2.75, 12, 45), abs=1e-3)
+
+
+@pytest.mark.parametrize("units, size, hole, says", [
+    ("mm", [80, 60, 12], 8, None),               # is 5/16" to within a hundredth, but nobody meant that
+    ("mm", [80, 60, 12], 6.6, "M6 clearance"),
+    ("mm", [80, 60, 12], 6.35, None),
+    ("in", [4, 3, 0.5], 0.25, '1/4"'),
+])
+def test_a_tag_fits_the_units_the_part_was_drawn_in(tmp_path, units, size, hole, says):
+    feats = built(tmp_path, {"op": "box", "size": size}, {"op": "hole", "diameter": hole, "at": [0, 0, size[2]]}, units=units)
+    assert [f.standard_match for f in of_type(feats, "THROUGH_HOLE")] == [says]
+
+
+def test_a_cylinder_in_two_halves_is_one_hole(tmp_path):
+    # Many CAD systems write every hole and shaft as two half cylinders.
+    from OCP.ShapeUpgrade import ShapeUpgrade_ShapeDivideClosed
+    part = fuse(cut(box(40, 40, 10), cyl(20, 20, -1, 6, 12)), cyl(8, 8, 10, 10, 5))
+    split = ShapeUpgrade_ShapeDivideClosed(part)
+    split.SetNbSplitPoints(1)
+    assert split.Perform()
+    feats = features_of(split.Result(), tmp_path)
+    [hole], [boss] = of_type(feats, "THROUGH_HOLE"), of_type(feats, "BOSS")
+    assert (hole.parameters["diameter"], hole.parameters["depth"]) == pytest.approx((6, 10))
+    assert (boss.parameters["diameter"], boss.parameters["height"]) == pytest.approx((10, 5))
+    assert len(hole.face_ids) == 2
+
+
+# ── Slots, grooves, ribs, teeth ──────────────────────────────────────────────
+
+def slot_cut(**profile):
+    return {"op": "extrude", "mode": "cut", "profile": {"type": "slot", "length": 30, "width": 8}, "offset": 13,
+            "distance": -14, **profile}
+
+
+def test_slots_closed_and_open(tmp_path):
+    feats = built(tmp_path, PLATE, slot_cut(), slot_cut(pattern={"type": "linear", "direction": "+x", "count": 2, "spacing": 40}))
+    slots = {bool(f.parameters.get("open_ends")): f.parameters for f in of_type(feats, "SLOT")}
+    assert (slots[False]["width"], slots[False]["length"], slots[False]["depth"]) == pytest.approx((8, 30, 12))
+    assert slots[True]["width"] == pytest.approx(8) and slots[True]["length"] == pytest.approx(15)
+    assert all(p["through"] for p in slots.values())
+    assert not of_type(feats, "FILLET") and not of_type(feats, "POCKET")
+
+
+def test_a_groove_round_a_shaft_and_ribs_in_a_row(tmp_path):
+    shaft = [{"op": "cylinder", "diameter": 20, "height": 30}, {"op": "cylinder", "diameter": 16, "height": 3, "base": [0, 0, 30]},
+             {"op": "cylinder", "diameter": 20, "height": 10, "base": [0, 0, 33]}]
+    [groove] = of_type(built(tmp_path, *shaft), "GROOVE")
+    assert (groove.parameters["width"], groove.parameters["inner_diameter"]) == pytest.approx((3, 16))
+    fins = [{"op": "box", "size": [2, 50, 20], "center": [x, 0, 16]} for x in (-20, -10, 0, 10, 20)]
+    feats = built(tmp_path, {"op": "box", "size": [80, 60, 6]}, *fins)
+    assert len(of_type(feats, "RIB")) == 5
+    [row] = of_type(feats, "PATTERN")
+    assert row.parameters["layout"] == "in a row along X, 10.000 mm apart"
+
+
+@pytest.mark.parametrize("gear, module, pitch", [
+    ({"module": 2, "teeth": 20}, 2, 40),
+    ({"module": 1.5, "teeth": 18, "helix_angle": 20}, 1.5, 28.733),
+    ({"module": 1, "teeth": 40, "internal": True}, 1, 40),
+])
+def test_teeth_are_counted_and_not_called_fillets(tmp_path, gear, module, pitch):
+    feats = built(tmp_path, {"op": "gear", "width": 8, **gear})
+    [teeth] = of_type(feats, "TEETH")
+    p = teeth.parameters
+    assert p["teeth"] == gear["teeth"] and p["internal"] is bool(gear.get("internal"))
+    assert (p["module"], p["pitch_diameter"], p["width"]) == pytest.approx((module, pitch, 8), abs=1e-3)
+    assert not of_type(feats, "FILLET")
+
+
+def test_the_layout_of_a_pattern_is_told(tmp_path):
+    feats = built(tmp_path, {"op": "cylinder", "diameter": 100, "height": 10},
+                  {"op": "hole", "diameter": 9, "at": [37, 0, 10], "pattern": {"type": "polar", "count": 6}},
+                  {"op": "hole", "diameter": 4.5, "at": [[-8, -5, 10], [8, -5, 10], [-8, 5, 10], [8, 5, 10]]})
+    layouts = {p.parameters["count"]: p.parameters["layout"] for p in of_type(feats, "PATTERN")}
+    assert layouts == {6: "evenly spaced on a ∅74.000 mm circle", 4: "corners of a 16.000 × 10.000 mm rectangle"}
+
+
+# ── Holes drilled across each other ──────────────────────────────────────────
+
+ACROSS = {"op": "hole", "diameter": 5, "at": [40, 0, 6], "direction": "-x"}
+
+
+@pytest.mark.parametrize("hole, kind, depth", [
+    ({"diameter": 5}, "THROUGH_HOLE", 12),            # as wide as the one it crosses, which falls apart as well
+    ({"diameter": 4}, "THROUGH_HOLE", 12),
+    ({"diameter": 4, "depth": 11}, "BLIND_HOLE", 11),
+    ({"diameter": 4, "counterbore": {"diameter": 8, "depth": 2}}, "COUNTERBORE", 12),
+])
+def test_a_hole_drilled_across_another_is_still_one_hole(tmp_path, hole, kind, depth):
+    feats = built(tmp_path, PLATE, ACROSS, {"op": "hole", "at": [0, 0, 12], **hole})
+    [down] = [f for f in feats if abs(f.parameters["axis"][2]) > 0.9]
+    [along] = [f for f in feats if abs(f.parameters["axis"][0]) > 0.9]
+    assert (down.feature_type, along.feature_type) == (kind, "THROUGH_HOLE")
+    assert (down.parameters["depth"], along.parameters["depth"]) == pytest.approx((depth, 80))
+
+
+def test_holes_through_both_walls_of_a_pipe_stay_two(tmp_path):
+    feats = built(tmp_path, {"op": "cylinder", "diameter": 40, "height": 50}, {"op": "hole", "diameter": 30, "at": [0, 0, 50]},
+                  {"op": "hole", "diameter": 5, "at": [20, 0, 20], "direction": "-x"})
+    assert sorted(f.parameters["depth"] for f in of_type(feats, "THROUGH_HOLE")) == pytest.approx([5, 5, 50], abs=0.01)
+
+
+# ---------------------------------------------------------------------------
+# What a trial of threads and gears found
+# ---------------------------------------------------------------------------
+
+SLAB = {"op": "box", "size": [80, 60, 12]}
+
+
+@pytest.mark.parametrize("size, says, clearance", [
+    ("Tr12x3", "Tr12x3", 0), ("Tr12x3", "Tr12x3", 0.15), ("Tr16x2", "Tr16x2", 0.1), ("Tr8x8(P2)", "Tr8x8(P2)", 0),
+    ("1/2-10 Acme", "1/2-10 Acme", 0.1), ("M16", "M16", 0.15), ("M4", "M4", 0.15), ("#8-32", "#8-32", 0.15)])
+def test_a_thread_keeps_its_name_inside_and_out_and_with_room_to_turn(tmp_path, size, says, clearance):
+    [rod] = of_type(built(tmp_path, {"op": "threaded_rod", "size": size, "length": 20, "clearance": clearance}), "BOSS")
+    assert rod.parameters["thread"].startswith(says)
+    [hole] = of_type(built(tmp_path, SLAB, {"op": "hole", "thread": size, "at": [0, 0, 12], "clearance": clearance}), "THROUGH_HOLE")
+    assert hole.parameters["thread"].startswith(says) and hole.parameters["through"]
+
+
+def test_a_square_shaft_end_is_no_pocket(tmp_path):
+    around = [{"op": "box", "mode": "cut", "size": size, "center": at} for size, at in (
+        ([30, 10, 20], [0, 11, 40]), ([30, 10, 20], [0, -11, 40]), ([10, 30, 20], [11, 0, 40]), ([10, 30, 20], [-11, 0, 40]))]
+    for steps in (around, [{"op": "box", "size": [12, 12, 15], "center": [0, 0, 47.5]}]):
+        kinds = Counter(f.feature_type for f in built(tmp_path, {"op": "cylinder", "diameter": 20, "height": 40}, *steps))
+        assert not kinds["POCKET"] and not kinds["SLOT"] and kinds["PAD"] == 1
+
+
+@pytest.mark.parametrize("body", [SLAB, {"op": "cylinder", "diameter": 40, "height": 12}])
+def test_a_square_hole_right_through_is_no_slot(tmp_path, body):
+    features = built(tmp_path, body, {"op": "box", "mode": "cut", "size": [10, 10, 40], "center": [0, 0, 6]})
+    [hole] = of_type(features, "POCKET")
+    assert hole.parameters["through"] and not of_type(features, "SLOT")
+    assert [round(hole.parameters[k], 3) for k in ("width", "length", "depth")] == [10, 10, 12]
+
+
+def test_a_bore_is_not_one_of_the_holes_round_it(tmp_path):
+    features = built(tmp_path, {"op": "gear", "module": 1.5, "teeth": 48, "width": 12}, {"op": "hole", "diameter": 12, "at": [0, 0, 12]},
+                     {"op": "hole", "diameter": 12, "at": [21, 0, 12], "pattern": {"type": "polar", "count": 6}})
+    [pattern] = of_type(features, "PATTERN")
+    assert pattern.parameters["count"] == 6 and len(of_type(features, "THROUGH_HOLE")) == 7
+    [teeth] = of_type(features, "TEETH")
+    assert teeth.parameters["teeth"] == 48 and not of_type(features, "FILLET")
+
+
+def test_a_step_nobody_drew_is_no_pocket(tmp_path):
+    def milled(depth):
+        return of_type(built(tmp_path, SLAB, {"op": "box", "mode": "cut", "size": [42, 39, 2 * depth], "center": [0, 0, 12]}), "POCKET")
+    assert not milled(0.016)
+    assert milled(0.2)[0].parameters["depth"] == pytest.approx(0.2)
+
+
+def test_one_detector_that_fails_loses_only_its_own_features(tmp_path, monkeypatch):
+    import cadvert.features as finder
+
+    def broken(*_):
+        raise KeyError("diameter")
+    monkeypatch.setattr(finder, "_detect_chamfer", broken)
+    kinds = Counter(f.feature_type for f in built(
+        tmp_path, SLAB, {"op": "hole", "diameter": 6, "at": [0, 0, 12]},
+        {"op": "chamfer", "distance": 1, "edges": {"on_face": "-z", "type": "line"}}))
+    assert kinds["THROUGH_HOLE"] == 1 and not kinds["CHAMFER"]
+
+
+@pytest.mark.parametrize("steps, kind, length, depth", [
+    ([{"op": "cylinder", "diameter": 20, "height": 60}, {"op": "box", "mode": "cut", "size": [6, 6, 15], "center": [0, 10, 52.5]}],
+     "SLOT", 15, 3),
+    ([{"op": "cylinder", "diameter": 20, "height": 60}, {"op": "box", "mode": "cut", "size": [6, 6, 15], "center": [0, 10, 30]}],
+     "POCKET", 15, 3),
+    ([{"op": "gear", "module": 1.5, "teeth": 48, "width": 12, "bore": 14, "keyway": True}], "SLOT", 12, 2.3)])
+def test_a_keyway_is_as_deep_as_its_standard_says(tmp_path, steps, kind, length, depth):
+    features = built(tmp_path, *steps)
+    [keyway] = of_type(features, "SLOT") + of_type(features, "POCKET")
+    assert keyway.feature_type == kind
+    assert (keyway.parameters["length"], keyway.parameters["depth"]) == pytest.approx((length, depth), abs=1e-2)

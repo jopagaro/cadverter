@@ -22,11 +22,14 @@ from OCP.TopAbs import (
 from OCP.TopoDS import TopoDS_Shape, TopoDS_Face, TopoDS_Edge, TopoDS_Vertex, TopoDS
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface, BRepAdaptor_Curve
+from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
 from OCP.gp import gp_Pnt
 from OCP.TopTools import TopTools_IndexedMapOfShape, TopTools_IndexedDataMapOfShapeListOfShape
 
 from .geometry import extract_face_geometry, extract_edge_geometry
-from .utils import each, extent, surface_area, volume_properties
+from .utils import each, extent, faces_of, surface_area, volume_properties
+
+_ELEMENTARY = (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_Torus)
 
 
 # ---------------------------------------------------------------------------
@@ -135,11 +138,11 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
         vertex_infos.append(VertexInfo(id=vid, point=(pt.X(), pt.Y(), pt.Z())))
 
     # Build face info
-    face_infos = []
+    face_infos, areas = [], {}
     for fid in range(1, face_imap.Extent() + 1):
         occ_face = TopoDS.Face_s(face_imap.FindKey(fid))
         geom = extract_face_geometry(occ_face)
-        area = surface_area(occ_face)
+        area = areas[fid] = surface_area(occ_face)
         face_infos.append(FaceInfo(
             id=fid,
             geometry=geom,
@@ -170,16 +173,17 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
         ))
 
     bbox = extent(shape) or {axis: (0.0, 0.0) for axis in "XYZ"}
-    volume, area, com = _mass_properties(shape)
+    solid = volume_properties(shape)
+    com = solid.CentreOfMass()
 
     return TopologyGraph(
         faces=face_infos,
         edges=edge_infos,
         vertices=vertex_infos,
         bounding_box=bbox,
-        volume=volume,
-        surface_area=area,
-        center_of_mass=com,
+        volume=solid.Mass(),
+        surface_area=sum(areas[face_imap.FindIndex(f)] for f in faces_of(shape)),
+        center_of_mass=(com.X(), com.Y(), com.Z()),
         body_count=body_count,
     )
 
@@ -187,12 +191,6 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
 # ---------------------------------------------------------------------------
 # Geometry helpers
 # ---------------------------------------------------------------------------
-
-def _mass_properties(shape: TopoDS_Shape) -> tuple[float, float, tuple]:
-    solid = volume_properties(shape)
-    com = solid.CentreOfMass()
-    return solid.Mass(), surface_area(shape), (com.X(), com.Y(), com.Z())
-
 
 def _dihedral_angle(
     edge: TopoDS_Edge,
@@ -209,8 +207,8 @@ def _dihedral_angle(
         mid_pt = gp_Pnt()
         adaptor.D0(mid_param, mid_pt)
 
-        n1 = _face_normal_at(face1, mid_pt)
-        n2 = _face_normal_at(face2, mid_pt)
+        n1 = _face_normal_at(face1, mid_pt, edge, mid_param)
+        n2 = _face_normal_at(face2, mid_pt, edge, mid_param)
 
         if n1 is None or n2 is None:
             return None, "unknown"
@@ -242,6 +240,15 @@ def _dihedral_angle(
         return None, "unknown"
 
 
+def _on_freeform(face: TopoDS_Face, surface: BRepAdaptor_Surface, edge: TopoDS_Edge, param: float):
+    """Where an edge's point lies on a freeform face, from the curve the edge has on it: looking
+    for the nearest point there takes a millisecond, and a thread has hundreds of edges."""
+    if surface.GetType() in _ELEMENTARY or not BRep_Tool.SameParameter_s(edge):
+        return None
+    curve = BRep_Tool.CurveOnSurface_s(edge, face, 0.0, 0.0)
+    return curve.Value(param).Coord() if curve is not None else None
+
+
 def _edge_orientation_in(face: TopoDS_Face, edge: TopoDS_Edge):
     """How *edge* is oriented in *face*'s boundary (forward or reversed)."""
     ex = TopExp_Explorer(face, TopAbs_EDGE)
@@ -253,19 +260,21 @@ def _edge_orientation_in(face: TopoDS_Face, edge: TopoDS_Edge):
     return edge.Orientation()
 
 
-def _face_normal_at(face: TopoDS_Face, pt: gp_Pnt) -> tuple | None:
-    """Evaluate the outward surface normal at the point on *face* nearest to *pt*."""
+def _face_normal_at(face: TopoDS_Face, pt: gp_Pnt, edge: TopoDS_Edge, param: float) -> tuple | None:
+    """Evaluate the outward surface normal at the point on *face* nearest to *pt*, which is at
+    *param* along *edge*."""
     try:
-        from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
         from OCP.BRepLProp import BRepLProp_SLProps
 
-        surf_handle = BRep_Tool.Surface_s(face)
-        proj = GeomAPI_ProjectPointOnSurf(pt, surf_handle)
-        if proj.NbPoints() == 0:
-            return None
-
-        u, v = proj.LowerDistanceParameters()
         adaptor = BRepAdaptor_Surface(face, True)
+        at = _on_freeform(face, adaptor, edge, param)
+        if at is None:
+            from OCP.GeomAPI import GeomAPI_ProjectPointOnSurf
+            proj = GeomAPI_ProjectPointOnSurf(pt, BRep_Tool.Surface_s(face))
+            if proj.NbPoints() == 0:
+                return None
+            at = proj.LowerDistanceParameters()
+        u, v = at
         props = BRepLProp_SLProps(adaptor, u, v, 1, 1e-6)
         if not props.IsNormalDefined():
             return None

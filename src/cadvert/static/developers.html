@@ -550,6 +550,7 @@
         <li><a class="toc-sub" href="#api-spatial">spatial</a></li>
         <li><a class="toc-sub" href="#api-document">document</a></li>
         <li><a class="toc-sub" href="#api-renderer">renderer</a></li>
+        <li><a href="#making">Making parts and drawings</a></li>
         <li><a href="#llm-tool">Building an LLM tool</a></li>
         <li><a href="#claude">Example: Claude tool</a></li>
         <li><a href="#cli">CLI reference</a></li>
@@ -660,7 +661,7 @@ result.to_points(2048)      # (N,3) surface point cloud       (PointNet / 3D-CNN
         <tbody>
           <tr><td><strong>Global properties</strong></td><td>Bounding box, volume, surface area, center of mass, body count</td></tr>
           <tr><td><strong>Topology map</strong></td><td>All faces and edges with surface types (plane, cylinder, sphere, NURBS…)</td></tr>
-          <tr><td><strong>Detected features</strong></td><td>Holes (diameter/depth), bosses, fillets, chamfers, slots, patterns</td></tr>
+          <tr><td><strong>Detected features</strong></td><td>Holes (tapped, counterbored, countersunk), threads, gears, bosses, pockets, slots, grooves, ribs, fillets, chamfers, patterns</td></tr>
           <tr><td><strong>Spatial relationships</strong></td><td>Wall thicknesses, feature distances, draft angles, undercuts</td></tr>
           <tr><td><strong>GD&amp;T annotations</strong></td><td>Tolerances from AP242 STEP files with PMI (if present)</td></tr>
         </tbody>
@@ -808,8 +809,8 @@ shape, body_count, metadata = load_step(path: str | Path)
 # PartMetadata fields:
 metadata.source_format      # "STEP" | "IGES" | "BREP" | "STL" | "OBJ"
 metadata.is_mesh            # True for STL/OBJ — triggers mesh-only pipeline
-metadata.units              # "mm" | "inch" | "m" | ...
-metadata.unit_scale_to_mm   # float multiplier to convert to mm
+metadata.units              # what every number is in: "mm" for CAD files, which are converted as they are read
+metadata.file_units         # what the file was drawn in: "mm" | "in" | "m" | ...
 metadata.schema             # "AP203" | "AP214" | "AP242" (STEP only)
 metadata.originating_system # CAD software that authored the file
 metadata.description        # FILE_DESCRIPTION from STEP header
@@ -870,7 +871,7 @@ features = detect_features(graph)  # → list[DetectedFeature]
 # DetectedFeature fields:
 feature.feature_type  # "THROUGH_HOLE" | "BLIND_HOLE" | "BOSS" | "FILLET" |
                       # "CHAMFER" | "POCKET" | "COUNTERBORE" | "COUNTERSINK" |
-                      # "SLOT" | "PATTERN"
+                      # "SLOT" | "GROOVE" | "RIB" | "PAD" | "TEETH" | "PATTERN"
 feature.face_ids      # list[int] — which faces comprise this feature
 feature.edge_ids      # list[int]
 feature.parameters    # dict — feature-specific (e.g. diameter, depth, axis for holes)
@@ -970,6 +971,46 @@ views = render_views(
     image_size=(1200, 900),
 )</code></pre>
       </div>
+    </section>
+
+    <!-- Making parts and drawings -->
+    <section>
+      <span class="section-anchor" id="making"></span>
+      <h2>Making parts and drawings</h2>
+      <p>
+        cadvert also builds. A recipe is plain JSON with a fixed vocabulary, so a model can write
+        one, and nothing it writes is run as code. A bad step raises <code>RecipeError</code>, which
+        names the step and says what to change.
+      </p>
+
+      <div class="code-block">
+        <div class="code-block-header">
+          <span>python</span>
+          <button class="code-copy-btn" onclick="copyCode(this)">Copy</button>
+        </div>
+        <pre><code>from cadvert.build import build_part, write_step
+
+part = build_part({
+    "name": "Cover plate",
+    "params": {"w": 80, "screw": "M5"},
+    "steps": [
+        {"op": "box", "size": ["=w", 50, 8]},
+        {"op": "fillet", "radius": 6, "edges": {"parallel_to": "z"}},
+        {"op": "hole", "for": "=screw", "head": "countersunk",
+         "at": [["=-w/2 + 10", 0, 8], ["=w/2 - 10", 0, 8]]},
+    ],
+})
+print(part.volume, part.warnings)
+write_step(part.shape, "cover.step", part.name)</code></pre>
+      </div>
+      <p>
+        <code>cadvert.assemble.build_assembly</code> puts several parts together,
+        <code>cadvert.draw.build_drawing</code> makes a 2D drawing, and
+        <code>cadvert.planset.build_set</code> a set of numbered sheets. The whole vocabulary is in the
+        tool descriptions that the server gives its models:
+        <code>cadvert.server.BUILD_TOOL</code>, <code>ASSEMBLE_TOOL</code>, <code>DRAW_TOOL</code> and
+        <code>SET_TOOL</code>, ready to hand to your own.
+      </p>
     </section>
 
     <!-- Building an LLM tool -->

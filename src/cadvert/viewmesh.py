@@ -297,6 +297,11 @@ def _feature_detail(feat, units: str) -> str:
     from .utils import fmt
 
     p, t = feat.parameters, feat.feature_type
+    if p.get("thread"):
+        hand = ", left-hand" if p.get("hand") == "left" else ""
+        long = f", {fmt(p['thread_depth'])} {units} of thread" if p.get("thread_depth") else ""
+        kind = "Thread" if t == "BOSS" else f"Pattern of {p['count']} threads" if t == "PATTERN" else "Tapped hole"
+        return f"{kind} {p['thread']}{hand}{long}"
     if t in ("THROUGH_HOLE", "BLIND_HOLE"):
         kind = "Through hole" if t == "THROUGH_HOLE" else "Blind hole"
         depth = f", {fmt(p['depth'])} {units} deep" if p.get("depth") else ""
@@ -316,6 +321,16 @@ def _feature_detail(feat, units: str) -> str:
         return f"Pocket, {fmt(p['depth'])} {units} deep" if p.get("depth") is not None else "Pocket"
     if t == "SLOT":
         return f"Slot {fmt(p['width'])} × {fmt(p['length'])} {units}"
+    if t == "TEETH":
+        size = f", module {fmt(p['module'])}" if p.get("module") else ""
+        return f"{p['teeth']} {'teeth' if size else 'teeth or lobes'}{size}, ∅{fmt(p['tip_diameter'])} {units} at the tips"
+    if t == "GROOVE":
+        size = f"{fmt(p['depth'])} {units} deep" if "depth" in p else f"{fmt(p['width'])} {units} wide"
+        return f"Groove, {size}, ∅{fmt(p['inner_diameter'])} {units} at its {'inside' if 'depth' in p else 'bottom'}"
+    if t in ("RIB", "PAD"):
+        size = (f"hexagon {fmt(p['across_flats'])} {units} across flats" if p.get("across_flats")
+                else f"{fmt(p['width'])} × {fmt(p['length'])} {units}")
+        return f"{'Rib' if t == 'RIB' else 'Raised pad'} {size}, {fmt(p['height'])} {units} high"
     if t == "PATTERN":
         return f"Pattern of {p['count']}"
     return t.replace("_", " ").capitalize()

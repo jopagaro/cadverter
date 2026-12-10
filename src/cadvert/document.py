@@ -19,15 +19,15 @@ and its path reported in the summary header.
 """
 
 from __future__ import annotations
-import math
 import re
 from pathlib import Path
 
 from .topology import TopologyGraph, FaceInfo, EdgeInfo
-from .features import DetectedFeature
+from .features import HOLES, DetectedFeature, _guarded, assign_feature_ids
+from . import spatial as measured
 from .spatial import SpatialRelationship
 from .ingest import GDTAnnotation
-from .utils import fmt, fmt_pt, fmt_vec, file_sha256, DISPLAY_PRECISION
+from .utils import fmt, fmt_pt, fmt_vec, file_sha256
 
 
 HEADER_WIDTH = 70
@@ -57,6 +57,7 @@ def render_document(
     part_name = part_name or source_path.stem
     sha = file_sha256(source_path)
     is_mesh = mesh_info is not None
+    units, drawn_in = _units(units, is_mesh, metadata)
     large_part = (not is_mesh) and graph is not None and len(graph.faces) > INLINE_TOPOLOGY_THRESHOLD
 
     lines: list[str] = []
@@ -70,7 +71,7 @@ def render_document(
     lines += [
         f"PART: {part_name}",
         f"SOURCE: {source_path.name} (SHA256: {sha})",
-        f"UNITS: {units}",
+        f"UNITS: {units}{drawn_in}",
         precision_note,
     ]
     if is_mesh:
@@ -94,21 +95,21 @@ def render_document(
         lines.extend(validation_report.splitlines())
     lines.append("")
     # Full document lists every component; the Tier-0 summary caps the list.
-    lines.extend(_render_components(metadata, limit=400))
+    lines.extend(_whole(lambda: _render_components(metadata, limit=400)))
 
     # ── Section 1: Global Properties ─────────────────────────────────────────
     lines += _section_header("GLOBAL PROPERTIES")
     if is_mesh:
         lines += _global_properties_mesh(mesh_info, units)
     else:
-        lines += _global_properties(graph, units)
+        lines += _whole(_global_properties, graph, units)
     lines.append("")
 
     # ── Section 2: Topology Map (B-REP only) ──────────────────────────────────
     if not is_mesh and graph is not None:
         if large_part:
             lines += _section_header("TOPOLOGY OVERVIEW")
-            lines += _topology_overview(graph)
+            lines += _whole(_topology_overview, graph)
             lines.append(
                 f"\nFull per-face topology is in: {topo_path.name}\n"
                 "Reference it when you need exact geometry for a specific face or edge."
@@ -125,25 +126,27 @@ def render_document(
             )
             edge_by_id = {e.id: e for e in graph.edges}
             for face in graph.faces:
-                lines += _face_block(face, edge_by_id, graph)
+                lines += _guarded(_face_block, face, edge_by_id, graph) or [f"[F{face.id}]"]
                 lines.append("")
 
     # ── Section 3: Identified Features ───────────────────────────────────────
+    assembly = _assembly(metadata) if features else None
     if features is not None:
         lines += _section_header("IDENTIFIED FEATURES")
-        lines += _features_section(features) if features else ["No manufacturing features detected."]
+        lines += _whole(_features_section, features, assembly) if features else ["No manufacturing features detected."]
         lines.append("")
 
     # ── Section 4: Spatial Relationships ─────────────────────────────────────
     if spatial is not None:
         lines += _section_header("SPATIAL RELATIONSHIPS")
-        lines += _spatial_section(spatial) if spatial else ["No spatial relationships computed."]
+        rels = (_guarded(_of_designed, spatial, features or [], assembly) or []) + _clearances(graph, assembly)
+        lines += _whole(_spatial_section, rels) if rels else ["No spatial relationships computed."]
         lines.append("")
 
     # ── Section 5: GD&T Annotations (AP242 only) ─────────────────────────────
     if gdt_annotations:
         lines += _section_header("GD&T ANNOTATIONS (AP242 PMI)")
-        lines += _gdt_section(gdt_annotations, units)
+        lines += _whole(_gdt_section, gdt_annotations, units)
         lines.append("")
 
     # ── Section 6: Rendered Views ─────────────────────────────────────────────
@@ -155,7 +158,13 @@ def render_document(
             lines.append("No rendered views available.")
         lines.append("")
 
-    return "\n".join(lines)
+    return _clean("\n".join(lines))
+
+
+def _whole(section, *args) -> list[str]:
+    """A section of the text, or a line in its place if this part is beyond it."""
+    lines = _guarded(section, *args)
+    return ["(This couldn't be worked out for this part.)"] if lines is None else lines
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +225,7 @@ def _render_full_topology(graph: TopologyGraph, part_name: str) -> str:
     )
     edge_by_id = {e.id: e for e in graph.edges}
     for face in graph.faces:
-        lines += _face_block(face, edge_by_id, graph)
+        lines += _guarded(_face_block, face, edge_by_id, graph) or [f"[F{face.id}]"]
         lines.append("")
     return "\n".join(lines)
 
@@ -294,7 +303,6 @@ def _face_block(face: FaceInfo, edge_by_id: dict, graph: TopologyGraph) -> list[
 
 def _face_label(face: FaceInfo, geom: dict) -> str:
     t = geom.get("type", "UNKNOWN")
-    p = DISPLAY_PRECISION
 
     if t == "PLANE":
         n = geom["normal"]
@@ -368,7 +376,6 @@ def _edge_line(edge: EdgeInfo, current_face_id: int) -> str:
 
 def _curve_desc(geom: dict) -> str:
     t = geom.get("type", "UNKNOWN")
-    p = DISPLAY_PRECISION
 
     if t == "LINE":
         return f"line, L={fmt(geom['length'])}"
@@ -390,7 +397,7 @@ def _curve_desc(geom: dict) -> str:
 
     elif t == "NURBS_CURVE":
         if "error" in geom:
-            return f"nurbs_curve (error)"
+            return "nurbs_curve (error)"
         return f"nurbs_curve, deg={geom['degree']}, {len(geom['control_points'])} poles"
 
     return t.lower()
@@ -426,114 +433,87 @@ def _axis_component(normal: tuple, axis: str) -> float:
 # Section 3: Identified Features
 # ---------------------------------------------------------------------------
 
-def _features_section(features: list[DetectedFeature]) -> list[str]:
+def _features_section(features: list[DetectedFeature], assembly=None) -> list[str]:
+    pairs = list(zip(assign_feature_ids(features), features))
+    if assembly is None:
+        # Patterns appear last
+        pairs.sort(key=lambda x: x[1].feature_type == "PATTERN")
+        return [line for fid, feat in pairs for line in [*_block(fid, feat), ""]]
     lines = []
-    # Group patterns separately so they appear last
-    regular = [f for f in features if f.feature_type != "PATTERN"]
-    patterns = [f for f in features if f.feature_type == "PATTERN"]
-
-    for feat in regular:
-        lines += _feature_block(feat)
-        lines.append("")
-
-    for feat in patterns:
-        lines += _feature_block(feat)
-        lines.append("")
-
+    designed, bought = _split_parts(assembly)
+    owned = _by_owner(pairs, assembly)
+    for instance, count in designed:
+        if owned.get(instance.index):
+            lines += [f"── {instance.name}" + (f" (one of {count} the same)" if count > 1 else "") + " ──", ""]
+            for fid, feat in owned[instance.index]:
+                lines += [*_block(fid, feat), ""]
+    if bought:
+        lines += ["Not listed, standard or small parts: " + ", ".join(f"{n}× {i.name}" for i, n in bought), ""]
     return lines
 
 
-def _feature_block(feat: DetectedFeature) -> list[str]:
+def _block(fid: str, feat: DetectedFeature) -> list[str]:
+    return _guarded(_feature_block, fid, feat) or [f"FEATURE: {feat.feature_type.replace('_', ' ').title()} {fid}",
+                                                   "  Faces: " + ", ".join(f"[F{f}]" for f in feat.face_ids)]
+
+
+# How each parameter is called in the full document, in the order they are given there.
+_PARAMETERS = (
+    ("teeth", "Teeth", ""), ("tip_diameter", "Tip diameter", "mm"), ("root_diameter", "Root diameter", "mm"),
+    ("pitch_diameter", "Pitch diameter", "mm"), ("thread", "Thread", ""), ("hand", "Hand", ""), ("diameter", "Diameter", "mm"), ("radius", "Radius", "mm"),
+    ("bore_diameter", "Bore diameter", "mm"), ("cbore_diameter", "Cbore diameter", "mm"),
+    ("cbore_depth", "Cbore depth", "mm"), ("sink_diameter", "Sink diameter", "mm"), ("sink_depth", "Sink depth", "mm"),
+    ("major_diameter", "Major diameter", "mm"), ("minor_diameter", "Minor diameter", "mm"), ("lead", "Lead", "mm"),
+    ("thread_depth", "Thread length", "mm"), ("inner_diameter", "Inner diameter", "mm"),
+    ("outer_diameter", "Outer diameter", "mm"), ("width", "Width", "mm"), ("length", "Length", "mm"),
+    ("across_flats", "Across flats", "mm"), ("height", "Height", "mm"), ("depth", "Depth", "mm"),
+    ("face_width", "Face width", "mm"), ("mouth_chamfer", "Mouth chamfer", "mm"), ("mouth_radius", "Mouth radius", "mm"),
+    ("axis", "Axis", "way"), ("axis_origin", "Axis point", "at"), ("center", "Center", "at"),
+)
+
+
+def _feature_block(fid: str, feat: DetectedFeature) -> list[str]:
     p = feat.parameters
-    ftype = feat.feature_type
     conf_str = f"  (confidence: {feat.confidence:.0%})" if feat.confidence < 1.0 else ""
-    lines = [f"FEATURE: {ftype.replace('_', ' ').title()}{conf_str}"]
-
-    face_str = ", ".join(f"[F{fid}]" for fid in feat.face_ids)
-    edge_str = ", ".join(f"E{eid}" for eid in feat.edge_ids)
-    lines.append(f"  Faces: {face_str}")
+    lines = [f"FEATURE: {feat.feature_type.replace('_', ' ').title()} {fid}{conf_str}",
+             "  Faces: " + ", ".join(f"[F{f}]" for f in feat.face_ids)]
     if feat.edge_ids:
-        lines.append(f"  Edges: {edge_str}")
+        lines.append("  Edges: " + ", ".join(f"E{e}" for e in feat.edge_ids))
 
-    if ftype in ("THROUGH_HOLE", "BLIND_HOLE"):
-        lines.append(f"  Diameter:   {fmt(p['diameter'])} mm")
-        lines.append(f"  Radius:     {fmt(p['radius'])} mm")
-        lines.append(f"  Depth:      {fmt(p['depth'])} mm"
-                     + (" (through)" if ftype == "THROUGH_HOLE" else " (blind)"))
-        ax = p["axis"]
-        ao = p["axis_origin"]
-        lines.append(f"  Axis:       {fmt_vec(ax)}")
-        lines.append(f"  Axis point: {fmt_pt(ao)}")
-        if ftype == "THROUGH_HOLE":
-            lines.append(f"  Entry face: [F{p['entry_face_id']}]  Exit face: [F{p['exit_face_id']}]")
+    def add(label: str, text: str) -> None:
+        lines.append(f"  {label + ':':<16} {text}")
+
+    if feat.feature_type == "PATTERN":
+        add("Count", f"{p['count']}× {p['child_type'].replace('_', ' ').title()} {p['size']}")
+        add("Layout", p["layout"])
+        add("Members", ", ".join(f"[F{f}]" for f in p.get("child_face_ids", [])))
+        return lines
+    for key, label, kind in _PARAMETERS:
+        value = p.get(key)
+        if value is None:
+            continue
+        if kind == "mm":
+            text = f"{fmt(value)} mm"
+            if key == "depth" and "through" in p:
+                text += " (through)" if p["through"] else " (blind)"
         else:
-            if p.get("entry_face_id"):
-                lines.append(f"  Entry face: [F{p['entry_face_id']}]")
-            lines.append(f"  Bottom face:[F{p['bottom_face_id']}]")
-        if feat.standard_match:
-            lines.append(f"  Standard:   {feat.standard_match}")
-
-    elif ftype == "BOSS":
-        lines.append(f"  Diameter: {fmt(p['diameter'])} mm")
-        lines.append(f"  Height:   {fmt(p['height'])} mm")
-        lines.append(f"  Axis:     {fmt_vec(p['axis'])}")
-        if feat.standard_match:
-            lines.append(f"  Standard: {feat.standard_match}")
-
-    elif ftype == "FILLET":
-        lines.append(f"  Radius: {fmt(p['radius'])} mm")
-        adj = ", ".join(f"[F{fid}]" for fid in p.get("adjacent_face_ids", []))
-        lines.append(f"  Blends: {adj}")
-
-    elif ftype == "CHAMFER":
-        if p.get("width") is not None:
-            lines.append(f"  Width: {fmt(p['width'])} mm")
-        adj = ", ".join(f"[F{fid}]" for fid in p.get("adjacent_face_ids", []))
-        lines.append(f"  Between: {adj}")
-
-    elif ftype == "POCKET":
-        lines.append(f"  Floor face:  [F{p['floor_face_id']}]")
-        if p.get("depth") is not None:
-            lines.append(f"  Depth:       {fmt(p['depth'])} mm")
-        wall_str = ", ".join(f"[F{fid}]" for fid in p.get("wall_face_ids", []))
-        if wall_str:
-            lines.append(f"  Wall faces:  {wall_str}")
-
-    elif ftype == "COUNTERBORE":
-        lines.append(f"  Bore diameter:   {fmt(p['bore_diameter'])} mm")
-        lines.append(f"  Cbore diameter:  {fmt(p['cbore_diameter'])} mm")
-        lines.append(f"  Total depth:     {fmt(p['total_depth'])} mm")
-        lines.append(f"  Cbore depth:     {fmt(p['cbore_depth'])} mm")
-        lines.append(f"  Axis:            {fmt_vec(p['axis'])}")
-        lines.append(f"  Bore face [F{p['bore_face_id']}]  Cbore face [F{p['cbore_face_id']}]")
-        if feat.standard_match:
-            lines.append(f"  Standard:        {feat.standard_match}")
-
-    elif ftype == "COUNTERSINK":
-        lines.append(f"  Included angle:  {fmt(p['cone_half_angle'] * 2)}°")
-        lines.append(f"  Bore diameter:   {fmt(p['bore_diameter'])} mm")
-        lines.append(f"  Axis:            {fmt_vec(p['axis'])}")
-        lines.append(f"  Cone face [F{p['cone_face_id']}]  Bore face [F{p['bore_face_id']}]")
-
-    elif ftype == "SLOT":
-        lines.append(f"  Width:   {fmt(p['width'])} mm  (radius={fmt(p['radius'])} mm)")
-        lines.append(f"  Length:  {fmt(p['length'])} mm")
-        lines.append(f"  Axis:    {fmt_vec(p['axis'])}")
-        end_str = f"[F{p['end_a_face_id']}], [F{p['end_b_face_id']}]"
-        lines.append(f"  End caps: {end_str}")
-        wall_str = ", ".join(f"[F{fid}]" for fid in p.get("wall_face_ids", []))
-        if wall_str:
-            lines.append(f"  Walls:   {wall_str}")
-
-    elif ftype == "PATTERN":
-        lines.append(f"  Count:    {p['count']}× {p['child_type'].replace('_',' ').title()}")
-        lines.append(f"  Diameter: {fmt(p['diameter'])} mm each")
-        child_str = ", ".join(f"[F{fid}]" for fid in p.get("child_face_ids", []))
-        lines.append(f"  Members:  {child_str}")
-
+            text = fmt_vec(value) if kind == "way" else fmt_pt(value) if kind == "at" else str(value)
+        add(label, text)
+    if p.get("cone_half_angle"):
+        add("Included angle", f"{fmt(p['cone_half_angle'] * 2)}°")
+    if p.get("steps"):
+        add("From its mouth", ", then ".join(f"∅{fmt(d)} for {fmt(length)} mm" for d, length in p["steps"]))
+    for key, label in (("entry_face_id", "Entry face"), ("exit_face_id", "Exit face"), ("bottom_face_id", "Bottom face"),
+                       ("floor_face_id", "Floor face"), ("top_face_id", "Top face")):
+        if p.get(key) is not None:
+            add(label, f"[F{p[key]}]")
+    for key, label in (("wall_face_ids", "Wall faces"), ("adjacent_face_ids", "Between")):
+        if p.get(key):
+            add(label, ", ".join(f"[F{f}]" for f in p[key]))
+    if feat.standard_match:
+        add("Standard", feat.standard_match)
     if feat.notes:
         lines.append(f"  Note: {feat.notes}")
-
     return lines
 
 
@@ -552,7 +532,8 @@ def _spatial_section(rels: list[SpatialRelationship]) -> list[str]:
         lines.append(f"{desc}:")
         for r in group:
             note = f"  [{r.notes}]" if r.notes else ""
-            lines.append(f"  {r.from_ref} → {r.to_ref}:  {fmt(r.value)} mm{note}")
+            value = fmt(r.value) if r.unit else f"{r.value:g}"
+            lines.append(f"  {r.from_ref} → {r.to_ref}:  {value}{r.unit if r.unit == '°' else ' ' + r.unit if r.unit else ''}{note}")
         lines.append("")
 
     return lines
@@ -614,31 +595,6 @@ def _views_section(paths: list[Path]) -> list[str]:
 # Tier 0 — compact executive summary (always in LLM system prompt, <15KB)
 # ---------------------------------------------------------------------------
 
-_FEATURE_SLUG: dict[str, str] = {
-    "THROUGH_HOLE": "hole",
-    "BLIND_HOLE":   "hole",
-    "BOSS":         "boss",
-    "FILLET":       "fillet",
-    "CHAMFER":      "chamfer",
-    "POCKET":       "pocket",
-    "COUNTERBORE":  "counterbore",
-    "COUNTERSINK":  "countersink",
-    "SLOT":         "slot",
-    "PATTERN":      "pattern",
-}
-
-
-def assign_feature_ids(features: list) -> list[str]:
-    """Return a stable ID string for each feature, e.g. 'hole_1', 'fillet_3'."""
-    counts: dict[str, int] = {}
-    ids: list[str] = []
-    for feat in features:
-        slug = _FEATURE_SLUG.get(feat.feature_type, feat.feature_type.lower())
-        counts[slug] = counts.get(slug, 0) + 1
-        ids.append(f"{slug}_{counts[slug]}")
-    return ids
-
-
 def _render_components(metadata, *, limit: int) -> list[str]:
     """Assembly components as named in the CAD file.
 
@@ -663,6 +619,11 @@ def _render_components(metadata, *, limit: int) -> list[str]:
         out.append(f"AUTHORED IN: {system}")
 
     assembly = getattr(metadata, "assembly", None)
+    if assembly and assembly.instance_count == 1:
+        # A file of one part has a product tree too; calling that an assembly only confuses.
+        out.append(f"PART NAME: {assembly.instances[0].name}")
+        out.append("")
+        return out
     if assembly:
         # A real product tree beats a flat name list: quantities and per-part volume turn
         # "what do the screws weigh" into arithmetic instead of a guess.
@@ -731,18 +692,19 @@ def render_tier0(
     from collections import Counter
     source_path = Path(source_path)
     is_mesh = mesh_info is not None
+    units, drawn_in = _units(units, is_mesh, metadata)
     lines: list[str] = []
 
     # ── Header ────────────────────────────────────────────────────────────────
     lines.append(f"PART: {source_path.stem}")
-    lines.append(f"FILE: {source_path.name}  |  UNITS: {units}")
+    lines.append(f"FILE: {source_path.name}  |  UNITS: {units}{drawn_in}")
     if is_mesh:
         lines.append(f"FORMAT: {mesh_info.get('format', 'MESH')} "
                      "(triangulated mesh — no exact analytical geometry)")
     else:
         lines.append("PRECISION: exact B-REP analytical geometry")
     lines.append("")
-    lines.extend(_render_components(metadata, limit=40))
+    lines.extend(_whole(lambda: _render_components(metadata, limit=40)))
 
     # ── Global properties ─────────────────────────────────────────────────────
     lines.append("[GLOBAL PROPERTIES]")
@@ -770,6 +732,7 @@ def render_tier0(
             f"Bbox: X[{fmt(bb['X'][0])},{fmt(bb['X'][1])}]"
             f"  Y[{fmt(bb['Y'][0])},{fmt(bb['Y'][1])}]"
             f"  Z[{fmt(bb['Z'][0])},{fmt(bb['Z'][1])}]"
+            f"  |  Size: {' × '.join(fmt(bb[k][1] - bb[k][0]) for k in 'XYZ')} {units}"
         )
         lines.append(
             f"Volume: {graph.volume:,.1f} {units}³  |  "
@@ -785,81 +748,17 @@ def render_tier0(
         lines.append(f"Face types: {census}")
     lines.append("")
 
-    # ── Features ──────────────────────────────────────────────────────────────
+    # ── Features and what can be measured between them ─────────────────────────
+    assembly = _assembly(metadata) if features else None
     if features:
-        from collections import defaultdict
-        fids = feature_ids if feature_ids is not None else assign_feature_ids(features)
-        lines.append(
-            f"[FEATURES — {len(features)} total"
-            + (" | use get_feature(id) for full geometry" if not is_mesh else "")
-            + "]"
-        )
-
-        # Group features by type
-        by_type: dict[str, list] = defaultdict(list)
-        for fid, feat in zip(fids, features):
-            by_type[feat.feature_type].append((fid, feat))
-
-        # Threshold: types with more instances than this get a summary line, not individual lines
-        INLINE_MAX = 12
-
-        for ftype, group in sorted(by_type.items(), key=lambda x: -len(x[1])):
-            if ftype == "FILLET":
-                # Always summarise fillets — not actionable individually
-                radii = [f.parameters.get("radius", 0) for _, f in group]
-                rmin, rmax = min(radii), max(radii)
-                r_str = f"r={fmt(rmin)}" if rmin == rmax else f"r={fmt(rmin)}–{fmt(rmax)}"
-                lines.append(
-                    f"  {len(group)}× FILLET  {r_str}{units}"
-                    "  [search_faces(surface_type='torus') to list]"
-                )
-                continue
-
-            if len(group) > INLINE_MAX:
-                # Show a compact summary line for this type
-                dims = _tier0_feature_summary(ftype, group, units)
-                lines.append(f"  {len(group)}× {ftype.replace('_',' ')}  {dims}"
-                              f"  [ids: {group[0][0]} … {group[-1][0]}]")
-            else:
-                for fid, feat in group:
-                    lines.append(_tier0_feature_line(fid, feat, units))
-        lines.append("")
-
-    # ── Spatial relationships ─────────────────────────────────────────────────
-    if spatial:
-        lines.append("[SPATIAL RELATIONSHIPS]")
-        draft  = [r for r in spatial if "draft" in r.description.lower() or "Draft" in r.description]
-        under  = [r for r in spatial if "undercut" in r.description.lower() or "Undercut" in r.description]
-        others = [r for r in spatial if r not in draft and r not in under]
-
-        # Show high-value relationships first (wall thickness, spacing, dimensions, symmetry)
-        # Hard cap at 40 lines to prevent explosion on complex assemblies
-        shown = 0
-        for rel in others:
-            if shown >= 40:
-                lines.append(f"  ... and {len(others) - shown} more relationships [use tools]")
-                break
-            note = f" [{rel.notes}]" if rel.notes else ""
-            lines.append(f"  {rel.description}: {rel.from_ref} → {rel.to_ref} = {fmt(rel.value)} {units}{note}")
-            shown += 1
-
-        for rel in under:
-            note = f" [{rel.notes}]" if rel.notes else ""
-            lines.append(f"  {rel.description}: {rel.from_ref} → {rel.to_ref} = {fmt(rel.value)} {units}{note}")
-
-        if draft:
-            if len(draft) <= 6:
-                for rel in draft:
-                    note = f" [{rel.notes}]" if rel.notes else ""
-                    lines.append(f"  {rel.description}: {rel.from_ref} → {rel.to_ref} = {fmt(rel.value)} {units}{note}")
-            else:
-                angles = [r.value for r in draft]
-                zero = sum(1 for a in angles if abs(a) < 0.01)
-                lines.append(
-                    f"  Draft angles: {len(draft)} faces — {zero} at 0° (vertical walls), "
-                    f"range {fmt(min(angles))}°–{fmt(max(angles))}°  [use get_face for specific values]"
-                )
-        lines.append("")
+        fids = feature_ids if feature_ids else assign_feature_ids(features)
+        lines += [*_whole(_tier0_features, list(zip(fids, features)), assembly, units), ""]
+    if not is_mesh and graph is not None:
+        measures = _guarded(_measures, _of_designed(spatial or [], features or [], assembly), features or [], units,
+                            3 if assembly else 6) or []
+        measures += _guarded(_clearance_lines, _clearances(graph, assembly), units) or []
+        if measures:
+            lines += ["[SPATIAL RELATIONSHIPS]", *measures, ""]
 
     # ── GD&T ─────────────────────────────────────────────────────────────────
     if gdt_annotations:
@@ -885,76 +784,392 @@ def render_tier0(
         lines.append("  get_neighbors(face_id)     — faces adjacent to F##")
         lines.append("  search_faces(...)          — find faces by type/radius/area")
 
-    return "\n".join(lines)
+    return _clean("\n".join(lines))
 
 
-def _tier0_feature_summary(ftype: str, group: list, units: str) -> str:
-    """One-line summary for a group of identical feature type when count > INLINE_MAX."""
-    params = [f.parameters for _, f in group]
-    try:
-        if ftype in ("THROUGH_HOLE", "BLIND_HOLE"):
-            diams = sorted({p["diameter"] for p in params})
-            d_str = fmt(diams[0]) if len(diams) == 1 else f"{fmt(min(diams))}–{fmt(max(diams))}"
-            return f"d={d_str}{units}"
-        if ftype == "BOSS":
-            diams = sorted({p["diameter"] for p in params})
-            d_str = fmt(diams[0]) if len(diams) == 1 else f"{fmt(min(diams))}–{fmt(max(diams))}"
-            return f"d={d_str}{units}"
-        if ftype == "COUNTERSINK":
-            diams = sorted({p.get("bore_diameter", 0) for p in params})
-            d_str = fmt(diams[0]) if len(diams) == 1 else f"{fmt(min(diams))}–{fmt(max(diams))}"
-            angles = sorted({p.get("cone_half_angle", 0) * 2 for p in params})
-            a_str = fmt(angles[0]) if len(angles) == 1 else f"{fmt(min(angles))}–{fmt(max(angles))}"
-            return f"bore_d={d_str}{units}  angle={a_str}°"
-        if ftype == "CHAMFER":
-            widths = [p.get("width", 0) or 0 for p in params]
-            return f"w={fmt(min(widths))}–{fmt(max(widths))}{units}"
-    except Exception:
-        pass
-    return ""
+def _units(units: str, is_mesh: bool, metadata=None) -> tuple[str, str]:
+    """(the unit the numbers are in, a note). A CAD file is converted to millimetres as it is read,
+    whatever it was drawn in; a mesh's numbers are its own."""
+    if is_mesh:
+        return units, ""
+    drawn_in = units if units != "mm" else getattr(metadata, "file_units", "mm")
+    name = {"in": "inches", "inch": "inches", "ft": "feet", "foot": "feet", "m": "metres", "cm": "centimetres"}.get(drawn_in, drawn_in)
+    return "mm", "" if drawn_in == "mm" else f" (the file was drawn in {name}; everything here is in mm)"
 
 
-def _tier0_feature_line(fid: str, feat, units: str) -> str:
+def _clean(text: str) -> str:
+    """Without the minus signs that rounding leaves on zeros."""
+    return re.sub(r"(?<![\w.])-(0\.0+)(?!\d)", r"\1", text)
+
+
+# ── The features, a line each ──────────────────────────────────────────────
+
+_ORDER = ["THROUGH_HOLE", "BLIND_HOLE", "COUNTERBORE", "COUNTERSINK", "SLOT", "POCKET", "BOSS", "TEETH", "GROOVE", "RIB", "PAD",
+          "PATTERN", "CHAMFER", "FILLET"]
+_INLINE_MAX = 12          # more than this many features of a type are told together, the same ones in one line
+_SIZES_MAX = 8            # … and no more than this many lines of them
+
+
+def _tier0_features(pairs: list[tuple], assembly, units: str) -> list[str]:
+    if assembly:
+        return _assembly_features(pairs, assembly, units)
+    return [f"[FEATURES — {len(pairs)} total | use get_feature(id) for full geometry]", *_feature_lines(pairs, units)]
+
+
+def _say(feat, units: str) -> tuple[str, str, str]:
+    """(what a feature is, its size, what its size is standard for)."""
+    return _guarded(_describe, feat, units) or (feat.feature_type.replace("_", " "), "", "")
+
+
+def _describe(feat, units: str) -> tuple[str, str, str]:
+    p, t = feat.parameters, feat.feature_type
+
+    def mm(key: str) -> str:
+        return f"{fmt(p[key])}{units}"
+    name, size, tag = t.replace("_", " "), "", feat.standard_match or ""
+    thread = p.get("thread")
+    if thread and t != "PATTERN":
+        size = thread + ("" if "x" in thread or "-" in thread else f" (pitch {fmt(p['lead'])}{units})")
+        size += "  left-hand" if p["hand"] == "left" else ""
+        tag = ""
+    if t in HOLES:
+        ending = "through" if p["through"] else "closed at both ends" if p.get("enclosed") else "blind"
+        d = "diameter" if t in ("THROUGH_HOLE", "BLIND_HOLE") else "bore_diameter"
+        bits = [size] if thread else []
+        bits.append(f"{'d' if d == 'diameter' else 'bore_d'}={mm(d)}")
+        if t == "COUNTERBORE":
+            bits += [f"cbore_d={mm('cbore_diameter')}", f"cbore_depth={mm('cbore_depth')}"]
+        elif t == "COUNTERSINK":
+            bits += [f"sink_d={mm('sink_diameter')}", f"angle={fmt(p['cone_half_angle'] * 2)}°"]
+        elif thread:
+            name = "TAPPED HOLE"
+        if thread and p["thread_depth"] < p["depth"] - 1e-3:
+            bits.append(f"thread_length={mm('thread_depth')}")
+        bits.append(f"depth={mm('depth')}" + (f" {ending}" if thread or t not in ("THROUGH_HOLE", "BLIND_HOLE")
+                                              or p.get("enclosed") else ""))
+        if p.get("steps"):
+            tapers = sum(b for _, b in p["steps"]) < p["depth"] - 0.01
+            bits.append("as " + " then ".join(f"∅{fmt(a)}×{fmt(b)}" for a, b in p["steps"]) + (" and tapers between" if tapers else ""))
+        if p.get("mouth_chamfer"):
+            bits.append(f"chamfered {mm('mouth_chamfer')} at its mouth")
+        if p.get("open_side"):
+            bits.append("open along one side")
+        size = "  ".join(bits)
+    elif t == "BOSS":
+        if thread:
+            name, size = "THREAD", f"{size}  external  length={mm('thread_depth')}"
+        else:
+            size = f"d={mm('diameter')}  h={mm('height')}"
+    elif t == "FILLET":
+        size = f"r={mm('radius')}" + {True: "  outside edge", False: "  inside corner"}.get(p.get("convex"), "  round edge")
+    elif t == "CHAMFER":
+        a, b = p["legs"]
+        size = f"{fmt(a)}{units} × 45°" if b - a < 1e-3 else f"{fmt(a)} × {fmt(b)}{units}"
+    elif t == "POCKET":
+        size = f"hexagon {mm('across_flats')} across flats" if p.get("across_flats") else \
+            f"{fmt(p['length'])} × {mm('width')}" if p.get("length") else ""
+        if p.get("depth") is not None:
+            size += f"  depth={mm('depth')}" + (" through" if p.get("through") else "")
+        if p.get("through"):
+            name = "CUT-OUT"
+    elif t == "SLOT" and p.get("open_ends") and p["length"] < p["width"]:
+        name, size = "NOTCH", f"w={mm('width')}  depth={mm('depth')}  across {mm('length')}"
+    elif t == "SLOT":
+        size = f"w={mm('width')}  l={mm('length')}  depth={mm('depth')}" + (" through" if p["through"] else "") \
+            + ("  open at the end" if p.get("open_ends") else "")
+    elif t == "GROOVE":
+        size = (f"in a face, ∅{fmt(p['inner_diameter'])} to ∅{mm('outer_diameter')}  depth={mm('depth')}" if "depth" in p
+                else f"round a shaft, w={mm('width')}  ∅{mm('inner_diameter')} at the bottom")
+    elif t == "TEETH":
+        name = "TEETH" if "module" in p else "LOBES/TEETH"
+        size = (f"{p['teeth']} round the {'inside' if p['internal'] else 'outside'}  ∅{mm('tip_diameter')} at the tips"
+                f"  ∅{mm('root_diameter')} at the roots  w={mm('width')}")
+        tag += f", pitch ∅{mm('pitch_diameter')}" if "pitch_diameter" in p else ""
+    elif t in ("RIB", "PAD"):
+        name = "RIB" if t == "RIB" else "RAISED PAD"
+        size = (f"hexagon {mm('across_flats')} across flats" if p.get("across_flats") else
+                f"{fmt(p['width'])} × {mm('length')}") + f"  h={mm('height')}"
+    elif t == "PATTERN":
+        child = p["child_type"].replace("_", " ").lower()
+        if thread and p["child_type"] != "BOSS":
+            child = child.replace("through hole", "tapped hole").replace("blind hole", "tapped hole")
+        size = f"{p['count']}× {child} {p['size']}: {p['layout']}"
+    return name, size, f"  [{tag}]" if tag else ""
+
+
+def _place(feat) -> str:
     p = feat.parameters
-    t = feat.feature_type
-    if t == "THROUGH_HOLE":
-        sm = f"  [{feat.standard_match}]" if feat.standard_match else ""
-        return (f"  {fid}: THROUGH HOLE  d={fmt(p['diameter'])}{units}"
-                f"  depth={fmt(p['depth'])}{units}"
-                f"  axis={fmt_vec(p['axis'])}  at {fmt_pt(p['axis_origin'])}{sm}")
-    if t == "BLIND_HOLE":
-        sm = f"  [{feat.standard_match}]" if feat.standard_match else ""
-        return (f"  {fid}: BLIND HOLE    d={fmt(p['diameter'])}{units}"
-                f"  depth={fmt(p['depth'])}{units}"
-                f"  axis={fmt_vec(p['axis'])}  at {fmt_pt(p['axis_origin'])}{sm}")
-    if t == "BOSS":
-        sm = f"  [{feat.standard_match}]" if feat.standard_match else ""
-        return (f"  {fid}: BOSS          d={fmt(p['diameter'])}{units}"
-                f"  h={fmt(p['height'])}{units}"
-                f"  axis={fmt_vec(p['axis'])}{sm}")
-    if t == "FILLET":
-        adj = ",".join(f"F{x}" for x in p.get("adjacent_face_ids", [])[:2])
-        return f"  {fid}: FILLET        r={fmt(p['radius'])}{units}  between {adj}"
-    if t == "CHAMFER":
-        w = f"{fmt(p['width'])}{units}" if p.get("width") else "?"
-        return f"  {fid}: CHAMFER       w={w}"
-    if t == "POCKET":
-        depth = f"  depth={fmt(p['depth'])}{units}" if p.get("depth") is not None else ""
-        return f"  {fid}: POCKET        floor=F{p['floor_face_id']}{depth}"
-    if t == "COUNTERBORE":
-        return (f"  {fid}: COUNTERBORE   bore_d={fmt(p['bore_diameter'])}{units}"
-                f"  cbore_d={fmt(p['cbore_diameter'])}{units}"
-                f"  depth={fmt(p['total_depth'])}{units}")
-    if t == "COUNTERSINK":
-        return (f"  {fid}: COUNTERSINK   angle={fmt(p['cone_half_angle']*2)}°"
-                f"  bore_d={fmt(p['bore_diameter'])}{units}")
-    if t == "SLOT":
-        return (f"  {fid}: SLOT          w={fmt(p['width'])}{units}"
-                f"  l={fmt(p['length'])}{units}")
-    if t == "PATTERN":
-        return (f"  {fid}: PATTERN       {p['count']}× {p['child_type'].replace('_',' ').lower()}"
-                f"  d={fmt(p['diameter'])}{units}")
-    return f"  {fid}: {t}"
+    at = p.get("axis_origin") or p.get("center")
+    if not at or feat.feature_type in ("FILLET", "CHAMFER", "PATTERN"):
+        return ""
+    floor = f"  floor=F{p['floor_face_id']}" if p.get("floor_face_id") else ""
+    return f"  axis={fmt_vec(p['axis'])}  at {fmt_pt(at)}{floor}"
+
+
+def _id_list(ids: list[str], most: int = 5) -> str:
+    """Feature ids, runs of them shortened: hole_1–hole_4, hole_9."""
+    runs: list[list[str]] = []
+    for fid in ids:
+        slug, _, n = fid.rpartition("_")
+        if runs and n.isdigit() and runs[-1][-1] == f"{slug}_{int(n) - 1}":
+            runs[-1].append(fid)
+        else:
+            runs.append([fid])
+    words = [r[0] if len(r) == 1 else f"{r[0]}–{r[-1]}" for r in runs]
+    return ", ".join(words[:most]) + (" …" if len(words) > most else "")
+
+
+def _feature_lines(pairs: list[tuple], units: str, inline: int = _INLINE_MAX, most: int = _SIZES_MAX) -> list[str]:
+    """A line for each feature, or for all those of one size when there are many of a type."""
+    by_type: dict[str, list] = {}
+    for fid, feat in pairs:
+        by_type.setdefault(feat.feature_type, []).append((fid, feat))
+    first_face = {f.face_ids[0]: fid for fid, f in pairs if f.feature_type != "PATTERN" and f.face_ids}
+    together = {t for t, group in by_type.items() if len(group) > inline or t in ("FILLET", "CHAMFER")} - {"PATTERN"}
+    lines: list[str] = []
+    for ftype in sorted(by_type, key=lambda t: _ORDER.index(t) if t in _ORDER else len(_ORDER)):
+        group = by_type[ftype]
+        if ftype == "PATTERN":
+            for fid, feat in group:
+                if feat.parameters.get("child_type") not in together:
+                    members = [first_face[f] for f in feat.parameters.get("child_face_ids", ()) if f in first_face]
+                    name, size, _ = _say(feat, units)
+                    lines.append(f"  {fid}: {name:<13} {size}  [{_id_list(members)}]")
+            continue
+        if ftype not in together:
+            for fid, feat in group:
+                name, size, tag = _say(feat, units)
+                lines.append(f"  {fid}: {name:<13} {size}{_place(feat)}{tag}")
+            continue
+        # Those in a pattern by their layout, the rest by their size.
+        kinds: list[tuple[str, list]] = []
+        left = dict(group)
+        for _, pattern in by_type.get("PATTERN", ()):
+            members = [first_face.get(f) for f in pattern.parameters.get("child_face_ids", ())]
+            if pattern.parameters.get("child_type") == ftype and members and all(m in left for m in members):
+                kinds.append((pattern.parameters.get("layout", ""), [(m, left.pop(m)) for m in members]))
+        same: dict[tuple, list] = {}
+        for fid, feat in left.items():
+            same.setdefault(_say(feat, units), []).append((fid, feat))
+        kinds += [("", members) for members in same.values()]
+        kinds.sort(key=lambda k: -len(k[1]))
+        shown = most if ftype != "FILLET" or most > 4 else 2          # the least telling of them
+        for layout, members in kinds[:shown]:
+            fid, feat = members[0]
+            name, size, tag = _say(feat, units)
+            place = _place(feat)
+            if len(members) == 1:
+                lines.append(f"  {fid}: {name:<13} {size}{place}{tag}")
+            else:
+                lines.append(f"  {len(members)}× {name}  {size}{place.replace('  at ', '  first at ')}"
+                             + (f"  {layout}" if layout else "") + f"  [{_id_list([m for m, _ in members])}]{tag}")
+        rest = [m for _, members in kinds[shown:] for m in members]
+        if rest:
+            lines.append(f"  … and {len(rest)} more of other sizes  [{_id_list([m for m, _ in rest])}]")
+    return lines
+
+
+# ── Assemblies: the parts that someone designed ────────────────────────────
+
+# Screws and the like by the names CADVERT and CAD libraries give them: a kind, then a size
+# ("Socket head screw M5x12", "Ball bearing 608"), or a standard's number ("ISO 4762 - M5 x 16").
+_CATALOGUE = re.compile(
+    r"^(?:(?:(?:socket|button|cheese|pan|flat|hex|hexagon|dome|countersunk|set|cap|machine|grub|nyloc|lock|wing|spring|plain|"
+    r"flanged?|shoulder|threaded|heat-set|head)[ -])*(?:screw|bolt|nut|washer|rod|insert|stud)s?\s+(?:M|#|UNC|UNF|\d+/\d+)\s?\d*"
+    r"|(?:dowel pin|circlip|retaining ring|(?:ball |needle |roller |thrust )?bearing|stepper motor|o-ring)s?\s+.*\d"
+    r"|(?:ISO|DIN|ANSI|ASME|JIS|EN|BS|GB|UNI|SKF|NSK|FAG|INA)[ /-]*(?:EN |ISO |B)*[ ]?\d{2,})", re.IGNORECASE)
+_PARTS_MAX = 14           # designed parts whose features are listed, and lines for each
+_PART_LINES = 9
+
+
+def _assembly(metadata):
+    """The product tree, when there is more than one part in it."""
+    assembly = getattr(metadata, "assembly", None)
+    return assembly if assembly and assembly.instance_count > 1 else None
+
+
+def _split_parts(assembly) -> tuple[list[tuple], list[tuple]]:
+    """(the parts someone designed, standard parts and small ones used many times), each as
+    (its first instance, how many there are)."""
+    kinds: dict[str, list] = {}
+    for instance in assembly.instances:
+        kinds.setdefault(instance.name, []).append(instance)
+    total = sum((i.volume or 0.0) for i in assembly.instances) or 1.0
+    designed, bought = [], []
+    for name, instances in kinds.items():
+        small = len(instances) >= 6 and (instances[0].volume or 0.0) < 0.01 * total
+        (bought if small or _CATALOGUE.match(name) else designed).append((instances[0], len(instances)))
+    # An assembly of nothing but standard parts is about those.
+    return (designed, bought) if designed else (bought, [])
+
+
+def _by_owner(pairs: list[tuple], assembly) -> dict[int, list[tuple]]:
+    owned: dict[int, list[tuple]] = {}
+    for fid, feat in pairs:
+        owner = assembly.owner_of_face(feat.face_ids[0]) if feat.face_ids else None
+        if owner is not None:
+            owned.setdefault(owner.index, []).append((fid, feat))
+    return owned
+
+
+def _assembly_features(pairs: list[tuple], assembly, units: str) -> list[str]:
+    designed, bought = _split_parts(assembly)
+    lines = [f"[FEATURES — {len(pairs)} total, listed here for the {len(designed)} designed part{'s' if len(designed) > 1 else ''}"
+             " | use get_feature(id) for full geometry, get_component(name) for one part]"]
+    owned = _by_owner(pairs, assembly)
+    shown = [(i, n) for i, n in designed if owned.get(i.index)]
+    for instance, count in shown[:_PARTS_MAX]:
+        lines.append(f" {instance.name}" + (f" (one of {count} the same)" if count > 1 else "") + ":")
+        own = _feature_lines(owned[instance.index], units, inline=1, most=4)
+        lines += own[:_PART_LINES]
+        if len(own) > _PART_LINES:
+            lines.append(f"  … and {len(own) - _PART_LINES} more lines of smaller features")
+    if len(shown) > _PARTS_MAX:
+        lines.append(f" … and {len(shown) - _PARTS_MAX} more parts: " + ", ".join(i.name for i, _ in shown[_PARTS_MAX:][:20]))
+    if bought:
+        lines.append(" Standard and small parts, features not listed: " + ", ".join(f"{n}× {i.name}" for i, n in bought[:30])
+                     + (" …" if len(bought) > 30 else ""))
+    return lines
+
+
+def _of_designed(rels: list, features: list, assembly) -> list:
+    """Only what was measured on the parts listed, when there are several."""
+    if assembly is None:
+        return rels
+    listed = {i.index for i, _ in _split_parts(assembly)[0]}
+    own = _by_owner(list(zip(assign_feature_ids(features), features)), assembly)
+    ids = {fid for index in listed for fid, _ in own.get(index, ())}
+    return [r for r in rels if r.from_ref in ids]
+
+
+def _clearances(graph, assembly) -> list:
+    """The room between designed parts, and round the bearings and pins they carry."""
+    if assembly is None or graph is None:
+        return []
+    designed, _ = _split_parts(assembly)
+    names = {i.name for i, _ in designed}
+    parts = [i for i in assembly.instances if i.name in names or re.match(r"(?i)(dowel|ball bearing|bearing)\b", i.name)]
+    if not 1 < len(parts) <= 60:
+        return []
+    return _guarded(measured.part_clearances, graph, assembly, parts) or []
+
+
+def _clearance_lines(rels: list, units: str, most: int = 8) -> list[str]:
+    """The neighbours that are made to a fit or a gap, tightest first, then those that just touch."""
+    room: dict[tuple, float] = {}
+    same: dict[str, None] = {}
+    touching: dict[str, None] = {}
+    for r in rels:
+        one, two = sorted(name if len(name) < 33 else name.split(" (")[0][:32] for name in (r.from_ref, r.to_ref))
+        flat = r.notes.startswith("flat")
+        if r.value == 0:
+            (touching if flat else same)[f"{one}–{two}" + ("" if flat else f" ({r.notes.split(' ')[0]})")] = None
+        else:
+            room.setdefault((one, two, "between flat faces" if flat else r.notes, r.value), r.value)
+    lines = [f"  {a} and {b if b != a else 'the next one'}: " + (f"overlap by {fmt(-v)}{units}" if v < 0 else f"{fmt(v)}{units} of room") + f" ({note})"
+             for (a, b, note, _), v in sorted(room.items(), key=lambda x: x[1])]
+    if len(lines) > most:
+        lines[most:] = [f"  … and {len(lines) - most} more pairs of parts with more room"]
+    for words, pairs in (("Exactly the same size, shaft and hole", list(same)), ("Flat against each other", list(touching))):
+        if pairs:
+            lines.append(f"  {words}: " + ", ".join(pairs[:8]) + (f" and {len(pairs) - 8} more" if len(pairs) > 8 else ""))
+    return lines
+
+
+# ── What can be measured between the features ──────────────────────────────
+
+def _measures(rels: list, features: list, units: str, most: int) -> list[str]:
+    """The distances someone checking the part would ask about, tightest first, in a line each."""
+    kinds: dict[str, list] = {}
+    for r in rels:
+        kinds.setdefault(r.description, []).append(r)
+    ids = assign_feature_ids(features)
+    first_face = {f.face_ids[0]: fid for fid, f in zip(ids, features) if f.feature_type != "PATTERN" and f.face_ids}
+    patterns = {fid: [first_face.get(i) for i in f.parameters.get("child_face_ids", ())]
+                for fid, f in zip(ids, features) if f.feature_type == "PATTERN"}
+
+    kind_of = {fid: "holes" if f.parameters.get("child_type") in HOLES else f.parameters.get("child_type", "").lower() + "s"
+               for fid, f in zip(ids, features) if f.feature_type == "PATTERN"}
+
+    def called(members: list[str]) -> str:
+        """A whole pattern by its own name."""
+        for fid, own in patterns.items():
+            if len(own) == len(members) and set(own) == set(members):
+                return f"{fid} ({len(own)} {kind_of[fid]})"
+        return _id_list(members, 3)
+
+    member_of = {m: fid for fid, own in patterns.items() for m in own}
+
+    across = {fid: f.parameters.get("diameter") or f.parameters.get("cbore_diameter") or f.parameters.get("bore_diameter") or 0.0
+              for fid, f in zip(ids, features)}
+
+    # Round each hole: the sides of the part, and what is left underneath.
+    sides: dict[str, list] = {}
+    for r in kinds.get(measured.HOLE_TO_SIDE, ()):
+        sides.setdefault(r.from_ref, []).append(r)
+    # A floor many times as thick as the hole is wide is no concern.
+    under = {r.from_ref: r.value for r in kinds.get(measured.UNDER, ()) if r.value <= 5 * (across.get(r.from_ref) or 1e9)}
+    alike: dict[tuple, list[str]] = {}
+    for fid in [*sides, *(f for f in under if f not in sides)]:
+        own = sides.get(fid, [])
+        alike.setdefault((*sorted(r.value for r in own), min((float(r.notes.split()[0]) for r in own), default=None),
+                          under.get(fid)), []).append(fid)
+    around, told = [], set()
+    for (*centers, left, below), members in sorted(alike.items(), key=lambda x: min(v for v in x[0][-2:] if v is not None)):
+        # Of a big pattern, those nearest the sides are enough.
+        big = {member_of[m] for m in members if len(patterns.get(member_of.get(m), ())) > 4}
+        if big and big <= told and len({member_of.get(m) for m in members}) == len(big):
+            continue
+        told |= big
+        bits = []
+        if centers:
+            bits.append(f"center {' and '.join(fmt(c) for c in centers)}{units} from the nearest side{'s' if len(centers) > 1 else ''}"
+                        f", {fmt(left)}{units} of material")
+        if below is not None:
+            bits.append(f"{fmt(below)}{units} of material underneath")
+        around.append((min(x for x in (left, below) if x is not None), f"  {called(members)}: " + "; ".join(bits)))
+    around.sort(key=lambda x: x[0])
+    lines = [text for _, text in around[:most]]
+
+    # Between neighbours.
+    spacing = {(r.from_ref, r.to_ref): r.value for r in kinds.get(measured.HOLE_SPACING, ())}
+    between: dict[tuple, list[tuple]] = {}
+    for r in kinds.get(measured.HOLE_WALL, ()):
+        shared = member_of.get(r.from_ref) if member_of.get(r.from_ref) == member_of.get(r.to_ref) else None
+        between.setdefault((r.value, spacing.get((r.from_ref, r.to_ref)), shared), []).append((r.from_ref, r.to_ref))
+    nearest = sorted(between.items(), key=lambda x: x[0][0])
+    # Far apart, nobody asks; but the nearest two of a part are worth a line in any case.
+    nearest = [x for k, x in enumerate(nearest) if x[0][0] < 3 * max(across.get(i, 0.0) for i in x[1][0]) or k == 0 and most > 3]
+    for (wall, apart, shared), pairs in nearest[:max(2, most // 2)]:
+        one = set(pairs[0]).intersection(*pairs[1:]) if len(pairs) > 1 else ()
+        if shared:
+            who = f"Neighbours in {shared}"
+        elif one:                                      # several holes round the same one
+            middle = min(one)
+            who = f"{called([a if b == middle else b for a, b in pairs])} to {middle}"
+        else:
+            who = ", ".join(f"{a} to {b}" for a, b in pairs[:3]) + (" …" if len(pairs) > 3 else "")
+        lines.append(f"  {who}: {fmt(apart)}{units} center to center, {fmt(wall)}{units} of material between them")
+    meet: dict[str, list[str]] = {}
+    for r in kinds.get(measured.HOLES_MEET, ()):
+        meet.setdefault(r.to_ref, []).append(r.from_ref)
+    for into, those in list(meet.items())[:3]:
+        lines.append(f"  {_id_list(those)} and {into} run into each other")
+
+    if thin := kinds.get(measured.THINNEST):
+        lines.append(f"  Thinnest wall between flat faces: {fmt(thin[0].value)}{units} ({thin[0].from_ref} to {thin[0].to_ref})")
+    if mirror := kinds.get(measured.SYMMETRY):
+        lines.append("  Symmetric about: " + ", ".join(r.from_ref for r in mirror))
+    if draft := kinds.get(measured.DRAFT):
+        upright = sum(abs(r.value) < 0.01 for r in draft)
+        leaning = sorted(abs(r.value) for r in draft if abs(r.value) >= 0.01)
+        rest = f", {len(leaning)} at {fmt(leaning[0])}°" + (f" to {fmt(leaning[-1])}°" if leaning[-1] > leaning[0] else "") if leaning else ""
+        lines.append(f"  Draft: of {len(draft)} flat side faces, {upright} at 0° to {draft[0].to_ref}{rest}")
+    threaded = any("thread" in f.parameters for f in features)
+    for r in kinds.get(measured.UNDERCUT, ()):
+        lines.append(f"  Undercuts for a mould opening along {r.from_ref.split()[-1].lstrip('+-')}: "
+                     + (r.to_ref if r.value else "none") + (", besides the threads" if threaded else ""))
+    return lines
 
 
 # ---------------------------------------------------------------------------

@@ -196,3 +196,20 @@ def test_faces_of_mixed_components_come_in_runs():
                         face_owner={1: 0, 2: 0, 3: 1, 5: 0})
     assert [(c["name"], c["first"], c["count"]) for c in component_ranges(info, 6)] == [
         ("A", 0, 2), ("B", 2, 1), ("A", 4, 1)]
+
+
+def test_every_kind_of_feature_has_words_of_its_own():
+    from cadvert.build import build_part
+    from cadvert.features import detect_features
+    from cadvert.topology import build_topology
+    from cadvert.viewmesh import _feature_detail
+
+    def words(*steps):
+        shape = build_part({"steps": list(steps)}).shape
+        return " | ".join(_feature_detail(f, "mm") for f in detect_features(build_topology(shape, 1)))
+
+    plate = {"op": "box", "size": [80, 60, 12]}
+    assert "Tapped hole M6" in words(plate, {"op": "hole", "thread": "M6", "at": [0, 0, 12]})
+    assert "Thread M12" in words({"op": "threaded_rod", "size": "M12", "length": 30})
+    assert "Counterbore ∅5.500" in words(plate, {"op": "hole", "for": "M5", "head": "counterbored", "at": [0, 0, 12]})
+    assert "20 teeth, module 2.000" in words({"op": "gear", "module": 2, "teeth": 20, "width": 10})
