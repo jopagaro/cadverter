@@ -9,7 +9,7 @@ pytest.importorskip("ezdxf")
 
 from cadvert.build import RecipeError  # noqa: E402
 from cadvert.draw import _text_box, build_drawing, drawing_preview  # noqa: E402
-from cadvert.drafting import SYMBOLS, feet_and_inches  # noqa: E402
+from cadvert.drafting import SYMBOLS, _before, feet_and_inches, spread  # noqa: E402
 
 PLATE = [{"op": "rect", "center": [0, 0], "size": [120, 80]}]
 
@@ -517,7 +517,7 @@ def test_many_steps_only_for_those_who_ask():
 
 def balloons(*more, **leader):
     d = draw(*PLATE, {"op": "leader", "at": [40, 0], "text": "2", **leader}, *more, {"op": "sheet", "size": "A4"})
-    return len(d.doc.modelspace().query("CIRCLE"))
+    return len(d.doc.modelspace().query("CIRCLE[layer!='TITLE']"))
 
 
 def test_item_numbers_get_balloons():
@@ -569,3 +569,200 @@ def test_scales_written_the_american_way():
     house = {"op": "rect", "size": [40, 24]}
     for written in ('1/4" = 1\'-0"', "1:48"):
         assert draw(house, {"op": "sheet", "size": "ARCH D", "scale": written}, units="ft").scale == '1/4" = 1\'-0"'
+
+
+# ── keeping words and lines apart ─────────────────────────────────────────────
+
+
+def overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def box_of(d, text):
+    (found,) = [b for t, b in texts(d) if t == text]
+    return found
+
+
+def apart(d):
+    """The words on a drawing that aren't printed over one another."""
+    found = texts(d)
+    return all(not overlap(a, b) for k, (_, a) in enumerate(found) for _, b in found[k + 1:])
+
+
+def test_a_number_too_wide_for_its_place_stands_beside_it():
+    d = draw({"op": "rect", "corner": [0, 0], "size": [60, 3]}, {"op": "dimension", "from": [0, 0], "to": [0, 3], "side": "left", "tolerance": 0.05},
+             {"op": "sheet", "size": "A4", "scale": "1:1"})
+    (_, box), = [(t, b) for t, b in texts(d) if t == "3 ±0.05"]
+    assert box[1] > 3 or box[3] < 0                                    # not between its own arrows
+    assert d.warnings == [] or all("running through" not in w for w in d.warnings)
+
+
+def test_short_neighbours_in_a_chain_stand_clear_of_each_other():
+    d = draw({"op": "rect", "corner": [0, 0], "size": [5000, 2000]},
+             {"op": "dimension", "type": "chain", "points": [[0, 0], [600, 0], [1000, 0], [1400, 0], [5000, 0]], "side": "bottom"},
+             {"op": "sheet", "size": "A4", "scale": "1:75"})
+    assert {"600", "400", "3600"} <= {t for t, _ in texts(d)} and apart(d)
+
+
+def test_sizes_too_small_for_the_scale_are_called_that():
+    points = [[0, 0], *([x, 0] for x in range(0, 401, 20)), [5000, 0]]
+    d = draw({"op": "rect", "corner": [0, 0], "size": [5000, 2000]}, {"op": "dimension", "type": "chain", "points": points, "side": "bottom"},
+             {"op": "sheet", "size": "A4", "scale": "1:50"})
+    assert any("too small to print side by side at 1:50: use a larger scale" in w for w in d.warnings)
+    assert not any("move one of them" in w for w in d.warnings)
+
+
+def test_balloons_line_up_beside_their_view():
+    items = [{"op": "leader", "at": at, "text": str(n), "balloon": True} for n, at in enumerate([(20, 30), (40, 42), (60, 35), (80, 50)], 1)]
+    d = draw({"op": "rect", "corner": [0, 0], "size": [100, 60]}, *items, {"op": "view_title", "text": "ASSEMBLY"}, {"op": "sheet", "size": "A3"})
+    rings = [e.dxf.center for e in d.doc.modelspace().query("CIRCLE[layer!='TITLE']")]
+    assert len(rings) == 4 and (len({round(c.x, 3) for c in rings}) == 1 or len({round(c.y, 3) for c in rings}) == 1)
+    assert all(not (0 < c.x < 100 and 0 < c.y < 60) for c in rings) and apart(d) and d.warnings == []
+
+
+def test_a_leader_goes_to_the_side_it_is_told():
+    for side, beyond in (("left", lambda b: b[2] < 30), ("right", lambda b: b[0] > 30), ("top", lambda b: b[1] > 20), ("bottom", lambda b: b[3] < 20)):
+        d = draw({"op": "rect", "corner": [0, 0], "size": [60, 40]}, {"op": "leader", "at": [30, 20], "text": "WELD", "side": side})
+        assert beyond(box_of(d, "WELD"))
+    for wrong in ({"side": "up above"}, {"side": "left", "points": [[0, 0], [5, 5]]}):
+        with pytest.raises(RecipeError, match="side"):
+            draw(*PLATE, {"op": "leader", "text": "WELD", **({} if "points" in wrong else {"at": [0, 0]}), **wrong})
+
+
+def test_a_leader_leaves_a_slanting_line_at_an_angle():
+    d = draw({"op": "line", "from": [0, 0], "to": [100, 100]}, {"op": "leader", "at": [50, 50], "text": "ROOF"})
+    line = next(e for e in d.doc.modelspace().query("LINE[layer=='DIMENSIONS']") if 50 in (round(e.dxf.start.x), round(e.dxf.end.x)))
+    way = math.degrees(math.atan2(line.dxf.end.y - line.dxf.start.y, line.dxf.end.x - line.dxf.start.x))
+    assert 25 < (way - 45) % 180 < 155
+
+
+def test_leaders_that_cross_and_words_with_a_line_through_them_are_reported():
+    d = draw(*PLATE, {"op": "leader", "points": [[-30, 0], [30, 30]], "text": "ONE"}, {"op": "leader", "points": [[-30, 30], [30, 0]], "text": "TWO"})
+    assert any("Step 2 (leader) and Step 3 (leader) cross" in w for w in d.warnings)
+    d = draw(*PLATE, {"op": "text", "text": "ACROSS THE EDGE", "at": [60, 0], "align": "middle_center"})
+    assert any('"ACROSS THE EDGE" has Step 1 (rect) running through it' in w for w in d.warnings)
+
+
+def test_a_dimension_keeps_clear_of_its_whole_view_unless_told():
+    parts = [{"op": "rect", "id": "low", "corner": [0, 0], "size": [100, 20]}, {"op": "rect", "id": "boss", "corner": [0, 20], "size": [40, 30]},
+             {"op": "rect", "id": "rib", "corner": [60, 20], "size": [10, 10]}]
+    def height(**around):
+        d = draw(*parts, {"op": "view_title", "text": "SIDE", "id": "side"}, {"op": "dimension", "from": [60, 30], "to": [70, 30], "side": "top", **around},
+                 {"op": "sheet", "size": "A3", "scale": "1:1"})
+        return dimension_line(d, 0).y
+
+    assert height() > 50 and height(around=["boss", "rib"]) > 50 and height(around="SIDE") > 50
+    assert 30 < height(around=["low", "rib"]) < 50
+    with pytest.raises(RecipeError, match="nothing"):
+        height(around=["nothing"])
+
+
+def test_titles_stay_under_their_own_views():
+    views = [{"op": "rect", "id": n, "corner": [0, y], "size": [200, 40]} for n, y in (("a", 100), ("b", 50), ("c", 0))]
+    titles = [{"op": "view_title", "text": f"VIEW {n.upper()}", "under": n} for n in "abc"]
+    dims = [{"op": "dimension", "from": [0, y], "to": [200, y], "side": "bottom", "around": n} for n, y in (("a", 100), ("b", 50), ("c", 0))]
+    d = draw(*views, *dims, *titles, {"op": "sheet", "size": "A3"})
+    boxes = sorted((b for b in shapes(d)), key=lambda b: -b[1])
+    for (_, low, *_), n, below in zip(boxes, "ABC", [*boxes[1:], None]):
+        title = box_of(d, f"VIEW {n}")
+        assert title[3] < low and (below is None or title[1] > below[3])
+    assert apart(d) and d.warnings == []
+
+
+def shapes(d):
+    """The boxes of the rectangles a recipe drew."""
+    found = []
+    for e in d.doc.modelspace().query("LWPOLYLINE[layer=='OUTLINE']"):
+        xs, ys = [p[0] for p in e.get_points()], [p[1] for p in e.get_points()]
+        found.append((min(xs), min(ys), max(xs), max(ys)))
+    return found
+
+
+def test_the_bubble_of_a_boxed_detail_stands_close_to_its_box():
+    d = draw({"op": "rect", "corner": [0, 0], "size": [9000, 5000]}, {"op": "detail_mark", "center": [8000, 500], "size": [1600, 1200], "label": "3", "sheet": "A-501"},
+             {"op": "sheet", "size": "A3"})
+    bubble = max(d.doc.modelspace().query("CIRCLE"), key=lambda e: e.dxf.radius)
+    def away(p):
+        return math.dist(p.vec2, bubble.dxf.center.vec2)
+
+    ends = [sorted((e.dxf.start, e.dxf.end), key=away) for e in d.doc.modelspace().query("LINE") if e.dxf.layer not in ("BORDER", "TITLE")]
+    near, far = min((e for e in ends if away(e[1]) > bubble.dxf.radius * 1.1), key=lambda e: away(e[0]))       # not the line across it
+    assert away(near) <= bubble.dxf.radius * 1.3
+    assert max(abs(far.x - 8000) - 800, abs(far.y - 500) - 600) == pytest.approx(0, abs=80)          # on the edge of the box
+    assert away(far) < bubble.dxf.radius * 6
+
+
+# ── title blocks, and what they say ───────────────────────────────────────────
+
+
+LONG = "AS TURNED, RIM AND BEARING SEAT GROUND TO SIZE AFTER HEAT TREATMENT"
+
+
+@pytest.mark.parametrize("block", ["corner", "strip"])
+def test_long_words_in_a_title_block_go_on_more_lines(block):
+    d = draw(*PLATE, {"op": "sheet", "size": "A3", "title_block": block, "finish": LONG, "material": "STEEL S275 JR, HOT ROLLED AND NORMALISED PLATE",
+                      "tolerances": "ISO 2768-mK", "surface_finish": 3.2, "title": "PULLEY", "number": "7"})
+    words = [t for t, _ in texts(d)]
+    assert not any("…" in t for t in words) and apart(d) and d.warnings == []
+    assert all(w in " ".join(words) for w in LONG.split())
+    assert all(b[2] < d.sheet_box[2] - 5 for t, b in texts(d) if t in LONG and len(t) > 4)
+
+
+def test_words_a_title_block_has_no_room_for_are_reported():
+    d = draw(*PLATE, {"op": "sheet", "size": "A3", "finish": " ".join([LONG] * 8)})
+    assert any("title block has no room" in w and "notes" in w for w in d.warnings)
+
+
+def test_the_projection_goes_by_the_units_unless_given():
+    assert draw(*PLATE, {"op": "sheet"}).projection == "first"
+    assert draw(*PLATE, {"op": "sheet"}, units="in").projection == "third"
+    assert draw(*PLATE, {"op": "sheet", "projection": "third"}).projection == "third"
+    assert draw(*PLATE, {"op": "sheet", "projection": "none"}).projection is None
+    assert draw(*PLATE).projection is None and draw({"op": "wall", "points": [[0, 0], [5, 0]], "thickness": 0.2}, {"op": "sheet"}, units="m").projection is None
+    with pytest.raises(RecipeError, match="projection"):
+        draw(*PLATE, {"op": "sheet", "projection": "isometric"})
+
+
+def test_the_projection_follows_where_the_views_stand():
+    front, top = {"op": "rect", "id": "f", "corner": [0, 0], "size": [80, 40]}, {"op": "rect", "id": "t", "corner": [0, 90], "size": [80, 30]}
+    titles = [{"op": "view_title", "text": "FRONT VIEW", "under": "f"}, {"op": "view_title", "text": "TOP VIEW", "under": "t"}]
+    assert draw(front, top, *titles, {"op": "sheet"}).projection == "third"
+    d = draw(front, top, *titles, {"op": "sheet", "projection": "first"})
+    assert any("laid out in third angle" in w for w in d.warnings)
+    below = {**top, "corner": [0, -90]}
+    assert draw(front, below, *titles, {"op": "sheet"}, units="in").projection == "first"
+
+
+def test_advice_about_the_paper():
+    full, = draw({"op": "rect", "size": [420, 200]}, {"op": "sheet", "size": "A3"}).warnings
+    assert full == "Drawn at 1:2 on A3; it would fit A2 full size (1:1)."
+    small, = draw({"op": "rect", "size": [100, 40]}, {"op": "sheet", "size": "A3", "scale": "1:1"}).warnings
+    assert "2:1 fits too" in small
+    assert draw({"op": "rect", "size": [300, 160]}, {"op": "sheet", "size": "A3"}).warnings == []
+
+
+def test_notes_from_several_steps_make_one_list():
+    d = draw(*PLATE, {"op": "notes", "items": ["ONE"]}, {"op": "notes", "items": ["TWO"]}, {"op": "sheet"})
+    words = [t for t, _ in texts(d)]
+    assert words.count("NOTES") == 1 and {"1. ONE", "2. TWO"} <= set(words)
+
+
+def test_where_things_were_before_the_views_moved_apart():
+    """A view stays in one piece when a drawing is first opened up and then closed up again."""
+    room = [(10.0, 20.0), (50.0, -5.0)]
+    for was in (0, 9, 12, 40, 52, 90):
+        (_, step), = spread([(1, {"op": "circle", "center": [was, 0]})], (room, []))
+        assert _before(step["center"][0], room) == pytest.approx(was)
+    assert _before(25, room) == 10                  # in the room that was made: all of it was one place
+
+
+def test_a_title_block_takes_no_more_rows_than_it_needs():
+    def tall(**fields):
+        d = build_drawing({"steps": [{"op": "rect", "size": [100, 50]}, {"op": "sheet", "size": "A3", "title": "PLATE", "material": "S235", "finish": "Zinc plated",
+                                                                         "tolerances": "ISO 2768-m", **fields}]})
+        assert d.warnings == [] or "fits" not in " ".join(d.warnings)
+        return sum(1 for t, _ in texts(d) if t in ("MATERIAL", "DIMENSIONS IN", "PROJECTION")), {
+            round(b[1], 1) for t, b in texts(d) if t in ("MATERIAL", "DIMENSIONS IN", "PROJECTION")}
+
+    assert len(tall()[1]) == 1
+    assert len(tall(project="A pump for the lower field and its pipes", surface_finish=3.2, finish="Painted in two coats, bores clean")[1]) == 2

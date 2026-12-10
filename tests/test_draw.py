@@ -2,6 +2,9 @@
 
 import json
 import math
+import os
+import subprocess
+import sys
 
 import pytest
 
@@ -161,7 +164,7 @@ def test_preview_keeps_lines_and_arrowheads():
 def test_labels_printed_over_each_other_warn():
     d = build_drawing({"steps": [
         {"op": "line", "from": [0, 0], "to": [1000, 0]},
-        {"op": "dimension", "from": [400, 0], "to": [600, 0], "offset": 50, "text": "WALL <>"},
+        {"op": "text", "text": "WALL 100", "at": [505, 80], "align": "middle_center"},
         {"op": "text", "text": "WALL 200", "at": [500, 75], "align": "middle_center"},
         {"op": "text", "text": "FAR AWAY", "at": [500, 600], "align": "middle_center"},
     ]})
@@ -273,3 +276,159 @@ def test_a_broken_letter_in_a_file_does_not_stop_the_preview():
     doc = ezdxf.new()
     doc.modelspace().add_text("100\udcb0C", height=5)
     assert json.dumps(drawing_preview(doc), ensure_ascii=False).encode("utf-8")
+
+
+# ── named sizes, formulas and repeats ─────────────────────────────────────────
+
+
+def _texts(d):
+    inside = [t for e in d.doc.modelspace().query("DIMENSION") for t in d.doc.blocks.get(e.dxf.geometry).query("MTEXT")]
+    return [e.plain_text() if e.dxftype() == "MTEXT" else e.dxf.text for e in [*d.doc.modelspace().query("TEXT MTEXT"), *inside]]
+
+
+def test_sizes_have_names_and_steps_repeat():
+    d = build_drawing({"params": {"w": 120, "n": 3, "pitch": "=w/(n+1)"}, "steps": [
+        {"op": "rect", "id": "plate", "corner": [0, 0], "size": ["=w", "=w/2"]},
+        {"op": "circle", "id": "hole", "center": ["=pitch*(i+1)", 30], "diameter": 8, "repeat": {"i": "=n"}},
+        {"op": "text", "text": "PLATE {w} WIDE, HOLES {w/(n+1)} APART", "at": [0, -20]},
+        {"op": "dimension", "from": [0, 0], "to": ["=w", 0], "side": "bottom"}]})
+    assert sorted(e.dxf.center.x for e in d.doc.modelspace().query("CIRCLE")) == [30, 60, 90]
+    assert {"PLATE 120 WIDE, HOLES 30 APART", "120"} <= set(_texts(d)) and d.warnings == []
+    # A repeated step is still one step of the recipe, by its own name.
+    assert [(s["step"], s.get("id"), s["entities"]) for s in d.steps][:2] == [(1, "plate", 1), (2, "hole", 3)]
+
+
+def test_wrong_formulas_name_the_step():
+    with pytest.raises(RecipeError, match=r"Step 1 \(circle\).*wide"):
+        build_drawing({"params": {"w": 1}, "steps": [{"op": "circle", "center": [0, 0], "diameter": "=wide"}]})
+    with pytest.raises(RecipeError, match="params"):
+        build_drawing({"params": {"w": "=h"}, "steps": GASKET["steps"]})
+    d = build_drawing({"params": {"w": 1}, "steps": [{"op": "circle", "center": [0, 0], "diameter": 9}, {"op": "text", "text": "SEE {note 3}", "at": [9, 9]}]})
+    assert "SEE {note 3}" in _texts(d) and any("{note 3}" in w for w in d.warnings)
+
+
+# ── what a dimension says beside its number ───────────────────────────────────
+
+
+@pytest.mark.parametrize("given, printed", [
+    ({"tolerance": "H7"}, "100 H7"), ({"tolerance": 0.1}, "100 ±0.1"), ({"tolerance": "0.1 / -0.1"}, "100 ±0.1"),
+    ({"prefix": "Ø", "suffix": "THRU"}, "Ø100 THRU"), ({"prefix": "R"}, "R100"), ({"quantity": 4, "prefix": "Ø"}, "4x Ø100"),
+    ({"quantity": 1}, "100"), ({"text": "<> TYP", "tolerance": 0.05}, "100 TYP ±0.05")])
+def test_words_round_a_dimension(given, printed):
+    d = build_drawing({"steps": [{"op": "rect", "corner": [0, 0], "size": [100, 50]},
+                                 {"op": "dimension", "from": [0, 0], "to": [100, 0], "side": "bottom", **given}]})
+    assert _texts(d) == [printed]
+
+
+def test_two_limits_stand_one_above_the_other():
+    d = build_drawing({"steps": [{"op": "rect", "corner": [0, 0], "size": [100, 50]},
+                                 {"op": "dimension", "from": [0, 0], "to": [100, 0], "side": "bottom", "tolerance": [0, 0.1]},
+                                 {"op": "dimension", "from": [0, 0], "to": [0, 50], "side": "left", "tolerance": [-0.05, -0.1]}]})
+    one, other = d.doc.modelspace().query("DIMENSION")
+    assert "\\S+0.1^ 0;" in one.dxf.text and "\\S-0.05^ -0.1;" in other.dxf.text
+    # In the picture the upper limit is above the lower one, and both are smaller than the number.
+    words = {t[0]: t[1:] for t in drawing_preview(d.doc)["texts"]}
+    assert words["+0.1"][1] > words["0"][1] and words["+0.1"][3] < words["100"][3]
+
+
+def test_an_angle_is_tolerated_in_degrees():
+    d = build_drawing({"steps": [{"op": "polyline", "points": [[50, 0], [0, 0], [40, 30]]},
+                                 {"op": "dimension", "type": "angular", "center": [0, 0], "from": [50, 0], "to": [40, 30], "tolerance": 1}]})
+    assert _texts(d)[0].endswith("° ±1°")
+
+
+def test_tolerances_that_make_no_sense():
+    for wrong in ([1, 2, 3], True, ["a", "b"], {}):
+        with pytest.raises(RecipeError, match="tolerance"):
+            build_drawing({"steps": [{"op": "rect", "size": [9, 9]}, {"op": "dimension", "from": [0, 0], "to": [9, 0], "tolerance": wrong}]})
+
+
+def test_a_dimension_reads_the_same_whichever_end_comes_first():
+    def drawn(a, b):
+        d = build_drawing({"steps": [{"op": "rect", "corner": [0, 0], "size": [40, 60]},
+                                     {"op": "dimension", "from": a, "to": b, "side": "left"}]})
+        return drawing_preview(d.doc)
+
+    assert drawn([0, 60], [0, 0]) == drawn([0, 0], [0, 60])
+
+
+# ── hatching ──────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("pattern", ["AR-CONC", "AR-SAND", "ANSI31", "EARTH"])
+def test_a_pattern_prints_the_same_in_any_units_at_any_scale(pattern):
+    on_paper = set()
+    for units, mm in (("mm", 1), ("in", 25.4), ("ft", 304.8), ("m", 1000)):
+        for ratio in (1, 10, 50):
+            d = build_drawing({"units": units, "steps": [
+                {"op": "rect", "corner": [0, 0], "size": [80 * ratio / mm, 50 * ratio / mm], "hatch": pattern},
+                {"op": "sheet", "size": "A4", "scale": f"1:{ratio}"}]})
+            line = d.doc.modelspace().query("HATCH").first.pattern.lines[0]
+            on_paper.add(round(math.hypot(*line.offset) * mm / ratio, 2))
+    assert max(on_paper) - min(on_paper) <= 0.02 and 0.5 < max(on_paper) < 15
+
+
+def test_the_scale_concrete_used_to_need_changes_nothing():
+    def hatched(**spec):
+        return build_drawing({"steps": [{"op": "rect", "size": [1200, 900], "hatch": {"pattern": "AR-CONC", **spec}}, {"op": "sheet"}]})
+
+    left_out, given = hatched(), hatched(scale=0.08)
+    assert drawing_preview(left_out.doc) == drawing_preview(given.doc)
+    assert left_out.warnings == [] and "leave it out" in given.warnings[0]
+
+
+def test_a_hatched_drawing_is_the_same_every_time():
+    """In another process too: an app that compares pictures must not find every sheet changed."""
+    code = ("import json, hashlib; from cadvert.draw import *\n"
+            "d = build_drawing({'steps': [{'op': 'rect', 'size': [90, 60], 'hatch': 'ANSI31'}, {'op': 'circle', 'center': [99, 0], 'diameter': 20,"
+            " 'hatch': 'AR-CONC'}, {'op': 'dimension', 'from': [-45, -30], 'to': [45, -30], 'side': 'bottom'}, {'op': 'sheet', 'date': '2026-01-01'}]})\n"
+            "print(hashlib.sha256(json.dumps([drawing_preview(d.doc), drawing_preview(d.doc)]).encode()).hexdigest())")
+    seen = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True,
+                           env={**os.environ, "PYTHONHASHSEED": seed}).stdout for seed in ("1", "2")}
+    assert len(seen) == 1 and len(seen.pop()) == 65
+
+
+def test_words_on_a_hatch_stand_in_a_gap():
+    def lines(*more):
+        d = build_drawing({"text_height": 4, "steps": [{"op": "rect", "corner": [0, 0], "size": [100, 60], "hatch": "ANSI31"}, *more]})
+        # Lines of the hatch through the middle of the words.
+        return sum(1 for s in drawing_preview(d.doc)["strokes"] for p in s["p"] if len(p) == 4 and abs(p[0] - p[2]) > 1 and abs(p[1] - p[3]) > 1
+                   and min(p[0], p[2]) < 50 < max(p[0], p[2]) and abs(p[1] + (p[3] - p[1]) * (50 - p[0]) / (p[2] - p[0]) - 30) < 1.5)
+
+    assert lines() > 0 and lines({"op": "text", "text": "CONCRETE", "at": [50, 30], "align": "middle_center"}) == 0
+    # Also where they stand half on it.
+    d = build_drawing({"text_height": 4, "steps": [{"op": "rect", "corner": [0, 0], "size": [100, 60], "hatch": "ANSI31"},
+                                                   {"op": "text", "text": "CONCRETE", "at": [100, 30], "align": "middle_center"}]})
+    assert len(d.doc.modelspace().query("HATCH").first.paths) == 2
+
+
+def test_a_footing_is_dashed_on_a_plan_and_solid_where_it_is_cut():
+    def linetypes(name, **step):
+        d = build_drawing({"name": name, "units": "ft", "steps": [{"op": "rect", "size": [20, 2], "layer": "FOUNDATION", **step}, {"op": "sheet"}]})
+        line = d.doc.modelspace().query("LWPOLYLINE").first
+        return d.doc.layers.get("FOUNDATION").dxf.linetype if line.dxf.linetype == "BYLAYER" else line.dxf.linetype
+
+    assert linetypes("Foundation plan") == "HIDDEN"
+    assert linetypes("SECTION A-A") == "Continuous" and linetypes("Foundation plan") == "HIDDEN"          # and one drawing leaves the next alone
+    assert linetypes("Foundation plan", hatch="AR-CONC") == linetypes("SECTION A-A") == linetypes("Footing detail") == "Continuous"
+
+
+# ── holes and slots ───────────────────────────────────────────────────────────
+
+
+def test_a_slot_gets_its_centre_lines():
+    d = build_drawing({"text_height": 3, "steps": [{"op": "slot", "center": [10, 0], "length": 40, "width": 10, "center_mark": True}]})
+    lines = [(e.dxf.start, e.dxf.end) for e in d.doc.modelspace().query("LINE[layer=='CENTER']")]
+    assert sorted((round(a.x + b.x) / 2, abs(a.x - b.x) > 40) for a, b in lines) == [(-5, False), (10, True), (25, False)]
+
+
+def test_a_sunk_hole_gets_its_second_circle_and_says_so():
+    hole = {"op": "circle", "center": [0, 0], "diameter": 6.6, "callout": True}
+    row = {"pattern": {"type": "linear", "direction": [1, 0], "count": 4, "spacing": 40}}
+    d = build_drawing({"steps": [{**hole, **row, "countersink": 13.2}]})
+    assert sorted(e.dxf.radius for e in d.doc.modelspace().query("CIRCLE")) == [3.3] * 4 + [6.6] * 4
+    assert _texts(d) == ["4x Ø6.6\nCSK Ø13.2 x 90°"]
+    assert _texts(build_drawing({"steps": [{**hole, "counterbore": {"diameter": 11, "depth": 6.4}}]})) == ["Ø6.6\nCBORE Ø11 DEPTH 6.4"]
+    assert _texts(build_drawing({"units": "in", "steps": [{**hole, "diameter": 0.25, "countersink": True}]})) == ["Ø0.25\nCSK Ø0.5 x 82°"]
+    with pytest.raises(RecipeError, match="wider than the hole"):
+        build_drawing({"steps": [{**hole, "countersink": 5}]})

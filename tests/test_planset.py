@@ -223,10 +223,10 @@ def test_a_view_fills_its_sheet(house):
     assert all(result.sheets[0].drawing.fits for result in plans)
 
 
-def test_warnings_about_a_view_do_not_count_steps_nobody_wrote(house):
+def test_warnings_about_a_view_count_only_the_steps_of_the_recipe(house):
     over = [{"op": "text", "at": [2000, 2000], "text": word} for word in ("HALL", "BATH")]
     result = make({"view": "floor_plan", "steps": over}, building={"size": [9000, 7000]})
-    assert 'A-101: "HALL" is printed over "BATH".' in result.warnings
+    assert 'A-101: Step 1 (text): "HALL" is printed over Step 2 (text)\'s "BATH" — move one of them.' in result.warnings
 
 
 def test_steps_can_be_added_to_a_view(house):
@@ -295,3 +295,34 @@ def test_names_windows_accepts():
     names = [n for n, _ in set_files(result)]
     assert names[:3] == ["Sheet.dxf", "1 ends in a dot.dxf", "1 Ends in a dot (2).dxf"]
     assert all(len(n) <= 110 for n in names) and "CON.dxf" not in names
+
+
+# ── sizes with names, and notes ───────────────────────────────────────────────
+
+
+def test_a_set_names_sizes_and_a_sheet_its_own():
+    plate = {"op": "rect", "corner": [0, 0], "size": ["=w", "=w/2"]}
+    says = {"op": "text", "text": "{w} WIDE", "at": [0, -15]}
+    result = make({"title": "PLATE {w}", "steps": [plate, says]}, {"title": "LID", "params": {"w": 90, "h": "=w/3"}, "steps": [plate, says]},
+                  params={"w": 120})
+    assert [s.title for s in result.sheets] == ["PLATE 120", "LID"]
+    assert "120 WIDE" in texts(result.sheets[0].drawing) and "90 WIDE" in texts(result.sheets[1].drawing)
+    with pytest.raises(RecipeError, match="params"):
+        make({"steps": PLATE}, params={"w": "=nothing"})
+
+
+def test_every_sheet_takes_notes(house):
+    result = make({"steps": PLATE, "notes": ["BREAK SHARP EDGES"]}, {"steps": [*PLATE, {"op": "notes", "items": ["ONE OFF"]}], "notes": "PAINT RED"})
+    first, second = (texts(s.drawing) for s in result.sheets)
+    assert "1. BREAK SHARP EDGES" in first and {"1. ONE OFF", "2. PAINT RED"} <= set(second)
+    assert second.count("NOTES") == 1
+
+
+def test_the_set_says_how_its_views_are_laid_out():
+    result = make({"steps": PLATE}, project={"projection": "third", "surface_finish": 3.2})
+    assert result.sheets[0].drawing.projection == "third" and {"PROJECTION", "Ra 3.2"} <= set(texts(result.sheets[0].drawing))
+
+
+def test_a_scale_the_set_picked_is_not_held_against_the_recipe(house):
+    result = make({"view": "floor_plan", "size": "A1"}, {"view": "floor_plan", "level": "Wide", "size": "A1"}, building={"size": [9000, 5000]})
+    assert not any("\"scale\" given" in w for w in result.warnings)

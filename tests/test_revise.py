@@ -73,6 +73,17 @@ def test_one_step_of_one_part_of_an_assembly():
         revise(current, {"update": True, "parts": {"hinge": {"update": True, "color": "blue"}}})
 
 
+def test_one_step_of_one_sheet_of_a_set():
+    sheet = {"number": "3", "title": "ARM", "steps": [{"op": "rect", "id": "outline", "size": [100, 40]}, {"op": "circle"}]}
+    current = {"name": "Tensioner", "sheets": [{"number": "1", "steps": []}, sheet]}
+    out = revise(current, {"update": True, "sheets": [{
+        "number": "3", "update": True, "steps": [{"op": "rect", "id": "outline", "size": [120, 40]}]}]})
+    assert out["sheets"] == [current["sheets"][0], {**sheet, "steps": [
+        {"op": "rect", "id": "outline", "size": [120, 40]}, {"op": "circle"}]}]
+    with pytest.raises(RecipeError, match="there is 1, 3"):
+        revise(current, {"update": True, "sheets": [{"number": "4", "update": True, "title": "BASE"}]})
+
+
 def test_sheets_and_levels_change_one_by_one():
     out = revise(SET, {"update": True, "project": {"revision": "B"},
                        "building": {"levels": [{"name": "Upper", "height": 2500, "rooms": [2]}]},

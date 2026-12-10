@@ -44,7 +44,9 @@ ROOFS = ("gable", "hip", "shed", "flat")
 FOUNDATIONS = ("strip", "slab", "crawl", "basement", "pier")
 STAIRS = ("straight", "L", "U")
 FIXTURES = ("light", "downlight", "wall_light", "switch", "socket", "data", "tv", "cooker", "fan", "smoke_alarm",
-            "panel", "outdoor_light")
+            "heat_alarm", "panel", "outdoor_light")
+_FIXTURE_WORDS = {"receptacle": "socket", "outlet": "socket", "smoke_detector": "smoke_alarm", "heat_detector": "heat_alarm",
+                  "distribution_board": "panel", "consumer_unit": "panel", "range": "cooker", "exterior_light": "outdoor_light"}
 VIEWS = {
     "floor_plan":      {"level"},
     "elevations":      {"sides"},
@@ -67,8 +69,8 @@ _USUAL = {
     "head": (2100, 2032), "garage_head": (2100, 2133.6), "window_height": (1200, 1219.2),
     "roof": (250, 254), "overhang": (400, 406.4), "parapet": (400, 457.2),
     "footing": (600, 508), "footing_depth": (225, 254), "below": (900, 914.4), "slab_below": (450, 457.2),
-    "above_ground": (150, 152.4), "crawl_above": (450, 457.2), "pier": (450, 406.4), "pier_spacing": (2400, 2438.4),
-    "going": (250, 254), "riser": (190, 196.85), "stair": (900, 914.4), "porch_height": (2300, 2438.4),
+    "above_ground": (150, 152.4), "timber_above": (200, 203.2), "headroom": (2100, 2133.6), "crawl_above": (450, 457.2), "pier": (450, 406.4), "pier_spacing": (2400, 2438.4),
+    "going": (250, 254), "riser": (190, 196.85), "stair": (900, 914.4), "porch_height": (2300, 2438.4), "porch_pad": (450, 457.2), "porch_over": (150, 152.4),
 }
 BEDROOM = re.compile(r"\bBED|MASTER|GUEST|NURSERY|\bBUNK", re.I)
 PASSAGE = re.compile(r"HALL|CORRIDOR|LANDING|LOBBY|PASSAGE|ENTRY|ENTRANCE|FOYER|VESTIBULE|CIRCULATION", re.I)
@@ -183,6 +185,7 @@ class Level:
     height: float                           # floor to ceiling
     slab: float                             # thickness of its own floor
     storey: float | None = None
+    open: bool = False                      # no flat ceiling: its rooms go up to the roof, and "height" is where that starts
     elevation: float = 0.0                  # its finished floor
     top: float = 0.0                        # where its walls stop: the underside of what is above
     below_ground: bool = False
@@ -191,7 +194,8 @@ class Level:
     rooms: list[Room] = field(default_factory=list)
     furniture: list[dict] = field(default_factory=list)
     stairs: list[Stair] = field(default_factory=list)
-    electrical: list[dict] | None = None
+    electrical: list[dict] = field(default_factory=list)
+    automatic: bool = True                  # place the fixtures an electrician would expect; "electrical" then changes them
     index: int = 0
     footprint: Any = None                   # flat faces (OpenCascade) at z = 0
     outer: Any = None
@@ -215,7 +219,9 @@ class Roof:
     vaulted: bool
     outline: list
     finish: str = ""
+    trusses: bool = False
     under: Any = None                       # the space below its underside, as a solid
+    slopes: list | None = None              # that space's upper faces, once worked out
     shape: Any = None
     wings: list = field(default_factory=list)
 
@@ -230,6 +236,8 @@ class Porch:
     height: float
     steps: str | None
     drop: float
+    pitch: float = 8.0                      # of its roof, in degrees
+    finish: str = ""
 
 
 @dataclass
@@ -242,6 +250,7 @@ class Foundation:
     wall: float
     spacing: float
     note: str = ""
+    clear: float = 0.0                      # how far above the ground timber walls have to start; 0 for masonry
 
 
 @dataclass
@@ -451,16 +460,16 @@ def _way(v, what: str) -> str:
 # ── the recipe ───────────────────────────────────────────────────────────────
 
 _TOP = {"name", "north", "levels", "constructions", "roof", "foundation", "porches", "site", "sections", "params"}
-_LEVEL = {"name", "height", "storey", "slab", "same_as", "walls", "openings", "rooms", "furniture", "stairs", "electrical"}
+_LEVEL = {"name", "height", "storey", "slab", "ceiling", "knee_wall", "same_as", "walls", "openings", "rooms", "furniture", "stairs", "electrical"}
 _WALL = {"type", "points", "closed", "thickness", "line", "construction", "bearing", "same_as", "openings"}
 _OPENING = {"type", "at", "width", "height", "sill", "hinge", "swing", "style", "panes", "mark"}
 _ROOM = {"name", "at", "outline", "floor", "walls", "ceiling", "number"}
 _FURNITURE = {"name", "at", "angle", "size", "corner"}
 _STAIR = {"corner", "size", "direction", "shape", "turn", "width", "risers"}
-_FIXTURE = {"type", "at", "room", "count"}
-_ROOF = {"type", "pitch", "overhang", "ridge", "falls", "thickness", "parapet", "vaulted", "over", "outline"}
+_FIXTURE = {"type", "at", "room", "count", "from", "remove"}
+_ROOF = {"type", "pitch", "overhang", "ridge", "falls", "thickness", "parapet", "vaulted", "over", "outline", "finish", "trusses"}
 _FOUNDATION = {"type", "above_ground", "depth", "width", "thickness", "wall", "spacing"}
-_PORCH = {"name", "corner", "size", "roof", "height", "steps", "level"}
+_PORCH = {"name", "corner", "size", "roof", "height", "steps", "level", "pitch", "finish"}
 _CONSTRUCTION = {"layers", "finish", "thickness"}
 _SITE = {"boundary", "setbacks", "road", "driveway", "paths", "trees"}
 _SECTION = {"label", "axis", "at", "looking"}
@@ -502,10 +511,11 @@ def read_building(raw, units: str = "mm") -> Building:
         _read_furniture(b, level, spec, read)
         _read_stairs(b, level, spec, read)
         with _in(f"Level {level.name!r}, electrical"):
-            level.electrical = _read_fixtures(b, level, spec.get("electrical"), read)
+            level.automatic, level.electrical = _read_fixtures(b, level, spec.get("electrical"), read)
     _settle_doors(b)
     _give_marks(b)
     _read_roofs(b, raw.get("roof"), read)
+    _high_openings(b)
     for k, p in enumerate(_items(raw, "porches", 12), start=1):
         with _in(f"Porch {k}"):
             b.porches.append(_read_porch(b, p, read))
@@ -518,8 +528,18 @@ def read_building(raw, units: str = "mm") -> Building:
     return b
 
 
+_PARTS_CALLED = ((r"(external|exterior|outside|outer)(_walls?)?", "exterior"), (r"(internal|interior|inside|inner|partition)(_walls?)?|partitions", "interior"),
+                 (r"(ground|ground_bearing)(_floor|_slab)?|slab", "ground_floor"), (r"((upper|suspended|intermediate|first)_)?floors?", "floor"), (r"roofs?", "roof"))
+
+
+def _part_called(name) -> str:
+    """A build-up by the name the drawings look for: "Ground floor" is ground_floor, "partitions" are interior."""
+    low = re.sub(r"[\s-]+", "_", str(name).strip().lower())
+    return next((part for pattern, part in _PARTS_CALLED if re.fullmatch(pattern, low)), low)
+
+
 def _constructions(raw, read: _Read) -> dict:
-    """Build-ups by name: {"exterior": {"layers": [["Brick", 102], …], "finish": "brick"}, …}."""
+    """Build-ups by name: {"exterior": {"layers": [["Brick", 102], …], "finish": "brick"}, "roof": "Tiles on battens, …"}."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
@@ -527,24 +547,30 @@ def _constructions(raw, read: _Read) -> dict:
     out = {}
     for name, spec in raw.items():
         with _in(repr(str(name))):
-            if isinstance(spec, list):
-                spec = {"layers": spec}
+            if isinstance(spec, (list, str)):
+                spec = {"layers": spec if isinstance(spec, list) else [spec]}
             _only(spec, _CONSTRUCTION, "a construction")
             layers = []
             for k, layer in enumerate(_items(spec, "layers", 15)):
                 if isinstance(layer, str):
                     layer = [layer, None]
                 if not isinstance(layer, list) or len(layer) != 2 or not isinstance(layer[0], str) or not layer[0].strip():
-                    raise RecipeError(f"layers[{k}] must be [\"its material\", its thickness]")
+                    raise RecipeError(f"layers[{k}] must be [\"its material\", its thickness], or only its description as text")
                 thick = read.value(layer[1], f"layers[{k}] thickness") if layer[1] is not None else 0.0
                 if not 0 <= thick < 2000:
                     raise RecipeError(f"layers[{k}]: {read.show(thick)} isn't a thickness a layer can have")
-                layers.append((" ".join(layer[0].split())[:60], thick))
-            total = sum(t for _, t in layers)
+                layers.append((" ".join(layer[0].split())[:160], thick))
+            total = sum(t for _, t in layers) if all(t for _, t in layers) else 0.0      # words alone don't add up
             if "thickness" in spec:
                 total = read.length(spec, "thickness", most=2000)
-            out[str(name).strip().lower()] = {"layers": layers, "finish": _words(spec, "finish"), "thickness": total}
+            out[_part_called(name)] = {"layers": layers, "finish": _words(spec, "finish"), "thickness": total}
     return out
+
+
+def outer_finish(b: Building, part: str) -> str:
+    """What the walls or the roof are covered with: their "finish", else the first thing in their build-up."""
+    spec = b.constructions.get(part) or {"finish": "", "layers": []}
+    return spec["finish"] or (spec["layers"][0][0].split(",")[0] if spec["layers"] else "")
 
 
 def _read_levels(b: Building, raw: list, read: _Read) -> None:
@@ -560,8 +586,14 @@ def _read_levels(b: Building, raw: list, read: _Read) -> None:
             if "same_as" in spec:
                 like = specs[b.levels.index(_earlier(b, spec["same_as"]))]
                 spec = {**{key: v for key, v in like.items() if key not in ("name", "stairs", "electrical")}, **spec}
-            level = Level(name=name, index=k, height=read.length(spec, "height", read.usual("height"), least=1500, most=30000),
-                          slab=read.length(spec, "slab", read.usual("ground_slab" if k == 0 else "slab"), least=20, most=2000))
+            under_roof = _choice(spec, "ceiling", ("flat", "open"), "open" if "knee_wall" in spec else "flat") == "open"
+            if "knee_wall" in spec and not under_roof:
+                raise RecipeError("\"knee_wall\" is for a ceiling that follows the roof: give \"ceiling\": \"open\" with it, or \"height\" instead")
+            made_up = (b.constructions.get("floor") or {}).get("thickness") if k else None
+            level = Level(name=name, index=k, open=under_roof,
+                          height=read.length(spec, "knee_wall" if "knee_wall" in spec else "height", read.usual("height"),
+                                             least=300 if under_roof else 1500, most=30000),
+                          slab=read.length(spec, "slab", made_up or read.usual("ground_slab" if k == 0 else "slab"), least=20, most=2000))
             if spec.get("storey") is not None:
                 level.storey = read.length(spec, "storey", least=1500, most=30000)
             spec = {**spec, "openings": list(_items(spec, "openings", MAX_OPENINGS))}
@@ -603,7 +635,7 @@ def _read_walls(b: Building, level: Level, spec: dict, read: _Read) -> None:
             closed = _yes(w, "closed", ring or (kind == "exterior" and len(points) >= 3))
             if len(points) < (3 if closed else 2):
                 raise RecipeError("its points are all the same" if len(points) < 2 else "a closed wall needs at least three corners")
-            build = _words(w, "construction", kind).lower()
+            build = _part_called(_words(w, "construction", kind))
             if build not in b.constructions and "construction" in w:
                 raise RecipeError(f"there is no construction {w['construction']!r}; \"constructions\" has "
                                   + (", ".join(b.constructions) or "none"))
@@ -703,6 +735,19 @@ def _at(p, read_or_units) -> str:
     return f"[{p[0] / k:.5g}, {p[1] / k:.5g}]"
 
 
+_FRAMED = re.compile(r"STUD|FRAM|LUMBER|\b2\s*X\s*\d|\bLOGS?\b|\bCLT\b|\bSIPS?\b|\bOSB\b|PLYWOOD|SHEATH|GLULAM")
+_MASONRY = re.compile(r"BRICK|BLOCK|STONE|CONCRETE|\bCMU\b|\bICF\b|MASONRY")
+
+
+def _framed(b: Building) -> bool:
+    """Whether the outside walls are timber: by what their layers are called, else thin walls in feet and inches."""
+    build = b.constructions.get("exterior") or {"layers": []}
+    layers = " ".join(name for name, _ in build["layers"]).upper()
+    if layers:
+        return bool(_FRAMED.search(layers)) or bool(re.search(r"TIMBER|WOOD", layers)) and not _MASONRY.search(layers)
+    return b.imperial and max(w.thickness for w in b.levels[0].walls_of("exterior")) < 250
+
+
 def _read_foundation(b: Building, raw, read: _Read) -> None:
     raw = _only({} if raw is None else {"type": raw} if isinstance(raw, str) else raw, _FOUNDATION, "a foundation")
     cellar = bool(re.search(r"BASEMENT|CELLAR|LOWER GROUND", b.levels[0].name, re.I)) and len(b.levels) > 1
@@ -713,16 +758,29 @@ def _read_foundation(b: Building, raw, read: _Read) -> None:
     raised = kind in ("crawl", "pier")
     below = b.levels[0]
     if raised and "slab" not in b.made["specs"][0]:
-        below.slab = read.usual("slab")
+        below.slab = (b.constructions.get("ground_floor") or {}).get("thickness") or read.usual("slab")
+    clear = read.usual("timber_above") if kind in ("strip", "slab") and _framed(b) else 0.0
+    usual = read.usual("crawl_above") if raised else clear or read.usual("above_ground")
     b.foundation = Foundation(
         kind=kind,
-        above_ground=read.length(raw, "above_ground", read.usual("crawl_above" if raised else "above_ground"), least=0, most=5000),
+        above_ground=read.length(raw, "above_ground", usual, least=0, most=5000),
         depth=read.length(raw, "depth", read.usual("slab_below" if kind == "slab" else "below"), least=50, most=10000),
         width=read.length(raw, "width", read.usual("pier" if kind == "pier" else "footing"), least=100, most=5000),
         thickness=read.length(raw, "thickness", read.usual("footing_depth"), least=50, most=3000),
         wall=read.length(raw, "wall", max(w.thickness for w in below.walls_of("exterior")), least=50, most=2000),
         spacing=read.length(raw, "spacing", read.usual("pier_spacing"), least=500, most=20000),
-        note=_words(raw, "note"))
+        note=_words(raw, "note"), clear=clear)
+    if clear and b.foundation.above_ground < clear - 1:
+        b.warnings.append(f"The ground floor is only {read.show(b.foundation.above_ground)} above the ground outside, too low for timber walls: they are drawn "
+                          f"on a curb {read.show(clear - b.foundation.above_ground)} high. With \"above_ground\" {read.show(clear)} or more they stand on the slab.")
+
+
+def wall_foot(b: Building, level: Level) -> float:
+    """Where a level's outside walls start. Timber stands on the slab, or on a curb that keeps it clear
+    of the ground; masonry goes on down to the wall of the foundation."""
+    if level.index or not b.foundation.clear:
+        return level.elevation - level.slab
+    return max(level.elevation, b.ground + b.foundation.clear)
 
 
 def _stack(b: Building) -> None:
@@ -798,9 +856,6 @@ def _read_openings(b: Building, level: Level, spec: dict, read: _Read) -> None:
             if middle - width / 2 < -1.0 or middle + width / 2 > length + 1.0:
                 raise RecipeError(f"it is {read.show(width)} wide and {read.show(max(min(middle, length - middle), 0.0))} from the end of its "
                                   f"wall, which is {read.show(length)} long: move it along or make it narrower (\"at\" is its middle)")
-            if sill + height > level.top - level.elevation + 1.0:
-                raise RecipeError(f"its top is {read.show(sill + height)} above the floor, higher than the wall "
-                                  f"({read.show(level.top - level.elevation)})")
             style = _choice(raw, "style", WINDOW_STYLES if kind == "window" else DOOR_STYLES,
                             "casement" if kind == "window" else "glazed" if kind == "sliding_door" else "panel" if wall.kind == "exterior" else "flush")
             usual_panes = max(1, min(8, round(width / (750 if kind == "window" else 1000)))) if style != "hung" else 1
@@ -812,6 +867,52 @@ def _read_openings(b: Building, level: Level, spec: dict, read: _Read) -> None:
                     raise RecipeError(f"it overlaps the {other.kind.replace('_', ' ')} at {_at(other.middle, read)} in the same wall")
             o.hinge, o.swing = str(raw.get("hinge", "")), str(raw.get("swing", ""))      # settled once there are rooms
             level.openings.append(o)
+            if o.head > level.top - level.elevation + 1.0:       # in a gable it may: that is known once there is a roof
+                b.made.setdefault("high", []).append((f"Level {level.name!r}, opening {k}{tag}", o))
+
+
+def _high_openings(b: Building) -> None:
+    """Openings higher than the walls are in a gable, or in a partition that goes up to an open roof,
+    or they can't be."""
+    for where, o in b.made.pop("high", []):
+        level = o.level
+        rises = o.wall.kind == "exterior" or any(r.level is level and r.vaulted for r in b.roofs)
+        above = b.levels[level.index + 1].footprint if level.index + 1 < len(b.levels) else None
+        ends = [o.at(s, across) for s in (0, o.width) for across in (0.0, 1.0)]
+        covered = above is not None and any(inside(o.at(s), [lp for loops in loops_of(above) for lp in loops]) for s in (0, o.width))
+        roofs = [] if covered else [_roof_height(b, level, p) for p in ends]
+        if rises and roofs and None not in roofs and min(roofs) > o.head - 1:
+            continue
+        with _in(where):
+            high = None if not roofs or None in roofs else max(min(roofs), level.top - level.elevation)
+            raise RecipeError(f"its top is {show(o.head, b.units)} above the floor, higher than the wall ({show(level.top - level.elevation, b.units)})"
+                              + (f"; the roof is {show(high, b.units)} up at the lower of its jambs: lower it, or move it to the middle of a gable"
+                                 if high and high > level.top - level.elevation + 1 and rises else ""))
+
+
+def _roof_height(b: Building, level: Level, p) -> float | None:
+    """How far the underside of the roof over a level is above its floor at a point; None where there is no roof."""
+    heights = []
+    for r in b.roofs:
+        if r.level is level and r.kind != "flat":
+            for loops, n in _undersides(r):
+                if inside(p, [[(q[0], q[1]) for q in lp] for lp in loops]):
+                    q = loops[0][0]
+                    heights.append(q[2] - ((p[0] - q[0]) * n[0] + (p[1] - q[1]) * n[1]) / n[2] - level.elevation)
+    return max(heights, default=None)
+
+
+def _undersides(r: Roof) -> list:
+    """The slopes of the space under a roof."""
+    if r.slopes is None:
+        r.slopes = [(loops, n) for loops, n in faces_of(r.under) if n[2] > 0.05]
+    return r.slopes
+
+
+def headroom(b: Building, level: Level, p) -> float:
+    """From the floor to the ceiling at a point: the flat one, or an open roof's underside."""
+    high = _roof_height(b, level, p) if any(r.level is level and r.vaulted for r in b.roofs) else None
+    return high if high is not None else level.height
 
 
 def _wall_at(level: Level, spot, read: _Read) -> tuple[Wall, int, float]:
@@ -1021,27 +1122,40 @@ def _lay_stair(s: Stair, read: _Read, width_given: bool) -> None:
     s.path = [place(x, y) for x, y in path]
 
 
-def _read_fixtures(b: Building, level: Level, raw, read: _Read) -> list[dict] | None:
-    """Lights, switches and sockets as given; None leaves them to be placed by rule."""
+def _read_fixtures(b: Building, level: Level, raw, read: _Read) -> tuple[bool, list[dict]]:
+    """Lights, switches and sockets: whether they are placed by rule, and those given. A list is all
+    there is, unless it has "auto" in it: then its items add to what is placed by rule, or change it."""
     if raw is None or raw == "auto":
-        return None
+        return True, []
     if not isinstance(raw, list):
-        raise RecipeError("\"electrical\" must be a list of fixtures; leave it out to have them placed")
-    out = []
+        raise RecipeError("\"electrical\" must be a list of fixtures; leave it out to have them placed, or put \"auto\" first in the list "
+                          "to change some of those placed")
+    if len(raw) > 400:
+        raise RecipeError("\"electrical\" can have at most 400 fixtures")
+    auto, out = "auto" in raw, []
     for k, f in enumerate(raw, start=1):
+        if f == "auto":
+            continue
         with _in(f"fixture {k}"):
             _only(f, _FIXTURE, "a fixture")
-            item: dict = {"type": _choice(f, "type", FIXTURES, "light")}
+            word = re.sub(r"[\s-]+", "_", str(f.get("type", "light")).strip().lower())
+            item: dict = {"type": _choice({"type": _FIXTURE_WORDS.get(word, word)}, "type", FIXTURES, "light"), "remove": _yes(f, "remove", False)}
+            if not auto and ("from" in f or item["remove"]):
+                raise RecipeError("\"from\" and \"remove\" change what is placed by rule: put \"auto\" first in the list to have that")
+            if "from" in f:
+                item["from"] = read.point(f["from"], "from")
             if "at" in f:
                 item["at"] = read.point(f["at"], "at")
+            elif "from" in f or item["remove"] and "room" not in f:
+                raise RecipeError("give \"at\": where it goes" + (", or with \"remove\" which one, by a point near it" if item["remove"] else ""))
             else:
                 name = _words(f, "room").upper()
                 item["room"] = next((r for r in level.rooms if r.name == name), None)
                 if item["room"] is None:
                     raise RecipeError(f"give \"at\", or a \"room\" of this level ({', '.join(r.name for r in level.rooms) or 'it has none'})")
-                item["count"] = _whole(f, "count", 1, 1, 40)
+                item["count"] = 0 if item["remove"] else _whole(f, "count", 1, 0, 40)
             out.append(item)
-    return out
+    return auto, out
 
 
 def _read_porch(b: Building, raw, read: _Read) -> Porch:
@@ -1050,8 +1164,34 @@ def _read_porch(b: Building, raw, read: _Read) -> Porch:
     roof = _yes(raw, "roof", False)
     steps = _way(raw["steps"], "steps") if raw.get("steps") is not None else None
     height = read.length(raw, "height", min(read.usual("porch_height"), level.top - level.elevation - 100), least=1500, most=20000)
-    return Porch(_words(raw, "name", "Porch" if roof else "Deck", 30).upper(), read.point(raw.get("corner"), "corner"),
-                 read.pair(raw, "size"), level, roof, height, steps, 20.0)
+    pitch = _pitch(raw.get("pitch"), _slope(2) if b.imperial else 8.0)
+    main = outer_finish(b, "roof")
+    finish = _words(raw, "finish", main if main and not _too_flat(main, pitch) else "sheet metal" if main else "")
+    if not roof and ("pitch" in raw or "finish" in raw):
+        raise RecipeError("\"pitch\" and \"finish\" are of its roof: give \"roof\": true too")
+    porch = Porch(_words(raw, "name", "Porch" if roof else "Deck", 30).upper(), read.point(raw.get("corner"), "corner"),
+                  read.pair(raw, "size"), level, roof, height, steps, 20.0, pitch, finish)
+    under = under_eaves(b, porch)
+    if roof and "height" not in raw and under is not None and under >= 2000:
+        porch.height = min(height, under)
+    return porch
+
+
+def under_eaves(b: Building, p: Porch) -> float | None:
+    """How high the roof of a porch can start and still pass below the eaves it stands under; None if
+    there are none on that side."""
+    falls, found = porch_falls(b, p), None
+    deep = p.size[1] if falls in ("up", "down") else p.size[0]
+    for r in b.roofs:
+        ends = r.kind == "gable" and r.ridge != ("x" if falls in ("up", "down") else "y") or r.kind == "shed" and r.falls != falls
+        if r.level is not p.level or ends:
+            continue
+        over = r.overhang if r.kind != "flat" else 0.0
+        eaves = r.level.top - p.level.elevation - over * math.tan(math.radians(r.pitch))
+        fits = eaves - PORCH_ROOF - (deep + b.usual("porch_over") - over) * math.tan(math.radians(p.pitch))
+        step = 50.8 if b.imperial else 50.0
+        found = min(found if found is not None else 1e9, step * math.floor(fits / step))
+    return found
 
 
 def _read_site(raw, read: _Read) -> dict | None:
@@ -1198,7 +1338,7 @@ def _swing(o: Opening, level: Level, sides: list) -> str:
             x, y = _WAYS[_WAY_NAMES.get(low, low)]
             off = -o.along[1] * x + o.along[0] * y
             if abs(off) < 0.3:
-                raise RecipeError(f"its \"swing\" is along the wall: a door here opens "
+                raise RecipeError("its \"swing\" is along the wall: a door here opens "
                                   + ("\"left\" or \"right\"" if abs(o.along[1]) > 0.7 else "\"up\" or \"down\""))
             return "left" if off > 0 else "right"
         else:
@@ -1270,38 +1410,50 @@ def _read_roofs(b: Building, raw, read: _Read) -> None:
     if isinstance(raw, str):
         specs = [{"type": raw}]
     bare = {level.index: _uncovered(b, level) for level in b.levels if not level.below_ground}
-    given = []
-    for k, spec in enumerate(specs, start=1):
+    given: dict[int, tuple[Level, dict, list[Roof]]] = {}
+    # Those with an outline first, wherever they come in the list: the others cover what is left.
+    for k, spec in sorted(enumerate(specs, start=1), key=lambda item: not (isinstance(item[1], dict) and "outline" in item[1])):
         with _in(f"Roof {k}" if len(specs) > 1 else "Roof"):
             _only(spec, _ROOF, "a roof")
+            outline = None
+            if "outline" in spec:
+                outline = read.points(spec["outline"], "outline", 3)
+                outline = outline if loop_area(outline) > 0 else outline[::-1]
+                if loop_area(outline) < 1e5 or _crosses_itself(outline):
+                    raise RecipeError("\"outline\" must list the corners of what it covers in order, going round")
             try:
-                level = b.level(spec["over"]) if "over" in spec else b.levels[-1]
+                level = b.level(spec["over"]) if "over" in spec else _level_under(b, outline) if outline else b.levels[-1]
             except RecipeError as exc:
                 raise RecipeError(f"\"over\" names a level, and {exc}. For a roof over part of a level give its \"outline\"") from None
-            if "outline" in spec:
-                outlines = [read.points(spec["outline"], "outline", 3)]
-                outlines = [o if loop_area(o) > 0 else o[::-1] for o in outlines]
-                # What it leaves open is for the other roofs.
-                bare[level.index] = [loops[0] for left in bare.get(level.index) or [] for loops in loops_of(without(flat(left), [flat(outlines[0])]))
+            if outline:
+                outlines = [outline]
+                bare[level.index] = [loops[0] for left in bare.get(level.index) or [] for loops in loops_of(without(flat(left), [flat(outline)]))
                                      if abs(loop_area(loops[0])) > 1e6 and _widest(loops[0]) > 400]
             else:
                 outlines = bare.get(level.index) or []
                 if not outlines:
                     raise RecipeError(f"{level.name} is covered by the level above, or by another roof: there is nothing to put it on")
                 bare[level.index] = []
-            for outline in outlines:
-                b.roofs.append(_one_roof(b, level, outline, spec, read))
-            given.append((level, spec))
+            given[k] = (level, spec, [_one_roof(b, level, outline, spec, read) for outline in outlines])
+    b.roofs = [roof for k in sorted(given) for roof in given[k][2]]
     for level in b.levels:
         # Parts of a lower floor with nothing above, such as a garage: the same kind of roof.
         for outline in bare.get(level.index) or []:
             with _in(f"Roof over part of {level.name}"):
-                like = {key: v for key, v in (given[0][1] if given else {}).items() if key not in ("ridge", "falls", "outline", "over", "vaulted")}
+                like = given[min(given)][1] if given else {}
+                like = {key: v for key, v in like.items() if key not in ("ridge", "falls", "outline", "over", "vaulted", "trusses")}
                 b.roofs.append(_one_roof(b, level, outline, like, read))
     for roof in b.roofs:
         with _in(f"Roof over {roof.level.name}"):
             _shape_roof(b, roof)
     _part_roofs(b.roofs)
+
+
+def _level_under(b: Building, outline: list) -> Level:
+    """The level a roof given only by its outline stands on: the highest with its walls under most of it."""
+    stories = [level for level in b.levels if not level.below_ground]
+    under = {level.index: area_of(shared(flat(outline), level.footprint)) / loop_area(outline) for level in stories}
+    return next((level for level in reversed(stories) if under[level.index] > 0.5), max(stories, key=lambda level: (under[level.index], level.index)))
 
 
 def _part_roofs(roofs: list[Roof]) -> None:
@@ -1348,19 +1500,10 @@ def _widest(loop: list) -> float:
 
 def _one_roof(b: Building, level: Level, outline: list, spec: dict, read: _Read) -> Roof:
     kind = _choice(spec, "type", ROOFS, "gable")
-    steep = spec.get("pitch")
-    if steep is None:
-        pitch = {"gable": 35.0, "hip": 30.0, "shed": 10.0, "flat": 1.0}[kind]
-        if b.imperial:
-            pitch = {"gable": _slope(6), "hip": _slope(6), "shed": _slope(2), "flat": _slope(0.25)}[kind]
-    elif isinstance(steep, str) and re.fullmatch(r"\s*\d+(\.\d+)?\s*(:|/|in)\s*12\s*", steep):
-        pitch = _slope(float(re.match(r"\s*(\d+(?:\.\d+)?)", steep).group(1)))
-    elif isinstance(steep, (int, float)) and not isinstance(steep, bool):
-        pitch = float(steep)
-    else:
-        raise RecipeError("\"pitch\" must be degrees, such as 35, or rise in 12, such as \"6:12\"")
-    if not 0.5 <= pitch <= 70:
-        raise RecipeError(f"a \"pitch\" of {pitch:g} degrees can't be built: use 0.5 to 70")
+    usual = {"gable": 35.0, "hip": 30.0, "shed": 10.0, "flat": 1.0}
+    if b.imperial:
+        usual = {"gable": _slope(6), "hip": _slope(6), "shed": _slope(2), "flat": _slope(0.25)}
+    pitch = _pitch(spec.get("pitch"), usual[kind])
     over = read.length(spec, "overhang", 0.0 if kind == "flat" else read.usual("overhang"), least=0, most=5000)
     ridge = spec.get("ridge")
     if ridge is not None:
@@ -1369,9 +1512,34 @@ def _one_roof(b: Building, level: Level, outline: list, spec: dict, read: _Read)
             raise RecipeError("\"ridge\" must be \"x\" (it runs across the plan) or \"y\" (up the plan)")
     falls = _way(spec["falls"], "falls") if spec.get("falls") is not None else None
     build = b.constructions.get("roof") or {}
+    vaulted = _yes(spec, "vaulted", level.open) and kind != "flat"
+    trusses = _yes(spec, "trusses", False)
+    if trusses and (vaulted or kind != "gable"):
+        raise RecipeError("\"trusses\" hold up a gable roof" + (" over a flat ceiling: leave them out, or the open ceiling" if vaulted else ", not a " + kind + " one"))
     return Roof(kind, level, pitch, over, read.length(spec, "thickness", build.get("thickness") or read.usual("roof"), least=30, most=2000),
                 ridge, falls, read.length(spec, "parapet", read.usual("parapet") if kind == "flat" and not over else 0.0, least=0, most=5000),
-                _yes(spec, "vaulted", False), outline, finish=build.get("finish", ""))
+                vaulted, outline, finish=_words(spec, "finish", outer_finish(b, "roof")), trusses=trusses)
+
+
+def _pitch(steep, usual: float) -> float:
+    """A slope in degrees: given so, or as rise in 12."""
+    if steep is None:
+        return usual
+    if isinstance(steep, str) and re.fullmatch(r"\s*\d+(\.\d+)?\s*(:|/|in)\s*12\s*", steep):
+        pitch = _slope(float(re.match(r"\s*(\d+(?:\.\d+)?)", steep).group(1)))
+    elif isinstance(steep, (int, float)) and not isinstance(steep, bool):
+        pitch = float(steep)
+    else:
+        raise RecipeError("\"pitch\" must be degrees, such as 35, or rise in 12, such as \"6:12\"")
+    if not 0.5 <= pitch <= 70:
+        raise RecipeError(f"a \"pitch\" of {pitch:g} degrees can't be built: use 0.5 to 70")
+    return pitch
+
+
+def _too_flat(finish: str, pitch: float) -> float | None:
+    """The least slope a roof covering keeps the rain out at, if this is less."""
+    least = next((deg for pattern, deg in ((r"THATCH", 45), (r"TILE|SLATE", 15), (r"SHINGLE|SHAKE", 9.4)) if re.search(pattern, finish, re.I)), 0.0)
+    return least if pitch < least else None
 
 
 def _slope(rise: float) -> float:
@@ -1406,9 +1574,29 @@ def _shape_roof(b: Building, r: Roof) -> None:
         lift = r.thickness / math.cos(math.radians(r.pitch))
         r.shape = _boolean("cut", _translate(r.under, (0, 0, lift)), [r.under])
     if high is not None:
-        r.shape = _boolean("cut", r.shape, [high])
+        ends = _past_the_wall(r, above.footprint)
+        r.shape = _boolean("cut", r.shape, [high] + ([prism(united(ends), plate - 5000, plate + 60000)] if ends else []))
     if not faces_of(r.shape):
         raise RecipeError("nothing is left of it outside the walls of the level above: check its \"outline\" and \"over\"")
+
+
+def _past_the_wall(r: Roof, above) -> list:
+    """Where the eaves at the ends of a roof against a higher wall would run on along the wall's side:
+    the roof stops in line with the wall it leans on."""
+    out, over = [], r.overhang + 1
+    walls = [edge for loops in loops_of(above) for lp in loops for edge in zip(lp, lp[1:] + lp[:1])]
+    for a, c in zip(r.outline, r.outline[1:] + r.outline[:1]):
+        (ux, uy), length = _unit(a, c), math.dist(a, c)
+        for p, q in walls:
+            (s0, t0), (s1, t1) = ((-uy * (v[0] - a[0]) + ux * (v[1] - a[1]), ux * (v[0] - a[0]) + uy * (v[1] - a[1])) for v in (p, q))
+            lo, hi = max(min(t0, t1), 0.0), min(max(t0, t1), length)
+            if max(abs(s0), abs(s1)) > 5 or hi - lo < 50 or t1 > t0:   # the wall's side runs the other way
+                continue
+            for end, way in ((lo, -1), (hi, 1)):
+                if over > 1 and abs(end - (0.0 if way < 0 else length)) < 5:
+                    out.append(flat([(a[0] + ux * t + uy * d, a[1] + uy * t - ux * d) for t, d in
+                                          ((end, 0.0), (end + way * over, 0.0), (end + way * over, over), (end, over))]))
+    return out
 
 
 def _squared(outline: list) -> tuple[float, list]:
@@ -1685,8 +1873,7 @@ def _solids(b: Building) -> dict[str, list]:
     outer, inner, caps = [], [], []
     for level in b.levels:
         above = b.levels[level.index + 1] if level.index + 1 < len(b.levels) else None
-        foot = level.elevation - level.slab
-        body = [prism(level.outer, foot, level.top)]
+        body = [prism(level.outer, wall_foot(b, level), level.top)]
         rooms = [prism(level.inner, level.elevation, level.top)] if level.inner is not None else []
         for r in (r for r in b.roofs if r.level is level):
             part = flat(r.outline)
@@ -1716,6 +1903,8 @@ def _solids(b: Building) -> dict[str, list]:
         wells = [flat(_corners((*s.corner, s.corner[0] + s.size[0], s.corner[1] + s.size[1])))
                  for s in (b.levels[level.index - 1].stairs if level.index else [])]
         plate = without(level.footprint, [level.outer] + wells)
+        if level.index == 0 and b.foundation.clear:              # the wall of the foundation comes up beside it
+            plate = without(plate, _rings(b))
         raised = level.index == 0 and b.foundation.kind in ("crawl", "pier")
         if level.index or raised or b.foundation.kind != "slab":
             floors.append(prism(plate, level.elevation - level.slab, level.elevation))
@@ -1732,10 +1921,12 @@ def _solids(b: Building) -> dict[str, list]:
             "foundation": _foundation_solids(b, ground), "porches": _porch_solids(b, ground)}
 
 
-def _past(o: Opening, end: int, side: int) -> tuple[float, float]:
-    """A corner of the hole for an opening, a little outside the wall's face so it goes right through."""
+def _past(o: Opening, end: int, side: int, thick: float = 0.0) -> tuple[float, float]:
+    """A corner of the hole for an opening, a little outside the wall's face so it goes right through
+    (or through one ``thick`` in its place, below)."""
     x, y = o.at(o.width * end, 0.0 if side == 1 else 1.0)
-    return x - o.along[1] * 5 * side, y + o.along[0] * 5 * side
+    out = 5 + max(thick - o.wall.thickness, 0.0)
+    return x - o.along[1] * out * side, y + o.along[0] * out * side
 
 
 def _coping(loops: list) -> tuple[list, list]:
@@ -1779,7 +1970,7 @@ def footings(b: Building) -> list[tuple[list, float]]:
             h = f.width / 2
             out.append(([[(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h)]], under))
         return out
-    runs = [(w, f.width) for w in level.walls_of("exterior")] + [(w, f.width * 0.75) for w in level.walls_of("interior") if w.bearing]
+    runs = [(w, f.width) for w in level.walls_of("exterior")] + [(w, inner_footing(b)) for w in level.walls_of("interior") if w.bearing]
     strips = []
     for w, width in runs:
         extra = max(width - w.thickness, 0.0) / 2
@@ -1792,6 +1983,12 @@ def footings(b: Building) -> list[tuple[list, float]]:
         else:
             strips.append(flat(a + c[::-1]))
     return [(loops, under) for loops in loops_of(united(strips))]
+
+
+def inner_footing(b: Building) -> float:
+    """The width of a footing under an inside wall: three quarters of the others', up to the next size one is made."""
+    step = 50.8 if b.imperial else 50.0
+    return min(math.ceil(b.foundation.width * 0.75 / step - 1e-6) * step, b.foundation.width)
 
 
 def pier_spots(b: Building) -> list[tuple[float, float]]:
@@ -1819,18 +2016,39 @@ def _foundation_solids(b: Building, ground: float) -> list:
     base = level.elevation - level.slab                          # the underside of the ground floor
     out = [prism(flat(loops[0], loops[1:]), z, z + f.thickness) for loops, z in footings(b)]
     under = ground - f.depth + f.thickness
+    for pad in (_corners((x - h, y - h, x + h, y + h)) for p in b.porches for x, y in porch_pads(b, p) for h in [b.usual("porch_pad") / 2]):
+        out += [prism(flat(pad), under - f.thickness, under), prism(flat([((x + 2 * q) / 3, (y + 2 * r) / 3) for x, y in pad for q, r in [_centre(pad)]]), under, ground)]
     if f.kind == "pier":
         h = pier_half(b)
         out += [prism(flat([(x - h, y - h), (x + h, y - h), (x + h, y + h), (x - h, y + h)]), under, base) for x, y in pier_spots(b)]
     elif f.kind == "slab":                                       # floor and thickened edge in one pour
-        out = [united([prism(without(level.footprint, [level.outer]), base, level.elevation),
-                       *[prism(flat(loops[0], loops[1:]), ground - f.depth, base) for loops, _ in footings(b)]])]
+        floor = level.footprint if f.clear else without(level.footprint, [level.outer])
+        out = out[len(footings(b)):] + [united([prism(floor, base, level.elevation), *[prism(flat(loops[0], loops[1:]), ground - f.depth, base) for loops, _ in footings(b)]])]
+        if wall_foot(b, level) > level.elevation + 1:
+            out.append(_below_doors(b, prism(level.outer, level.elevation, wall_foot(b, level))))
     elif f.kind != "basement":
-        rings = [flat(*_foundation_wall(w, f.wall)) for w in level.walls_of("exterior")]
-        rings += [flat(*w.outline()) for w in level.walls_of("interior") if w.bearing]
-        if under < base - 1:
-            out.append(prism(united(rings), under, base))
+        rings = _rings(b) + [flat(*w.outline()) for w in level.walls_of("interior") if w.bearing]
+        stem = [prism(united(rings), under, base)] if under < base - 1 else []
+        if f.clear:
+            stem.append(_below_doors(b, prism(united(_rings(b)), base, wall_foot(b, level))))
+        if stem:
+            out.append(united(stem))
     return out
+
+
+def _rings(b: Building) -> list:
+    """The walls of the foundation under the outside walls, in plan."""
+    return [flat(*_foundation_wall(w, b.foundation.wall)) for w in b.levels[0].walls_of("exterior")]
+
+
+def _below_doors(b: Building, curb):
+    """A curb without the parts a door stands in: there it is level with the floor, so that you can walk in."""
+    from .build import _boolean
+
+    level = b.levels[0]
+    ways = [o for o in level.openings if o.wall.kind == "exterior" and level.elevation + o.sill < wall_foot(b, level)]
+    holes = [prism(flat([_past(o, s, side, b.foundation.wall) for s, side in ((0, 1), (0, -1), (1, -1), (1, 1))]), level.elevation + o.sill, level.elevation + 5000) for o in ways]
+    return _boolean("cut", curb, holes) if holes else curb
 
 
 def _foundation_wall(w: Wall, thick: float) -> tuple[list, list]:
@@ -1839,8 +2057,11 @@ def _foundation_wall(w: Wall, thick: float) -> tuple[list, list]:
     return same.outline()
 
 
+PORCH_ROOF = 150.0                                              # how thick the roof of a porch is
+
+
 def _porch_solids(b: Building, ground: float) -> list:
-    from .build import _boolean, _translate
+    from .build import _boolean
 
     out = []
     for p in b.porches:
@@ -1861,7 +2082,7 @@ def _porch_solids(b: Building, ground: float) -> list:
         for x, y in porch_posts(b, p):
             out.append(prism(flat(_corners((x - 60, y - 60, x + 60, y + 60))), top, p.level.elevation + p.height))
         falls = porch_falls(b, p)
-        steep, over, thick = math.tan(math.radians(8)), 150.0, 150.0
+        steep, over, thick = math.tan(math.radians(p.pitch)), b.usual("porch_over"), PORCH_ROOF
         a0, b0, a1, b1 = x0 - over, y0 - over, x1 + over, y1 + over
         eaves = p.level.elevation + p.height
         if falls in ("up", "down"):
@@ -1878,7 +2099,7 @@ def _porch_solids(b: Building, ground: float) -> list:
 
 def deck_posts(b: Building, p: Porch) -> list[tuple[float, float]]:
     """The posts of a timber deck; a porch by any other name on solid foundations is solid itself."""
-    climb = p.level.elevation - p.drop - b.ground
+    climb = porch_climb(b, p)
     if climb < 300 or p.level is b.ground_floor and b.foundation.kind != "pier" and not re.search(r"DECK|BALCONY|VERANDA", p.name):
         return []
     x0, y0 = p.corner
@@ -1910,10 +2131,20 @@ def porch_posts(b: Building, p: Porch) -> list[tuple[float, float]]:
     return [(x, y) for y in _spread(y0 + inset, y1 - inset, 3000)]
 
 
+def porch_pads(b: Building, p: Porch) -> list[tuple[float, float]]:
+    """Where the posts of a porch's roof need a footing of their own: not on a deck, whose posts have theirs."""
+    return porch_posts(b, p) if p.roof and p.level is b.ground_floor and not deck_posts(b, p) else []
+
+
+def porch_climb(b: Building, p: Porch) -> float:
+    """How far a porch on the ground floor is above the ground."""
+    return p.level.elevation - p.drop - b.ground
+
+
 def porch_steps(b: Building, p: Porch) -> list[tuple[list, float, float]]:
     """Steps from the ground to a porch, in the middle of one side: (outline, bottom, top)."""
     top = p.level.elevation - p.drop
-    climb = top - b.ground
+    climb = porch_climb(b, p)
     if p.steps is None or p.level is not b.ground_floor or climb < 50:
         return []
     n = max(1, math.ceil(climb / 180 - 1e-6))
@@ -2042,7 +2273,8 @@ def _checks(b: Building) -> list[str]:
             for lv, walls in ((level, level.inner), (above, above.inner)):
                 if walls is not None and area_of(shared(spot, walls)) > 3e4:
                     say(lv, f"a wall stands in the stair at {_at(s.corner, u)}.")
-        out += _furniture_checks(b, level)
+        out += _low_ceilings(b, level) + _stair_doors(b, level) + _furniture_checks(b, level)
+    out += _roof_checks(b) + _porch_checks(b)
     if not any(level.stairs for level in b.levels[:-1]) and len(b.levels) > 1:
         out.append("There is no stair between the levels.")
     out += _support(b)
@@ -2054,6 +2286,114 @@ def _checks(b: Building) -> list[str]:
                 say(b.ground_floor, f"door {o.mark} is {show(b.foundation.above_ground, u)} above the ground outside: give it a porch with steps.")
     if not any(o.out and o.kind in DOORS for o in b.ground_floor.openings):
         out.append(f"{b.ground_floor.name}: there is no door to the outside.")
+    return out
+
+
+def _low_ceilings(b: Building, level: Level) -> list[str]:
+    """Rooms people can't stand up in; stores are let off."""
+    out, least = [], b.usual("headroom")
+    for room in level.rooms:
+        if not room.region or re.search(r"STOR|CLOSET|CUPBOARD|LINEN|PANTRY|CRAWL|VOID|EAVES", room.name):
+            continue
+        x0, y0, x1, y1 = _bounds2(room.region[0])
+        spots = [(x0 + (x1 - x0) * (i + .5) / 12, y0 + (y1 - y0) * (j + .5) / 12) for i in range(12) for j in range(12)]
+        high = [headroom(b, level, p) for p in spots if inside(p, room.region)] or [level.height]
+        if max(high) < least - 1:
+            out.append(f"{level.name}: {room.name} is at most {show(max(high), b.units)} high: a room needs {show(least, b.units)}.")
+        elif sum(h >= least - 1 for h in high) < len(high) / 2:
+            out.append(f"{level.name}: less than half of {room.name} is {show(least, b.units)} high or more under the roof.")
+    return out
+
+
+def _roof_checks(b: Building) -> list[str]:
+    """Roofs that lie over one another, stand on nothing, or are too flat for what covers them; openings above a ceiling."""
+    out, u = [], b.units
+    most = 0.5e6                                                 # mm²; less is how a join was drawn
+    for k, r in enumerate(b.roofs):
+        past = [loops for loops in loops_of(without(flat(r.outline), [r.level.footprint])) if abs(loop_area(loops[0])) > most]
+        if past:
+            area = area_text(sum(abs(loop_area(lp[0])) for lp in past), b)
+            where = _at(_deep(past[0]), u)
+            if max(_widest(lp[0]) for lp in past) < 1000:
+                out.append(f"The {r.kind} roof's \"outline\" reaches {area} past the walls of {r.level.name}, round {where}: outline the walls, its \"overhang\" is added to that.")
+            else:
+                out.append(f"{area} of the {r.kind} roof at the height of {r.level.name} has no wall of {r.level.name} under it, round {where}: it floats. Give it \"over\" "
+                           "the level it stands on, and an \"outline\" inside that level's walls; over a porch, give the porch \"roof\": true.")
+        for other in b.roofs[:k]:
+            both = shared(flat(r.outline), flat(other.outline)) if other.level is r.level else None
+            if both is not None and area_of(both) > most:
+                out.append(f"Two roofs, {other.kind} and {r.kind}, cover the same {area_text(area_of(both), b)} of {r.level.name}, round "
+                           f"{_at(_deep(loops_of(both)[0]), u)}: give each an \"outline\" of its own part.")
+        if least := _too_flat(r.finish, r.pitch):
+            out.append(f"The roof over {r.level.name} is {r.pitch:.3g}°, too flat for {r.finish.lower()}, which needs {least:g}° or more: make it steeper, or give "
+                       "it another \"finish\", such as sheet metal.")
+    for level in b.levels:
+        if level.open and not any(r.level is level and r.vaulted for r in b.roofs):
+            out.append(f"{level.name}: its ceiling can't be \"open\": it has no sloping roof over it.")
+        for o in level.openings:
+            if o.head > level.top - level.elevation + 1 and not any(r.level is level and r.vaulted for r in b.roofs):
+                out.append(f"{level.name}: {_named(o)} at {_at(o.middle, u)} goes up past the flat ceiling at {show(level.height, u)}: give the level \"ceiling\": \"open\" for rooms "
+                           "that go up to the roof, or lower it.")
+    return out
+
+
+def _porch_checks(b: Building) -> list[str]:
+    out, u = [], b.units
+    for p in b.porches:
+        x0, y0 = p.corner
+        x1, y1 = x0 + p.size[0], y0 + p.size[1]
+        if p.steps and p.level is b.ground_floor:
+            if porch_climb(b, p) < 50:
+                out.append(f"{p.name} is level with the ground outside, so it needs no \"steps\".")
+            elif _WAYS[p.steps] == tuple(-v for v in _WAYS[porch_falls(b, p)]):
+                out.append(f"{p.name}: its \"steps\" go {p.steps}, into the building: they go down {porch_falls(b, p)} from it.")
+        if not p.roof:
+            continue
+        if least := _too_flat(p.finish, p.pitch):
+            out.append(f"The roof of {p.name} is {p.pitch:.3g}°, too flat for {p.finish.lower()}, which needs {least:g}° or more.")
+        deep = p.size[1] if porch_falls(b, p) in ("up", "down") else p.size[0]
+        top = p.level.elevation + p.height + (deep + b.usual("porch_over")) * math.tan(math.radians(p.pitch)) + PORCH_ROOF
+        under = under_eaves(b, p)
+        if under is not None and p.height > under + 1 and under >= 2000:
+            out.append(f"The roof of {p.name} runs into the eaves above it: with a \"height\" of {show(under, u)} or less it passes below them.")
+        for level in b.levels[p.level.index:]:
+            for o in level.openings:
+                x, y = o.middle
+                if o.kind == "window" and o.out and level.elevation + o.sill < top - 1 < level.elevation + o.head + 5000 and x0 - 400 < x < x1 + 400 and y0 - 400 < y < y1 + 400 \
+                        and level.elevation + o.head > top - deep * math.tan(math.radians(p.pitch)) and level is not p.level:
+                    out.append(f"{level.name}: the roof of {p.name} runs up in front of {_named(o)} at {_at(o.middle, u)}: make its \"pitch\" or \"height\" less.")
+    return out
+
+
+def _named(o: Opening) -> str:
+    return f"{o.kind.replace('_', ' ')} {o.mark}" if o.mark else "the opening"
+
+
+def doorways(level: Level) -> list[tuple[Opening, list]]:
+    """The floor on either side of each door that has to be free to walk through it."""
+    out = []
+    for o in level.openings:
+        for side, across in ((1, 0.0), (-1, 1.0)) if o.kind != "window" else ():
+            a, c = o.at(o.width * .1, across), o.at(o.width * .9, across)
+            n = (-o.along[1] * 400 * side, o.along[0] * 400 * side)
+            out.append((o, [a, c, (c[0] + n[0], c[1] + n[1]), (a[0] + n[0], a[1] + n[1])]))
+    return out
+
+
+def _stair_doors(b: Building, level: Level) -> list[str]:
+    """Doors that open on to a stair, or have one standing across them. You can pass under its high end."""
+    shapes = [(s, poly) for s in level.stairs for poly, z in s.treads if z < 1500]
+    shapes += [(s, _corners((*s.corner, s.corner[0] + s.size[0], s.corner[1] + s.size[1]))) for s in (b.levels[level.index - 1].stairs if level.index else [])]
+    out, told = [], set()
+    for zones, what in ((door_sweeps(level), "opens on to the stair"), (doorways(level), "has the stair across it")):
+        for o, zone in zones:
+            for s, poly in shapes:
+                # One at the foot or the head, in line with the flight, is how you reach it.
+                straight = any(math.dist(o.middle, p) < o.width / 2 + 500 and abs((p[0] - q[0]) * o.along[0] + (p[1] - q[1]) * o.along[1]) < 0.3 * math.dist(p, q)
+                               for p, q in ((s.path[0], s.path[1]), (s.path[-1], s.path[-2])))
+                if id(o) not in told and _overlapping(zone, poly) and not (straight and what.startswith("has")):
+                    told.add(id(o))
+                    out.append(f"{level.name}: {_named(o)} at {_at(o.middle, b.units)} {what}: move one of them.")
     return out
 
 
@@ -2080,22 +2420,32 @@ def door_sweeps(level: Level) -> list[tuple[Opening, list]]:
 def _furniture_checks(b: Building, level: Level) -> list[str]:
     out: list[str] = []
     placed: list[dict] = []
-    sweeps = door_sweeps(level)
+    sweeps, ways = door_sweeps(level), doorways(level)
+    wells = [_corners((*s.corner, s.corner[0] + s.size[0], s.corner[1] + s.size[1])) for s in (b.levels[level.index - 1].stairs if level.index else [])]
+    wells += [poly for s in level.stairs for poly, z in s.treads if z < 1000]
     for f in level.furniture:
         name = (f["symbol"] or f["name"]).replace("_", " ").lower()
         middle = _centre(f["box"])
-        if f["symbol"] in ("tree", "shrub", "car"):
-            continue
         region = _region_at(level, middle)
+        if f["symbol"] in ("tree", "shrub") or region is None and f["symbol"] == "car":
+            continue
         if region is None:
             out.append(f"{level.name}: the {name} at {_at(middle, b.units)} isn't inside a room.")
             continue
         inset = [tuple(m + (p - m) * 0.9 for p, m in zip(q, middle)) for q in f["box"]]
+        hit = set()
         if not all(inside(q, level.regions[region]) for q in inset):
             out.append(f"{level.name}: the {name} at {_at(middle, b.units)} runs into a wall.")
         for o, sweep in sweeps:
             if _overlapping(inset, sweep):
-                out.append(f"{level.name}: door {o.mark} at {_at(o.middle, b.units)} opens into the {name}.")
+                hit.add(id(o))
+                out.append(f"{level.name}: {_named(o)} at {_at(o.middle, b.units)} opens into the {name} at {_at(middle, b.units)}.")
+        for o, way in ways:
+            if id(o) not in hit and _overlapping(inset, way) and not (f["symbol"] in ("chair", "car") and (f["symbol"] == "chair" or o.kind == "garage_door")):
+                hit.add(id(o))
+                out.append(f"{level.name}: the {name} at {_at(middle, b.units)} stands across {_named(o)} at {_at(o.middle, b.units)}.")
+        if any(_overlapping(inset, well) for well in wells):
+            out.append(f"{level.name}: the {name} at {_at(middle, b.units)} stands in the stair.")
         for other in placed:
             if _overlapping([tuple(m + (p - m) * 0.8 for p, m in zip(q, middle)) for q in f["box"]], other["box"]):
                 out.append(f"{level.name}: the {name} at {_at(middle, b.units)} stands on the {other['symbol'].replace('_', ' ')}.")

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 
 from .build import RecipeError, _number
-from .drafting import SIDES, feet_and_inches
+from .drafting import CROSSED, SIDES, feet_and_inches
 
 BUBBLE = 1.65              # a bubble's radius, in text heights
 _WAYS = {"top": (0, 1), "bottom": (0, -1), "left": (-1, 0), "right": (1, 0)}
@@ -66,7 +66,7 @@ class Marks:
 
     def _op_detail_mark(self, s: dict) -> list:
         """What the detail shows, ringed. Its bubble is placed with the callouts."""
-        from .draw import _dist, _radius, _size, _xy
+        from .draw import _radius, _size, _xy
 
         c = _xy(s, "center")
         self._refers_to(s)
@@ -80,7 +80,9 @@ class Marks:
             ring = [(x0 + r, y0, 0), (x1 - r, y0, b), (x1, y0 + r, 0), (x1, y1 - r, b),
                     (x1 - r, y1, 0), (x0 + r, y1, b), (x0, y1 - r, 0), (x0, y0 + r, b)]
             made = [self.msp.add_lwpolyline(ring, format="xyb", close=True, dxfattribs=attribs)]
-            radius = _dist((x0, y0), (x1, y1)) / 2 * 0.93
+
+            def radius(ux: float, uy: float) -> float:          # out to the box in a direction
+                return min(w / 2 / max(abs(ux), 1e-9), h / 2 / max(abs(uy), 1e-9))
         else:
             radius = _radius(s)
             made = [self.msp.add_circle(c, radius, dxfattribs=attribs)]
@@ -289,14 +291,15 @@ class Marks:
 
         for i, c, radius, s in self.details:
             r = BUBBLE * th
-            spot = self.find_room(c, radius, "", th, _number(s, "angle") if "angle" in s else None, size=(2 * r, 2 * r))
+            spot = self.find_room(c, radius, "", th, _number(s, "angle") if "angle" in s else None, size=(2 * r, 2 * r),
+                                  inside=0.5)
             at = spot.middle
             away = math.dist(at, spot.tip)
             u = ((at[0] - spot.tip[0]) / away, (at[1] - spot.tip[1]) / away)
             made = [self.msp.add_line(spot.tip, (at[0] - u[0] * r, at[1] - u[1] * r), dxfattribs={"layer": self._layer("SYMBOLS")})]
             made += self._bubble(at, th, _text({"label": s.get("label", "1")}, "label"), str(s.get("sheet", "")))
             self.made[i] = self.made.get(i, []) + made
-            self.obstacles.add(made[:2])
+            self.obstacles.add(made[:2], CROSSED)
             self.beside.append((c, spot.box))
 
 

@@ -20,10 +20,14 @@ from .build import RecipeError, _number
 MARGIN_MM = 10.0           # between the paper's edge and the frame
 TITLE_W_MM, TITLE_H_MM = 180.0, 36.0
 STRIP_MM = 58.0            # a title strip's width on A3; wider on larger paper
+_BOLD_CELLS = ("TITLE", "DRAWING NO.")
 SMALL_MM = 0.75            # the size of notes and tables, next to the drawing's text
 _AIR = 5.0                 # kept clear inside the frame
 _GAP = 6.0                 # between tables
 TITLE_BLOCKS = ("corner", "strip")
+# Paper of one family, the smallest first.
+_SERIES = (["A4", "A3", "A2", "A1", "A0"], ["LETTER", "TABLOID", "ANSI_C", "ANSI_D", "ANSI_E"],
+           ["ANSI_A", "ANSI_B", "ANSI_C", "ANSI_D", "ANSI_E"], ["ARCH_A", "ARCH_B", "ARCH_C", "ARCH_D", "ARCH_E"])
 
 
 @dataclass
@@ -46,11 +50,23 @@ class _Table:
 
 
 @dataclass
+class _Cell:
+    """One box of a title block: its heading, and its words broken into lines of a height, or a symbol."""
+    label: str
+    width: float
+    size: float
+    lines: list[str]
+    bold: bool = False
+    symbol: str = ""
+
+
+@dataclass
 class _Layout:
     """Where things go on the paper, in millimetres from its lower left corner."""
     paper: tuple[float, float]
-    area: tuple[float, float, float, float]                  # left for the drawing
+    area: tuple[float, float, float, float]                  # left for the drawing, beside the tables
     block: tuple[float, float]                               # the title block's width and height
+    below: tuple[float, float, float, float] | None = None   # or left for it below the tables, where there are any
     tables: list[tuple[int, _Table, float, float]] = field(default_factory=list)   # (step, table, left, top)
     notes: tuple[float, float, float, float] | None = None   # (left, top, width, size)
     bar: tuple[float, float] = (0.0, 0.0)
@@ -99,7 +115,9 @@ class Sheet:
             if height <= least:
                 break
             height = max(height * (max(width / wide, 0.5) if most == 1 else 0.92), least)
-        lines = lines[:most]
+        self.cut_short[" ".join(text.split())] = None
+        if len(lines) > most:
+            lines = [*lines[:most - 1], lines[most - 1] + " …"]
         for k, line in enumerate(lines):
             while len(line) > 4 and self._text_width(line, height, bold) > width:
                 line = line[:-2].rstrip() + "…"
@@ -157,6 +175,9 @@ class Sheet:
             top = high - (_GAP if page else 4)
             out.tables = [(i, table, x0 + x, top - y) for i, table, x, y in placed]
             if not page:
+                foot = min(top - y - table.extent[1] for _, table, _, y in placed) - _GAP
+                if foot - low > (high - low) / 3:
+                    out.below = (left, low, right, foot)
                 right -= used + 6
         out.area = (left, low, right, high)
         return out
@@ -229,27 +250,33 @@ class Sheet:
         self.layout = self.plan_sheet(s, self.on_paper)
         if self.words_only:
             return 1 / self.mm_per_unit
-        area = self.layout.area
-        avail_w, avail_h = (area[k + 2] - area[k] - 2 * _AIR for k in (0, 1))
+        areas = [a for a in (self.layout.area, self.layout.below) if a]
+        self.shape = [(box[k + 2] - box[k]) * self.mm_per_unit for k in (0, 1)]
         span_w = max(box[2] - box[0], MIN_SIZE) * self.mm_per_unit
         span_h = max(box[3] - box[1], MIN_SIZE) * self.mm_per_unit
         if self.layout.band:                    # a cover's picture fills its room, at no scale in particular
+            avail_w, avail_h = (areas[0][k + 2] - areas[0][k] - 2 * _AIR for k in (0, 1))
             return max(span_w / (avail_w - 4), span_h / (avail_h - 4)) / self.mm_per_unit
         feet = self.units == "ft" or (self.units == "in" and self.architectural)
-        if "scale" in s:
+        self.scale_given = "scale" in s
+        if self.scale_given:
             paper, real = _scale(s["scale"])
-            self.ratio = real / paper
-            self.scale_label = next((name for p, r, name in IMPERIAL_SCALES if feet and p * real == r * paper), f"{paper}:{real}")
-            return real / paper / self.mm_per_unit
+            label = next((name for p, r, name in IMPERIAL_SCALES if feet and p * real == r * paper), f"{paper}:{real}")
+            scales = [(paper, real, label)]
+        else:
+            scales = IMPERIAL_SCALES if feet else [(p, r, f"{p}:{r}") for p, r in _SCALES]
         # The least room the dimension rows need, whatever the scale; what they really take is
         # checked once they are drawn.
         rows = {side: FIRST_ROW_MM + (n - 1) * ROW_MM + (0 if not self.tagged else 4 if side in ("top", "bottom") else 7)
                 for side, n in self.row_counts.items() if n}
-        scales = IMPERIAL_SCALES if feet else [(p, r, f"{p}:{r}") for p, r in _SCALES]
-        for k, (paper, real, label) in enumerate(scales):
-            if (k >= self.first_scale and span_w * paper / real + rows.get("left", 0) + rows.get("right", 0) <= avail_w
-                    and span_h * paper / real + rows.get("top", 0) + rows.get("bottom", 0) <= avail_h):
-                self.scale_index, self.scale_label, self.ratio = k, label, real / paper
+        options = [(scale, area) for scale in scales for area in areas]
+        for k, ((paper, real, label), area) in enumerate(options):
+            avail_w, avail_h = (area[k + 2] - area[k] - 2 * _AIR for k in (0, 1))
+            if k >= self.first_option and (self.scale_given or (
+                    span_w * paper / real + rows.get("left", 0) + rows.get("right", 0) <= avail_w
+                    and span_h * paper / real + rows.get("top", 0) + rows.get("bottom", 0) <= avail_h)):
+                self.option, self.options_left = k, len(options) - k - 1
+                self.scale_label, self.ratio, self.layout.area = label, real / paper, area
                 return real / paper / self.mm_per_unit
         raise RecipeError(f"the drawing is too big for a {_sheet_name(s)} sheet at any "
                           "standard scale; give \"scale\" yourself")
@@ -259,20 +286,25 @@ class Sheet:
         from .draw import _extents, _sheet_name
 
         if abs(th / f - self.on_paper) > 1e-9 * self.on_paper:         # the recipe named a text height
+            area = self.layout.area
             self.layout = self.plan_sheet(s, th / f)
+            if area != self.layout.area and self.layout.below and area[2] >= self.layout.below[2]:
+                self.layout.area = self.layout.below
         page = self.layout
         (w, h), (left, low, right, high) = page.paper, page.area
-        if self.words_only:
-            x0, y0 = 0.0, 0.0
+        if self.words_only or self.corner:
+            x0, y0 = self.corner or (0.0, 0.0)
         else:
             box = _extents(self._everything()) or (0.0, 0.0, 0.0, 0.0)
             room = (right - left - 2 * _AIR) * f, (high - low - 2 * _AIR) * f
-            self.overflow = (box[2] - box[0] > room[0] + 1e-9 * f or box[3] - box[1] > room[1] + 1e-9 * f)
+            self.drawn = [(box[k + 2] - box[k]) / f for k in (0, 1)]
+            self.over = [max(box[k + 2] - box[k] - room[k], 0.0) for k in (0, 1)]
+            self.overflow = any(v > 1e-9 * f for v in self.over)
             # Short of air is not yet over the edge.
             spare = 2 * (_AIR - 2) * f
             self.fill = max((box[k + 2] - box[k]) / room[k] for k in (0, 1))
             self.fits = box[2] - box[0] <= room[0] + spare and box[3] - box[1] <= room[1] + spare
-            if not self.fits and self.scale_index is None and not page.band:
+            if not self.fits and self.scale_given and not page.band:
                 self.warnings.append(f"At {self.scale_label} the drawing doesn't fit a {self.sheet_label} sheet: leave \"scale\" "
                                      "out to have one chosen, or use a larger \"size\".")
             x0 = (box[0] + box[2]) / 2 - (left + right) / 2 * f
@@ -290,8 +322,63 @@ class Sheet:
         self.scale_bar_at = P(*page.bar)
         made = self.draw_frame(P, w, h, f)
         name = _sheet_name(s).split()[0].replace("_", " ")
-        draw = self.draw_strip if self.is_strip(s) else self.draw_title_block
-        return made + draw(s, P, f, name, self.scale_label or "")
+        self.cut_short.clear()
+        made += (self.draw_strip if self.is_strip(s) else self.draw_title_block)(s, P, f, name, self.scale_label or "")
+        self.warnings += [f"The title block has no room for all of \"{text[:60]}\": say it in fewer words, and put the rest in the notes."
+                          for text in self.cut_short]
+        return made
+
+    # ── what the sheet has room for ───────────────────────────────────────────
+
+    def sheet_advice(self) -> list[str]:
+        """Whether the drawing would be better off on other paper: the next size if that lets a part
+        be drawn full size, a smaller one if most of this is empty."""
+        from .draw import _sheet_size, _SHEETS
+
+        if self.sheet is None or self.words_only or self.layout.band or not self.ratio:
+            return []
+        _, s = self.sheet
+        left, low, right, high = self.layout.area
+        room = (right - left - 2 * _AIR, high - low - 2 * _AIR)
+        beside = [self.drawn[k] - self.shape[k] / self.ratio for k in (0, 1)]          # paper taken by all but the shapes
+        w, h = _sheet_size(s)
+
+        def other(size: tuple[float, float]) -> tuple[float, float]:
+            wide, tall = max(size), min(size)
+            wide, tall = (wide, tall) if w > h else (tall, wide)
+            return room[0] + wide - w, room[1] + tall - h
+
+        def holds(size: tuple[float, float], ratio: float) -> bool:
+            return all(self.shape[k] / ratio + beside[k] <= other(size)[k] for k in (0, 1))
+
+        name = str(s.get("size", "A3")).strip().upper().replace(" ", "_").replace("-", "_")
+        series = next((run for run in _SERIES if name in run), [name])
+        at = series.index(name)
+        larger, smaller = series[at + 1:at + 2], series[:at]
+        used = self.drawn[0] * self.drawn[1] / (room[0] * room[1])
+        if not self.architectural and self.ratio > 1 and larger and holds(_SHEETS[larger[0]], 1.0):
+            return [f"Drawn at {self.scale_label} on {_paper_name(name)}; it would fit {_paper_name(larger[0])} full size (1:1)."]
+        if used >= 0.5:
+            return []
+        said = f"The drawing takes up {max(round(used * 100), 1)} % of the room on this {_paper_name(name)} sheet"
+        if self.scale_given and self._larger_scale(room, beside):
+            return [f"{said} at the \"scale\" given: {self._larger_scale(room, beside)} fits too. Leave \"scale\" out to have the largest "
+                    "that fits."]
+        if not self.architectural:
+            for size in smaller:
+                if holds(_SHEETS[size], self.ratio):
+                    return [f"{said}: \"size\": \"{_paper_name(size)}\" holds it at the same scale."]
+        return [] if used >= 0.25 else [f"{said}: there is room for another view, a section or a detail at a larger scale (a \"view\" step)."]
+
+    def _larger_scale(self, room, beside) -> str:
+        """The largest standard scale that fits, where that is larger than the one used."""
+        from .drafting import IMPERIAL_SCALES
+        from .draw import _SCALES
+
+        feet = self.units == "ft" or (self.units == "in" and self.architectural)
+        scales = IMPERIAL_SCALES if feet else [(p, r, f"{p}:{r}") for p, r in _SCALES]
+        return next((label for paper, real, label in scales if real / paper < self.ratio * (1 - 1e-9)
+                     and all(self.shape[k] * paper / real + beside[k] <= room[k] for k in (0, 1))), "")
 
     # ── frame ─────────────────────────────────────────────────────────────────
 
@@ -332,7 +419,7 @@ class Sheet:
 
         if self.is_strip(s):
             return STRIP_MM * _bigger(_sheet_size(s)), 0.0
-        return 0.0, sum(height for _, height, _ in self._block_rows(s, "1:1", "A3"))
+        return 0.0, sum(height for _, height in self._block_rows(s, "1:1", "A3"))
 
     def _given(self, s: dict, key: str, default: Any = "") -> str:
         from .draw import _clean
@@ -346,8 +433,8 @@ class Sheet:
     def _measured_in(self) -> str:
         return {"in": "INCHES", "ft": "FEET AND INCHES", "m": "METRES", "cm": "CENTIMETRES"}.get(self.units, "MILLIMETRES")
 
-    def _block_rows(self, s: dict, scale: str, sheet: str) -> list[tuple[list, float, float]]:
-        """A corner block's rows from the bottom: ((label, value, share of the width), …), height, text size."""
+    def _block_rows(self, s: dict, scale: str, sheet: str) -> list[tuple[list[_Cell], float]]:
+        """A corner block's rows from the bottom, each with its height. Only what is known gets a box."""
         def given(key: str) -> str:
             return self._given(s, key)
 
@@ -355,34 +442,74 @@ class Sheet:
                   ("CHECKED BY", given("checked_by"), 28), ("DRAWING NO.", given("number"), 36), ("REV", given("revision"), 14),
                   ("SHEET", given("page").upper(), 22)]
         middle = [c for c in (("MATERIAL", given("material"), 50), ("FINISH", given("finish"), 40),
-                              ("TOLERANCES", given("tolerances"), 45), ("PROJECT", given("project"), 50),
-                              ("ADDRESS", given("address").replace("\n", ", "), 60),
-                              ("DIMENSIONS IN", "" if self.words_only else self._measured_in(), 36)) if c[1]]
+                              ("TOLERANCES", given("tolerances"), 45), ("SURFACE FINISH", given("surface_finish"), 26),
+                              ("PROJECT", given("project"), 50), ("ADDRESS", given("address").replace("\n", ", "), 60),
+                              ("DIMENSIONS IN", "" if self.words_only else self._measured_in(), 36),
+                              ("PROJECTION", self.projection_of(s) or "", 22)) if c[1]]
         top = [("TITLE", given("title") or self.name, 120), ("COMPANY", given("company"), 60)]
-        half = math.ceil(len(middle) / 2) if len(middle) > 4 else len(middle)
-        parts = [part for part in (middle[half:], middle[:half]) if part]
-        return [(bottom, 10.5, 2.8), *((part, 10.5, 2.8) for part in parts), (top, 15.0, 5.0)]
+        # In one row as long as nothing in it is squeezed: the longest can take two lines.
+        need = self._block_needs(middle, [2.8] * len(middle))
+        one = len(middle) <= 4 or sum(need) - max(need) * .45 <= TITLE_W_MM
+        half = len(middle) if one else math.ceil(len(middle) / 2)
+        rows = [self._block_row(bottom, 2.8, 10.5)]
+        rows += [self._block_row(part, 2.8, 10.5) for part in (middle[half:], middle[:half]) if part]
+        return [*rows, self._block_row(top, 5.0, 15.0)]
+
+    def _block_needs(self, cells: list, sizes: list[float]) -> list[float]:
+        """How wide the boxes of a row must be for their words to stand on one line."""
+        return [3.2 + max(self._text_width(label, 1.6), 14.0 if label == "PROJECTION" else self.finish_width(value) if label == "SURFACE FINISH"
+                          else self._text_width(value, high, label in _BOLD_CELLS)) for (label, value, _), high in zip(cells, sizes)]
+
+    def _block_row(self, cells: list, size: float, height: float) -> tuple[list[_Cell], float]:
+        """A row of boxes over the width of the block, the long words with more of it than usual, and
+        then on more lines, before they are printed any smaller than people can read."""
+        cells = [c for c in cells if c[1]]
+        sizes = [3.5 if label == "COMPANY" else size for label, *_ in cells]
+        need = self._block_needs(cells, sizes)
+        whole = sum(c[2] for c in cells)
+        widths = [TITLE_W_MM * c[2] / whole for c in cells]
+        if any(n > w for n, w in zip(need, widths)):
+            spare = TITLE_W_MM - sum(need)
+            if spare >= 0:
+                widths = [n + spare * c[2] / whole for n, c in zip(need, cells)]
+            else:
+                cap = _share(need, TITLE_W_MM, 20.0)
+                widths = [min(n, cap) for n in need]
+                widths = [w * TITLE_W_MM / sum(widths) for w in widths]
+        out = []
+        for (label, value, _), high, wide in zip(cells, sizes, widths):
+            if label in ("PROJECTION", "SURFACE FINISH"):
+                out.append(_Cell(label, wide, 2.5, [value], symbol=label))
+                continue
+            bold, room = label in _BOLD_CELLS, wide - 3
+            if self._text_width(value, high * .8, bold) <= room:
+                high, lines = self._fit(value, room, high, bold=bold)
+            else:
+                high, lines = self._fit(value, room, min(high, 2.6 if high < 4 else 4.0), 3, 2.0, bold)
+                height = max(height, (6.6 if size > 4 else 5.5) + high * (1 + 1.5 * (len(lines) - 1)) + high * .35 + .4)
+            out.append(_Cell(label, wide, high, lines, bold))
+        return out, height
 
     def draw_title_block(self, s: dict, P, f: float, sheet: str, scale: str) -> list:
-        """The title block in the lower right corner. Only what is known gets a box."""
+        """The title block in the lower right corner."""
         rows = self._block_rows(s, scale, sheet)
-        tall = sum(height for _, height, _ in rows)
+        tall = sum(height for _, height in rows)
         frame, thin = {"layer": self._layer("BORDER")}, {"layer": self._layer("BORDER"), "lineweight": 18}
         bx, y = self.layout.paper[0] - MARGIN_MM - TITLE_W_MM, MARGIN_MM
         made = [self.msp.add_lwpolyline([P(bx, y), P(bx + TITLE_W_MM, y), P(bx + TITLE_W_MM, y + tall), P(bx, y + tall)],
                                         close=True, dxfattribs=frame)]
-        for row, (cells, height, size) in enumerate(rows):
-            cells = [c for c in cells if c[1]]
-            whole, x = sum(c[2] for c in cells), bx
-            for k, (label, value, share) in enumerate(cells):
-                cw = TITLE_W_MM * share / whole
+        for row, (cells, height) in enumerate(rows):
+            x = bx
+            for k, cell in enumerate(cells):
                 if k:
                     made.append(self.msp.add_line(P(x, y), P(x, y + height), dxfattribs=thin))
-                made.append(self._title_text(label, P(x + 1.5, y + height - 1.3), 1.6 * f, "top_left"))
-                bold = label in ("TITLE", "DRAWING NO.")
-                value_h, lines = self._fit(value, cw - 3, 3.5 if label == "COMPANY" else size, bold=bold)
-                made.append(self._title_text(lines[0], P(x + 1.5, y + (2.2 if height < 12 else 3.4)), value_h * f, "left", bold))
-                x += cw
+                made.append(self._title_text(cell.label, P(x + 1.5, y + height - 1.3), 1.6 * f, "top_left"))
+                top = y + height - (5.5 if row < len(rows) - 1 else 6.6)
+                if cell.symbol:
+                    made += self.title_symbol(cell, (x + 1.5, top - 3.9, x + cell.width - 1, top + 1.7), P, f)
+                for j, line in enumerate(cell.lines if not cell.symbol else ()):
+                    made.append(self._title_text(line, P(x + 1.5, top - cell.size * (1 + 1.5 * j)), cell.size * f, "left", cell.bold))
+                x += cell.width
             y += height
             if row < len(rows) - 1:
                 made.append(self.msp.add_line(P(bx, y), P(bx + TITLE_W_MM, y), dxfattribs=thin))
@@ -411,10 +538,17 @@ class Sheet:
             top.append((height, cells + [("", address, 0, 2.4 * k, 4, False)]))
         pairs = [[("MATERIAL", given("material")), ("FINISH", given("finish"))], [("TOLERANCES", given("tolerances"))],
                  [("DRAWN BY", given("drawn_by")), ("CHECKED BY", given("checked_by"))], [("DATE", self._date(s)), ("REVISION", given("revision"))],
-                 [("SCALE", scale), ("SIZE", sheet)], [("DIMENSIONS IN", "" if self.words_only else self._measured_in())]]
+                 [("SCALE", scale), ("SIZE", sheet)], [("DIMENSIONS IN", "" if self.words_only else self._measured_in())],
+                 [("SURFACE FINISH", given("surface_finish")), ("PROJECTION", self.projection_of(s) or "")]]
         bottom = [tall("TITLE", given("title") or self.name, 4.6, 3)]
-        bottom += [(10 * k, [(label, value, 1, 2.8 * k, 1, False) for label, value in pair if value])
-                   for pair in pairs if any(value for _, value in pair)]
+        for pair in pairs:
+            pair = [(label, value) for label, value in pair if value]
+            if all(self._text_width(value, 2.2 * k) <= STRIP_MM * k / len(pair) - 4.5 * k for _, value in pair):
+                bottom += [(10 * k, [(label, value, 1, 2.8 * k, 1, False) for label, value in pair])] if pair else []
+            else:                               # words too long to share a line get one or more each
+                for label, value in pair:
+                    size, lines = self._fit(value, STRIP_MM * k - 4.5 * k, 2.8 * k, 4, 2.0 * k)
+                    bottom.append((6.5 * k + size * (1.0 + 1.5 * (len(lines) - 1)) + 1.2 * k, [(label, value, 1, size, 4, False)]))
         if given("number"):
             bottom.append((24 * k, [("SHEET", given("number"), 1, 10 * k, 1, True)]))
         return top, bottom
@@ -451,6 +585,10 @@ class Sheet:
                 made.append(self._title_text(text[0], at, size * f, "middle_center", True))
                 if page:
                     made.append(self._title_text(page, P(x + cw / 2, y - height + 2.2 * k), 2.2 * k * f, "bottom_center"))
+                return
+            if label in ("PROJECTION", "SURFACE FINISH"):
+                made.extend(self.title_symbol(_Cell(label, cw, 2.5 * k, [value], symbol=label),
+                                              (x + 1.8 * k, y - height + 1.2 * k, x + cw - k, y - 3.9 * k), P, f))
                 return
             size, text = self._fit(value, cw - 4.5 * k, size, lines, 1.8 * k, bold)
             down = (6.3 if lines > 1 and label else 5.0 if label else 4.0) * k
@@ -523,6 +661,11 @@ class Sheet:
             raise RecipeError("\"items\" must be a list of notes, e.g. [\"BREAK SHARP EDGES\"]")
         if len(items) > 30:
             raise RecipeError("a list of notes can have at most 30 items")
+        if "at" not in s:                       # a sheet has one list of them, whoever adds to it
+            for k, (i, op, first) in enumerate(self.late):
+                if op == "notes" and "at" not in first:
+                    self.late[k] = (i, op, {**first, "items": [*first["items"], *items]})
+                    return []
         self.late.append((self.step, "notes", s))
         return []
 
@@ -708,6 +851,10 @@ class Sheet:
             made.append(self._sheet_text(_trim(shown * k) + (label if k == 4 else ""), (x + k * step, y + height + th * .3),
                                          th * .65, "bottom_center", attribs))
         return made
+
+
+def _paper_name(size: str) -> str:
+    return size.replace("_", " ")
 
 
 def _bigger(paper: tuple[float, float]) -> float:

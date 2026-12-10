@@ -43,8 +43,10 @@ def revise(current: dict | None, change: dict) -> dict:
             out[key] = _steps(out.get(key), value)
         elif key == "building":
             out[key] = _building(out.get(key), value)
-        elif key in ("place", "sheets"):
-            out[key] = _entries(out.get(key), value, key, _placing if key == "place" else _sheet)
+        elif key == "sheets":
+            out[key] = _entries(out.get(key), _changed_sheets(out.get(key), value), key, _sheet)
+        elif key == "place":
+            out[key] = _entries(out.get(key), value, key, _placing)
         else:
             out[key] = value
     return out
@@ -63,6 +65,23 @@ def _parts(old, new):
                                   f"(there is {', '.join(map(str, old)) or 'nothing'})")
             part = revise(old[name], part)
         out[name] = part
+    return out
+
+
+def _changed_sheets(old, new):
+    """Sheets that are changes themselves ("update": true), made to the sheet with that number."""
+    if not isinstance(new, list):
+        return new
+    old = [s for s in old if isinstance(s, dict)] if isinstance(old, list) else []
+    out = []
+    for sheet in new:
+        if isinstance(sheet, dict) and sheet.get("update"):
+            was = next((s for s in old if str(s.get("number")) == str(sheet.get("number"))), None)
+            if was is None:
+                raise RecipeError(f"can't update the sheet {sheet.get('number')!r}: there is none with that number "
+                                  f"(there is {', '.join(str(s.get('number')) for s in old) or 'nothing'})")
+            sheet = revise(was, sheet)
+        out.append(sheet)
     return out
 
 

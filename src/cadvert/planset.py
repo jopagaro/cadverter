@@ -31,10 +31,11 @@ MAX_SHEETS = 60
 MAX_VIEW_STEPS = 1500      # steps a sheet worked out from a building may take
 
 # What a title block says: the same on every sheet unless one says otherwise.
-_SHARED = {"project", "company", "address", "drawn_by", "checked_by", "date", "revision", "material", "finish", "tolerances"}
+_SHARED = {"project", "company", "address", "drawn_by", "checked_by", "date", "revision", "material", "finish", "tolerances",
+           "projection", "surface_finish"}
 _PAPER = {"size", "orientation", "scale", "title_block"}
-_PLAIN = {"number", "title", "view", "steps", "layers", "text_height", "note", "id"}
-_COVER = {"notes", "picture", "lines"}
+_PLAIN = {"number", "title", "view", "steps", "layers", "text_height", "note", "id", "params", "notes"}
+_COVER = {"picture", "lines"}
 
 # How the sheets of a building are numbered, by what is on them; the first that fits counts.
 # The kind says which belong together: those are drawn at one scale.
@@ -99,10 +100,10 @@ def build_set(recipe: dict) -> SetResult:
     without a "number" are given one, in the recipe too, so that a later change can name them."""
     if not isinstance(recipe, dict):
         raise RecipeError("The recipe must be a JSON object with a \"sheets\" list")
-    unknown = set(recipe) - {"name", "units", "size", "orientation", "project", "building", "sheets", "note", "description"}
+    unknown = set(recipe) - {"name", "units", "size", "orientation", "project", "params", "building", "sheets", "note", "description"}
     if unknown:
         raise RecipeError(f"unknown recipe field(s) {', '.join(sorted(unknown))}; a set has name, units, size, orientation, "
-                          "project, building and sheets")
+                          "project, params, building and sheets")
     raw = recipe.get("sheets")
     if not isinstance(raw, list) or not raw or not all(isinstance(s, dict) for s in raw):
         raise RecipeError("A set needs \"sheets\": a list of sheets, each with \"steps\" or a \"view\"")
@@ -113,9 +114,10 @@ def build_set(recipe: dict) -> SetResult:
 
 class _Set:
     def __init__(self, recipe: dict, raw: list[dict]):
-        from .draw import _UNITS
+        from .draw import _UNITS, _named
 
         self.recipe = recipe
+        self.names = _named(recipe)             # sizes that every sheet can use
         self.units = str(recipe.get("units", "mm")).strip().lower()
         if self.units not in _UNITS:
             raise RecipeError(f"\"units\" must be one of {', '.join(_UNITS)}")
@@ -157,6 +159,8 @@ class _Set:
         from . import building as views
 
         self.views = views
+        if self.names and isinstance(raw, dict) and isinstance(raw.get("params", {}), dict):
+            raw = {**raw, "params": {**self.names, **raw.get("params", {})}}
         try:
             self.building = views.read_building(raw, self.units)
         except RecipeError as exc:
@@ -229,7 +233,8 @@ class _Set:
         self.warnings += [f"{f['number']}: NOT DRAWN, so it is missing from the set. {f['error']}" for f in failed]
         for s in done:
             if s.view:
-                s.drawing.warnings[:] = [_unstepped(w) for w in s.drawing.warnings]
+                own = len(s.steps) - len(self._own_steps(s)) - 1           # the rest, but for the sheet, are the view's
+                s.drawing.warnings[:] = [w for w in (_unstepped(w, own) for w in s.drawing.warnings) if w]
             self.warnings += [f"{s.number}: {w}" for w in [*s.notes, *s.drawing.warnings]]
         self._check_references()
         return SetResult(self.name, self.units,
@@ -291,7 +296,7 @@ class _Set:
                               "\"cover\" goes without)")
         if sheet.view not in self.views.VIEWS:
             raise RecipeError(f"unknown view {sheet.raw.get('view')!r}; there are cover, {', '.join(self.views.VIEWS)}")
-        asked = {k: v for k, v in sheet.raw.items() if k != "steps"}
+        asked = {k: v for k, v in sheet.raw.items() if k not in ("steps", "params")}
         asked.update(number=sheet.number, size=self._paper(sheet)["size"])
         if scale is not None:
             asked["scale"] = scale
@@ -301,34 +306,42 @@ class _Set:
 
     def _finish(self, sheet: _Sheet, steps: list, scale: str | None, view: Any = None) -> Any:
         """Put steps on the sheet, with the set's title block, and draw them."""
-        from .draw import build_drawing
+        from .draw import _filled, _named, build_drawing
 
         before = list(view.steps) if view is not None else []
-        sheet.title = (_words(sheet.raw.get("title")) or _words(_own_sheet(sheet.raw).get("title")) or (view.title if view else "")
-                       or sheet.title or self.name)
+        names = _named(sheet.raw, self.names)
+        sheet.title = (_filled(_words(sheet.raw.get("title")) or _words(_own_sheet(sheet.raw).get("title")), names)
+                       or (view.title if view else "") or sheet.title or self.name)
         paper = self._paper(sheet)
         if scale is not None:
             paper["scale"] = scale
         sheet.steps = [*before, *steps, {"op": "sheet", **paper}]
-        whole = {"name": sheet.title, "units": self.units, "steps": sheet.steps,
+        whole = {"name": sheet.title, "units": self.units, "params": names, "steps": sheet.steps,
                  **{k: sheet.raw[k] for k in ("layers", "text_height") if sheet.raw.get(k) is not None}}
         try:
-            return build_drawing(whole, MAX_VIEW_STEPS, self.architectural)
+            drawing = build_drawing(whole, MAX_VIEW_STEPS, self.architectural)
         except RecipeError as exc:
             raise _renumbered(exc, len(before), len(steps)) from None
+        # A scale picked here, for the set's sake, can't be left out; what a view of the building shows is settled.
+        settled = [words for words, so in (("at the \"scale\" given", scale is not None), ("there is room for another view", view is not None)) if so]
+        drawing.warnings[:] = [w for w in drawing.warnings if not any(words in w for words in settled)]
+        return drawing
 
     def _own_steps(self, sheet: _Sheet) -> list:
-        """The steps the recipe gives a sheet, without a "sheet" step: that is put there for it."""
+        """The steps the recipe gives a sheet, without a "sheet" step: that is put there for it. Its
+        "notes" are a step too, unless the building or the cover sees to them."""
         from .draw import MAX_STEPS
 
-        steps = sheet.raw.get("steps")
-        if steps is None:
-            return []
+        steps = [] if sheet.raw.get("steps") is None else sheet.raw["steps"]
         if not isinstance(steps, list):
             raise RecipeError("\"steps\" must be a list of make_drawing steps")
         if len(steps) > MAX_STEPS:
             raise RecipeError(f"a sheet can have at most {MAX_STEPS} steps of its own")
-        return [s for s in steps if not (isinstance(s, dict) and s.get("op") == "sheet")]
+        steps = [s for s in steps if not (isinstance(s, dict) and s.get("op") == "sheet")]
+        notes = sheet.raw.get("notes")
+        if sheet.view or not steps or notes in (None, [], ""):
+            return steps
+        return [*steps, {"op": "notes", "items": notes if isinstance(notes, list) else [notes]}]
 
     def _check_fields(self, sheet: _Sheet) -> None:
         allowed = _PLAIN | _PAPER | _SHARED | (_COVER if sheet.view == "cover" else set())
@@ -354,7 +367,8 @@ class _Set:
 
     def _same_scales(self) -> None:
         """Draw the sheets of one kind (every floor plan, say) at one scale, the smallest any of
-        them needs, so that one can be laid over another."""
+        them needs, so that one can be laid over another. Sheets of steps join in where they fit, but
+        two framing plans on one sheet don't make every floor plan half the size."""
         if not self.architectural:
             return
         groups: dict[tuple, list[_Sheet]] = {}
@@ -362,8 +376,10 @@ class _Set:
             if s.drawing is not None and s.drawing.ratio and s.series[2]:
                 groups.setdefault((s.series[2], self._paper(s)["size"]), []).append(s)
         for group in groups.values():
-            ratio = max(s.drawing.ratio for s in group)
+            ratio = max(s.drawing.ratio for s in [v for v in group if v.view] or group)
             for s in group:
+                if s.drawing.ratio > ratio:
+                    continue
                 fixed = s.raw.get("scale") or _own_sheet(s.raw).get("scale")
                 if not fixed and abs(s.drawing.ratio - ratio) > 1e-9 * ratio:
                     self._attempt(s, self._draw, f"1:{ratio:g}")
@@ -424,13 +440,13 @@ class _Set:
         """Warn about a mark or a note that points at a sheet that isn't in the set, or at a detail
         that isn't on the sheet it names."""
         numbers = {s.number.upper(): s for s in self.sheets}
-        titled = {s.number.upper(): [f"{_words(step.get('number'))} {_words(step.get('text'))}".upper() for step in s.steps
-                                     if isinstance(step, dict) and step.get("op") == "view_title"] for s in self.sheets}
+        titled = {s.number.upper(): [f"{_words(step.get('number'))} {_words(step.get('text') or step.get('title'))}".upper()
+                                     for step in _flat(s.steps) if step.get("op") in ("view_title", "view")] for s in self.sheets}
         for s in self.sheets:
             if s.drawing is None or s.view == "cover":
                 continue
             missing: dict[str, None] = {}
-            for step in s.steps:
+            for step in _flat(s.steps):
                 number = _words(step.get("sheet")).upper()
                 if number and number not in numbers:
                     missing[number] = None
@@ -438,7 +454,7 @@ class _Set:
                     label = _words(step.get("label")).upper()
                     if label and titled[number] and not any(label in re.findall(r"\w+", words) for words in titled[number]):
                         self.warnings.append(f"{s.number}: the {step['op'].replace('_', ' ')} {label} refers to {number}, but no view "
-                                             f"there is called {label}: give it a \"view_title\" with \"number\": \"{label}\".")
+                                             f"there is called {label}: give its title \"number\": \"{label}\".")
                 for text in _texts(step):
                     missing.update({number.upper(): None for number in _mentioned(text, self.architectural) if number.upper() not in numbers})
             for number in missing:
@@ -506,9 +522,23 @@ def _renumbered(exc: RecipeError, before: int, own: int) -> RecipeError:
     return RecipeError(f"drawing this view failed, which is not the recipe's fault: {exc}")
 
 
-def _unstepped(warning: str) -> str:
-    """A warning about a view without the numbers of its steps, which nobody but us has seen."""
-    return re.sub(r"Step \d+ \([^()]*\)(: |'s )", "", warning).replace(" — move one of them.", ".")
+def _unstepped(warning: str, before: int) -> str:
+    """A warning about a sheet with a view on it: the steps of its own go by their own numbers, and
+    the view's by none, as nobody but us has seen them. Nor can anyone move a line of a view."""
+    def named(found) -> str:
+        n, after = int(found[1]), found[3] or ""
+        return f"Step {n - before} ({found[2]}){after}" if n > before else "" if after else "a line of the view"
+
+    warning = re.sub(r"Step (\d+) \(([^()]*)\)(: |'s )?", named, warning)
+    if re.search(r"Step \d", warning):
+        return warning
+    return "" if re.search(r"running through it|^The lines of", warning) else warning.replace(" — move one of them.", ".")
+
+
+def _flat(steps: list) -> list[dict]:
+    """The steps of a sheet with those inside its views."""
+    return [one for s in steps if isinstance(s, dict)
+            for one in (s, *_flat(s["steps"] if s.get("op") == "view" and isinstance(s.get("steps"), list) else []))]
 
 
 def _texts(step: dict) -> list[str]:

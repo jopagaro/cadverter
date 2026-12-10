@@ -187,3 +187,11 @@ def test_a_reference_to_a_sheet_can_be_clicked():
 def test_there_must_be_a_page():
     with pytest.raises(ValueError):
         drawing_pdf([])
+
+
+def test_limits_stand_one_above_the_other_on_the_page():
+    size = {"op": "dimension", "from": [0, 0], "to": [120, 0], "side": "bottom"}
+    read = Reader(drawing_pdf([page(preview(PLATE, {**size, "tolerance": [0.1, 0]}))]))
+    shown = re.findall(r"/F0 (\S+) Tf \S+ Tz 1.00000 0.00000 -0.00000 1.00000 (\S+) (\S+) Tm <(\w+)> Tj", read.content(read.pages()[0]))
+    words = {bytes.fromhex(t).decode("cp1252"): (float(height), float(y)) for height, _, y, t in shown}
+    assert words["+0.1"][1] > words["0"][1] and words["+0.1"][0] < words["120"][0]
