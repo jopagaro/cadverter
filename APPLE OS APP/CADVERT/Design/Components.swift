@@ -70,18 +70,17 @@ struct Badge: View {
     }
 }
 
-/// `.fmt-tag` — small mono extension tag; `full` variant is green.
+/// `.fmt-tag` — small mono extension tag, coloured by what the format opens as.
 struct FormatTag: View {
-    var ext: String
-    var full: Bool
+    var format: SupportedFormat
     @Environment(\.palette) private var p
     var body: some View {
-        Text(".\(ext)")
+        Text(".\(format.rawValue)")
             .typo(9, .medium, mono: true)
             .padding(.horizontal, 5)
             .padding(.vertical, 2)
-            .foregroundStyle(full ? p.success : p.textMuted)
-            .background(full ? p.successBg : p.surfaceAlt, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .foregroundStyle(format.isFullAnalysis ? p.success : format.isDrawing ? p.warning : p.textMuted)
+            .background(format.isFullAnalysis ? p.successBg : format.isDrawing ? p.warningBg : p.surfaceAlt, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
 }
 

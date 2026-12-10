@@ -176,7 +176,7 @@ final class OnDeviceEngine {
 
     private func makeSession(part: PartSession, bridge: ToolBridge, budget: Int, fresh: Bool) -> LanguageModelSession {
         if !fresh, let s = session, sessionPartId == part.id, sessionBudget == budget { return s }
-        let tools: [any Tool] = part.isMesh ? [] : [
+        let tools: [any Tool] = part.isMesh || part.isDrawing ? [] : [
             GetFeatureTool(bridge), GetFaceTool(bridge), GetEdgeTool(bridge),
             MeasureDistanceTool(bridge), GetNeighborsTool(bridge), SearchFacesTool(bridge),
             ShowInViewerTool(bridge),
@@ -193,7 +193,17 @@ final class OnDeviceEngine {
         var note = ""
         if summary.count > budget {
             summary = String(summary.prefix(budget))
-            note = "\n(The summary was truncated to fit — use the tools for anything not listed.)"
+            note = part.isDrawing
+                ? "\n(The list was cut here to fit. Say so when the answer may be in the part that's missing.)"
+                : "\n(The summary was truncated to fit — use the tools for anything not listed.)"
+        }
+        if part.isDrawing {
+            return """
+            You answer questions about one 2D drawing the user opened (a DXF file). What was read from it is below: extents, layers, dimensions, texts, circles and arcs with exact sizes. Answer only from that, never estimate, and say so when it isn't there. If UNITS is unitless, the file doesn't say what its numbers are in. Start with the direct answer in one sentence, then at most a few short bullets, with units. Don't describe your steps.
+            <DRAWING>
+            \(summary)\(note)
+            </DRAWING>
+            """
         }
         let toolRule = part.isMesh
             ? "This is a mesh file (STL/OBJ): exact B-REP geometry is unavailable — say so when asked for it."

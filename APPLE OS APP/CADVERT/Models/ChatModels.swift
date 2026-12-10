@@ -102,7 +102,7 @@ struct PartSession: Equatable {
     var isDesign: Bool
     /// Builds so far in a design session; each one replaces the part.
     var version: Int
-    /// A design session making a 2D drawing (a DXF) rather than a part.
+    /// A 2D drawing (a DXF) rather than a part: one the model is making, or one the user opened.
     var isDrawing: Bool
 
     init(_ r: ConvertResponse) {
@@ -151,6 +151,17 @@ enum SuggestedQuestions {
         "Is this part machinable from one side?",
         "What is the thinnest wall?",
     ]
+
+    /// For a DXF the user opened.
+    static let drawing = [
+        "What does this drawing show?",
+        "What is the overall size?",
+        "List the dimensions",
+        "What are the hole diameters?",
+        "What does the text say?",
+    ]
+
+    static func `for`(_ session: PartSession) -> [String] { session.isDrawing ? drawing : all }
 }
 
 /// Offered as chips when a design session starts.

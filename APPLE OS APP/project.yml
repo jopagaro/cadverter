@@ -79,6 +79,12 @@ targets:
             UTTypeConformsTo: [public.data, public.content]
             UTTypeTagSpecification:
               public.filename-extension: [brep]
+          - UTTypeIdentifier: com.conviviumllc.cadvert.dxf
+            UTTypeDescription: DXF drawing
+            UTTypeConformsTo: [public.data, public.content]
+            UTTypeTagSpecification:
+              public.filename-extension: [dxf]
+              public.mime-type: [image/vnd.dxf]
         CFBundleDocumentTypes:
           - CFBundleTypeName: CAD file
             CFBundleTypeRole: Viewer
@@ -87,6 +93,10 @@ targets:
               - com.conviviumllc.cadvert.step
               - com.conviviumllc.cadvert.iges
               - com.conviviumllc.cadvert.brep
+              - com.conviviumllc.cadvert.dxf
+              # What a .dxf is called where AutoCAD or LibreOffice is installed.
+              - com.autodesk.dxf
+              - org.libreoffice.dxf-document
               - public.standard-tesselated-geometry-format
               - public.geometry-definition-format
     settings:

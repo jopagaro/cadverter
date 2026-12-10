@@ -7,7 +7,9 @@ struct InputBar: View {
     @FocusState private var focused: Bool
 
     private var placeholder: String {
-        guard let s = model.session, s.isDesign else { return "Ask about this part..." }
+        guard let s = model.session, s.isDesign else {
+            return model.session?.isDrawing == true ? "Ask about this drawing..." : "Ask about this part..."
+        }
         if s.isDrawing {
             return s.hasPart ? "Ask about the drawing, or describe a change..." : "Describe what to draw..."
         }

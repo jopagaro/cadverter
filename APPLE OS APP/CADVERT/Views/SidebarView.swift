@@ -59,17 +59,16 @@ struct DropzoneView: View {
                     .padding(.bottom, 10)
                 FlowLayout(spacing: 4, alignment: .center) {
                     ForEach(SupportedFormat.allCases, id: \.rawValue) { f in
-                        FormatTag(ext: f.rawValue, full: f.isFullAnalysis)
+                        FormatTag(format: f)
                     }
                 }
                 .padding(.bottom, 8)
-                HStack(spacing: 4) {
-                    Text("■").foregroundStyle(p.success)
-                    Text("full analysis")
-                    Text(" ")
-                    Text("■").foregroundStyle(p.textMuted)
-                    Text("mesh only")
+                HStack(spacing: 8) {
+                    Text("\(Text("■").foregroundStyle(p.success)) full analysis")
+                    Text("\(Text("■").foregroundStyle(p.textMuted)) mesh only")
+                    Text("\(Text("■").foregroundStyle(p.warning)) drawing")
                 }
+                .lineLimit(1)
                 .typo(9, .medium)
                 .foregroundStyle(p.textDim)
             }

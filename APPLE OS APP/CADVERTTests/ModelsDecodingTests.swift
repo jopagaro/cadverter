@@ -110,7 +110,9 @@ final class ModelsDecodingTests: XCTestCase {
 
     func testSupportedFormats() {
         XCTAssertEqual(SupportedFormat.from(filename: "Part.STP"), .stp)
-        XCTAssertNil(SupportedFormat.from(filename: "drawing.dxf"))
+        XCTAssertEqual(SupportedFormat.from(filename: "Drawing.DXF"), .dxf)
+        XCTAssertNil(SupportedFormat.from(filename: "drawing.dwg"))
+        XCTAssertEqual(SupportedFormat.allCases.filter(\.isDrawing), [.dxf])
         XCTAssertTrue(SupportedFormat.step.isFullAnalysis)
         XCTAssertFalse(SupportedFormat.stl.isFullAnalysis)
     }

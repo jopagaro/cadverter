@@ -413,11 +413,11 @@ final class AppModel {
             session = PartSession(r)
             transcript = [
                 .system(id: UUID(), text: session!.systemSummaryLine),
-                .chips(id: UUID(), questions: SuggestedQuestions.all),
+                .chips(id: UUID(), questions: SuggestedQuestions.for(session!)),
             ]
             messagesSent = 0
             processing = nil
-            loadMesh()
+            if session!.isDrawing { loadDrawing() } else { loadMesh() }
             doneLabel = "Done in \(elapsed)s"
             let label = doneLabel
             Task { [weak self] in

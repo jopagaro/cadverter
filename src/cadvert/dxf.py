@@ -204,7 +204,8 @@ class DxfResult:
             lines += listed(circles, circle)
             lines.append("")
 
-        return "\n".join(lines).rstrip() + "\n"
+        # Bytes that weren't text in the file's encoding can't be written out as text either.
+        return "\n".join(lines).encode("utf-8", "replace").decode("utf-8").rstrip() + "\n"
 
     # ── JSON-safe dict ────────────────────────────────────────────────────────
     def to_dict(self) -> dict:
@@ -258,14 +259,15 @@ def read_dxf(path: str | Path):
             "DXF support needs ezdxf. Install with: pip install cadvert[dxf]"
         ) from exc
 
+    readers = [ezdxf.readfile, lambda name: recover.readfile(name)[0]]
     try:
-        return ezdxf.readfile(str(src))
-    except (ezdxf.DXFError, ValueError):         # ValueError: text in an encoding it doesn't declare
-        pass
-    except IOError as exc:
-        raise IngestError(f"Could not read DXF: {exc}") from exc
-    try:
-        return recover.readfile(str(src))[0]
+        # Before 2007, AutoCAD wrote a diameter sign as \U+2205. Only the repairing reader decodes it.
+        if b"\\U+" in src.read_bytes():
+            readers.reverse()
+        try:
+            return readers[0](str(src))
+        except (ezdxf.DXFError, ValueError):     # ValueError: text in an encoding it doesn't declare
+            return readers[1](str(src))
     except (IOError, ezdxf.DXFError, ValueError) as exc:
         raise IngestError(f"Could not read DXF: {exc}") from exc
 
@@ -323,6 +325,13 @@ def _layer_of(e) -> str:
         return e.dxf.layer
     except Exception:
         return "0"
+
+
+def _plain(text: str) -> str:
+    """Text as the drawing shows it: ``%%c`` is the diameter sign, ``%%d`` a degree sign, …"""
+    from ezdxf.tools.text import plain_text
+
+    return plain_text(text)
 
 
 def _read_entity(e) -> DxfEntity:
@@ -398,16 +407,16 @@ def _read_entity(e) -> DxfEntity:
         except Exception:
             pass
     elif kind == "TEXT":
-        p["text"] = e.dxf.text
+        p["text"] = _plain(e.dxf.text)
     elif kind == "MTEXT":
-        p["text"] = e.text
+        p["text"] = " ".join(e.plain_text().split())
     elif kind == "DIMENSION":
         try:
             p["measurement"] = float(e.get_measurement())
         except Exception:
             pass
         try:
-            p["text"] = e.dxf.text
+            p["text"] = _plain(e.dxf.text)
         except Exception:
             pass
     elif kind == "ELLIPSE":
@@ -423,7 +432,7 @@ def _read_entity(e) -> DxfEntity:
         p["block"] = e.dxf.name
         ip = e.dxf.insert
         p["at"] = (ip.x, ip.y)
-        filled_in = {a.dxf.tag: a.dxf.text for a in e.attribs if a.dxf.text.strip()}
+        filled_in = {a.dxf.tag: _plain(a.dxf.text) for a in e.attribs if a.dxf.text.strip()}
         if filled_in:
             p["attributes"] = filled_in      # a title block's entries, a door's number, …
 

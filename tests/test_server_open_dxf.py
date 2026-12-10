@@ -86,6 +86,38 @@ def test_layers_a_file_uses_without_declaring_them_count(client, tmp_path):
     assert body["units"] == "unitless"      # nothing in the file says otherwise
 
 
+def test_text_reads_as_the_drawing_shows_it(client, tmp_path):
+    doc = plate()
+    doc.modelspace().add_text("4x %%c6.6 %%p0.1 AT 45%%d")
+    doc.modelspace().add_mtext(r"{\fArial|b1|i0;NOTES:}\PBreak all edges")
+    doc.saveas(tmp_path / "a.dxf")
+    tier0 = opened(client, tmp_path / "a.dxf").json()["tier0"]
+    assert '"4x Ø6.6 ±0.1 AT 45°"' in tier0 and '"NOTES: Break all edges"' in tier0
+
+
+@pytest.mark.parametrize("version", ["R2000", "R2010"])
+def test_symbols_from_any_autocad(client, tmp_path, version):
+    doc = plate(version)
+    doc.modelspace().add_text("SYMBOL 20")
+    doc.modelspace().add_text("BROKEN")
+    doc.saveas(tmp_path / "a.dxf")
+    data = (tmp_path / "a.dxf").read_bytes()
+    (tmp_path / "a.dxf").write_bytes(data.replace(b"SYMBOL 20", b"\\U+2205 20").replace(b"BROKEN", b"BR\x81KEN"))
+    r = opened(client, tmp_path / "a.dxf")
+    assert r.status_code == 200, r.text
+    assert "\u2205 20" in r.json()["tier0"] and "KEN" in r.json()["tier0"]
+
+
+def test_broken_text_alone_still_opens(client, tmp_path):
+    doc = plate()
+    doc.modelspace().add_text("BROKEN")
+    doc.saveas(tmp_path / "a.dxf")
+    (tmp_path / "a.dxf").write_bytes((tmp_path / "a.dxf").read_bytes().replace(b"BROKEN", b"BR\x81KEN"))
+    r = opened(client, tmp_path / "a.dxf")
+    assert r.status_code == 200 and "BR?KEN" in r.json()["tier0"]
+    assert client.get(f"/drawing/{r.json()['session_id']}").status_code == 200
+
+
 def test_questions_go_to_the_model_with_the_drawing_and_no_tools(client, tmp_path, monkeypatch):
     doc = plate()
     block = doc.blocks.new("TITLE")

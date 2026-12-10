@@ -20,6 +20,9 @@
 				<string>com.conviviumllc.cadvert.step</string>
 				<string>com.conviviumllc.cadvert.iges</string>
 				<string>com.conviviumllc.cadvert.brep</string>
+				<string>com.conviviumllc.cadvert.dxf</string>
+				<string>com.autodesk.dxf</string>
+				<string>org.libreoffice.dxf-document</string>
 				<string>public.standard-tesselated-geometry-format</string>
 				<string>public.geometry-definition-format</string>
 			</array>
@@ -140,6 +143,28 @@
 				<key>public.filename-extension</key>
 				<array>
 					<string>brep</string>
+				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>DXF drawing</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.conviviumllc.cadvert.dxf</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>dxf</string>
+				</array>
+				<key>public.mime-type</key>
+				<array>
+					<string>image/vnd.dxf</string>
 				</array>
 			</dict>
 		</dict>

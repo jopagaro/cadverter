@@ -861,7 +861,7 @@ def _opened_drawing_prompt(tier0: str, rich: bool = False) -> str:
         "- Answer from what is below, with its exact numbers. Never estimate a size. If the answer "
         "isn't there (shapes made of plain lines, or items marked \"not listed\"), say so.\n"
         "- A dimension's number is measured from the geometry; text in quotes after it is what the "
-        "drawing shows instead.\n"
+        "drawing shows instead (<> stands for the measured number).\n"
         "- If UNITS is unitless, the file doesn't say what its numbers are in: say so when it matters.\n"
         "- You can't change an opened drawing. The user can describe a new one with "
         "\"Make a 2D drawing\".\n\n"
