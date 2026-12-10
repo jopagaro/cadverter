@@ -29,7 +29,7 @@ from OCP.BRepGProp import BRepGProp
 from OCP.TopTools import TopTools_IndexedMapOfShape
 
 from .topology import TopologyGraph
-from .utils import fmt
+from .utils import fmt, volume_properties
 
 
 # ---------------------------------------------------------------------------
@@ -365,9 +365,7 @@ def _validate_global(
     extracted_face_count = len(graph.faces)
     extracted_edge_count = len(graph.edges)
 
-    vol_props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, vol_props)
-    occ_volume = vol_props.Mass()
+    occ_volume = volume_properties(shape).Mass()
 
     surf_props = GProp_GProps()
     BRepGProp.SurfaceProperties_s(shape, surf_props)

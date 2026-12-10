@@ -30,6 +30,7 @@ from OCP.gp import gp_Pnt
 from OCP.TopTools import TopTools_IndexedMapOfShape, TopTools_IndexedDataMapOfShapeListOfShape
 
 from .geometry import extract_face_geometry, extract_edge_geometry
+from .utils import each, volume_properties
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +110,7 @@ def build_topology(shape: TopoDS_Shape, body_count: int) -> TopologyGraph:
         if edge_to_faces_map.Contains(occ_edge):
             face_list = edge_to_faces_map.FindFromKey(occ_edge)
             adjacent_fids = []
-            for adj_face in face_list:
+            for adj_face in each(face_list):
                 fid = face_imap.FindIndex(adj_face)
                 if fid > 0:
                     adjacent_fids.append(fid)
@@ -207,8 +208,7 @@ def _bounding_box(shape: TopoDS_Shape) -> dict[str, tuple[float, float]]:
 
 
 def _mass_properties(shape: TopoDS_Shape) -> tuple[float, float, tuple]:
-    vol_props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, vol_props)
+    vol_props = volume_properties(shape)
     volume = vol_props.Mass()
     com = vol_props.CentreOfMass()
 

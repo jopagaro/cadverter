@@ -214,10 +214,9 @@ def _mesh_info(metadata, shape) -> dict:
         from OCP.BRepGProp import BRepGProp
         from OCP.Bnd import Bnd_Box
         from OCP.BRepBndLib import BRepBndLib
+        from .utils import volume_properties
 
-        vol_props = GProp_GProps()
-        BRepGProp.VolumeProperties_s(shape, vol_props)
-        info["volume"] = vol_props.Mass()
+        info["volume"] = volume_properties(shape).Mass()
 
         surf_props = GProp_GProps()
         BRepGProp.SurfaceProperties_s(shape, surf_props)
