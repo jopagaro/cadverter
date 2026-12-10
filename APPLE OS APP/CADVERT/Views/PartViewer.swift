@@ -18,10 +18,13 @@ struct ViewerPanel: View {
     var body: some View {
         @Bindable var model = model
         ZStack {
-            ModelViewer(mesh: model.mesh, highlighted: model.highlightedFaces, command: model.viewCommand,
+            ModelViewer(mesh: model.mesh, highlighted: model.highlightedFaces, hidden: model.hiddenComponents,
+                        exploded: model.exploded, command: model.viewCommand,
                         dark: p.isDark, showGrid: showGrid, showDimensions: showDimensions,
                         snapshotRequest: model.snapshotRequest, camera: camera,
                         onSnapshot: model.snapshotReady) { model.pickFace($0) }
+                .accessibilityElement()
+                .accessibilityLabel(model.session.map { "3D view of \($0.stem)" } ?? "3D view")
 
             switch model.meshState {
             case .loading:
@@ -54,42 +57,62 @@ struct ViewerPanel: View {
 
     private var overlays: some View {
         VStack(spacing: 0) {
+            // Everything by name when the panel has room; on a phone, fewer views and bare icons.
+            ViewThatFits(in: .horizontal) {
+                bars(titles: true, allViews: true)
+                bars(titles: true, allViews: false)
+                bars(titles: false, allViews: false)
+            }
             HStack(alignment: .top) {
-                ViewerTools(showGrid: $showGrid, showDimensions: $showDimensions)
+                if model.canExplode { ExplodeSlider(amount: Bindable(model).explode) }
                 Spacer()
-                VStack(alignment: .trailing, spacing: 8) {
-                    ViewPresetBar { model.viewCommand = ViewCommand(preset: $0) }
-                    if showGrid {    // the compass belongs with the axes it names
-                        AxisTriad(camera: camera) { model.viewCommand = ViewCommand(preset: $0) }
-                            .transition(.opacity)
-                    }
+                if showGrid {    // the compass belongs with the axes it names
+                    AxisTriad(camera: camera) { model.viewCommand = ViewCommand(preset: $0) }
+                        .transition(.opacity)
                 }
             }
+            .padding(.top, 8)
             Spacer()
             HStack(alignment: .bottom) {
-                if let face = model.selectedFace {
-                    SelectionCard(face: face, ask: model.askAboutSelection, close: model.clearSelection)
-                } else if let shown = model.answerHighlight {
-                    HighlightCard(highlight: shown, look: { model.viewCommand = ViewCommand(faces: shown.faces) },
-                                  close: model.clearSelection)
-                } else {
-                    Text(hint).typo(10, .medium).foregroundStyle(p.textDim)
+                VStack(alignment: .leading, spacing: 8) {
+                    if !model.hiddenParts.isEmpty { HiddenPartsNote() }
+                    if let face = model.selectedFace {
+                        SelectionCard(face: face, part: model.selectedPart, ask: model.askAboutSelection,
+                                      close: model.clearSelection)
+                    } else if let part = model.selectedPart {
+                        PartCard(part: part, ask: model.askAboutSelection, close: model.clearSelection)
+                    } else if let shown = model.answerHighlight {
+                        HighlightCard(highlight: shown, look: { model.viewCommand = ViewCommand(faces: shown.faces) },
+                                      close: model.clearSelection)
+                    } else {
+                        Text(hint).typo(10, .medium).foregroundStyle(p.textDim)
+                    }
                 }
                 Spacer()
                 if showGrid || showDimensions, let mesh = model.mesh {
-                    ScaleLegend(mesh: mesh, grid: showGrid, dimensions: showDimensions)
+                    ScaleLegend(mesh: mesh, size: model.shownSize, note: model.shownSizeNote,
+                                grid: showGrid, dimensions: showDimensions)
                 }
             }
         }
         .padding(10)
     }
 
+    private func bars(titles: Bool, allViews: Bool) -> some View {
+        HStack(alignment: .top) {
+            ViewerTools(showGrid: $showGrid, showDimensions: $showDimensions, titles: titles)
+            Spacer()
+            ViewPresetBar(all: allViews) { model.viewCommand = ViewCommand(preset: $0) }
+        }
+    }
+
     private var hint: String {
         let inspect = model.session?.isMesh == false
+        let face = model.parts.isEmpty ? "face" : "part"
         #if os(macOS)
-        return "Drag to rotate · Scroll to zoom · Option-drag to pan" + (inspect ? " · Click a face to inspect it" : "")
+        return "Drag to rotate · Scroll to zoom · Option-drag to pan" + (inspect ? " · Click a \(face) to inspect it" : "")
         #else
-        return "Drag to rotate · Pinch to zoom · Two fingers to pan" + (inspect ? " · Tap a face to inspect it" : "")
+        return "Drag to rotate · Pinch to zoom · Two fingers to pan" + (inspect ? " · Tap a \(face) to inspect it" : "")
         #endif
     }
 }
@@ -98,16 +121,17 @@ struct ViewerPanel: View {
 private struct ViewerTools: View {
     @Binding var showGrid: Bool
     @Binding var showDimensions: Bool
+    var titles: Bool
     @Environment(AppModel.self) private var model
     @Environment(\.palette) private var p
 
     var body: some View {
         HStack(spacing: 0) {
-            ToolToggle(title: "Grid", isOn: $showGrid,
+            ToolToggle(title: "Grid", titled: titles, isOn: $showGrid,
                        help: "A measuring grid across the floor, with X, Y and Z axes marked in lengths") {
                 FloorGridIcon().stroke(style: StrokeStyle(lineWidth: 1.1, lineCap: .round)).frame(width: 13, height: 9)
             }
-            ToolToggle(title: "Dimensions", isOn: $showDimensions,
+            ToolToggle(title: "Dimensions", titled: titles, isOn: $showDimensions,
                        help: "The part's bounding box, with its overall length, width and height") {
                 Image(systemName: "ruler")
             }
@@ -150,12 +174,21 @@ struct PartExportItems: View {
     let model: AppModel
 
     var body: some View {
-        if let session = model.session, session.isDrawing {
+        if let session = model.session, session.isSet {
+            Section("All \(session.sheets.count) Sheets") {
+                ForEach(PartExport.setFiles) { item($0, title: $0.setTitle) }
+            }
+            if let sheet = model.currentSheet {
+                Section("This Sheet\(sheet.number.map { " (\($0))" } ?? "")") {
+                    ForEach(PartExport.drawingFiles) { item($0, sheet: model.sheetIndex) }
+                }
+            }
+        } else if let session = model.session, session.isDrawing {
             Section("Drawing") {
-                ForEach(PartExport.drawingFiles) { item($0) }
+                ForEach(([.pdf] + PartExport.drawingFiles).filter { $0.isAvailable(for: session, engine: model.serverConfig) }) { item($0) }
             }
         } else if let session = model.session {
-            Section("Part") {
+            Section(session.isAssembly ? "Assembly" : "Part") {
                 ForEach(PartExport.files) { kind in
                     if kind.isAvailable(for: session) { item(kind) }
                 }
@@ -167,14 +200,15 @@ struct PartExportItems: View {
         }
     }
 
-    private func item(_ kind: PartExport) -> some View {
-        Button(kind.menuTitle) { Task { await model.export(kind) } }
+    private func item(_ kind: PartExport, title: String? = nil, sheet: Int? = nil) -> some View {
+        Button(title ?? kind.menuTitle) { Task { await model.export(kind, sheet: sheet) } }
             .disabled(model.exporting != nil)
     }
 }
 
 private struct ToolToggle<Icon: View>: View {
     var title: String
+    var titled: Bool
     @Binding var isOn: Bool
     var help: String
     @ViewBuilder var icon: Icon
@@ -182,7 +216,9 @@ private struct ToolToggle<Icon: View>: View {
 
     var body: some View {
         Button { isOn.toggle() } label: {
-            Label { Text(title) } icon: { icon }.labelStyle(.titleAndIcon)
+            Group {
+                if titled { Label { Text(title).fixedSize() } icon: { icon }.labelStyle(.titleAndIcon) } else { icon }
+            }
                 .typo(10.5, .medium)
                 .foregroundStyle(isOn ? p.text : p.textMuted)
                 .padding(.horizontal, 8).frame(height: 22)
@@ -191,6 +227,8 @@ private struct ToolToggle<Icon: View>: View {
         }
         .buttonStyle(.plain)
         .help(help)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }
 
@@ -218,12 +256,15 @@ private struct FloorGridIcon: Shape {
 /// What the grid squares measure, and the part's overall size.
 private struct ScaleLegend: View {
     var mesh: PartMesh
+    /// The size of what shows, and what that is when it isn't simply everything.
+    var size: SIMD3<Float>
+    var note: String?
     var grid: Bool
     var dimensions: Bool
     @Environment(\.palette) private var p
 
     var body: some View {
-        let s = mesh.size, u = mesh.units
+        let s = size, u = mesh.units
         VStack(alignment: .trailing, spacing: 2) {
             if grid {
                 Text("Squares \(PartMesh.format(mesh.gridStep)) \(u) · heavy lines every \(PartMesh.format(mesh.gridStep * 5)) \(u)")
@@ -231,6 +272,7 @@ private struct ScaleLegend: View {
             if dimensions {
                 Text("Overall \(PartMesh.format(s.x)) × \(PartMesh.format(s.y)) × \(PartMesh.format(s.z)) \(u)  (X × Y × Z)")
                     .foregroundStyle(grid ? p.textMuted : p.text)
+                if let note { Text(note).foregroundStyle(p.textMuted) }
             }
         }
         .typo(10.5, .medium).foregroundStyle(p.text)
@@ -295,6 +337,8 @@ private struct AxisTriad: View {
 
 /// Iso · Front · Top · Right, with the rest under "More".
 private struct ViewPresetBar: View {
+    /// Every view, or the common four and a menu of the rest.
+    var all: Bool
     var choose: (ViewPreset) -> Void
     @Environment(\.palette) private var p
 
@@ -302,9 +346,9 @@ private struct ViewPresetBar: View {
     static let common: [ViewPreset] = [.iso, .front, .top, .right]
 
     var body: some View {
-        // Every view when the panel has room; the common four and a menu when it's narrow.
-        ViewThatFits(in: .horizontal) {
+        if all {
             bar { ForEach(Self.all) { preset in PresetButton(label: preset.label) { choose(preset) } } }
+        } else {
             bar {
                 ForEach(Self.common) { preset in PresetButton(label: preset.label) { choose(preset) } }
                 Menu {
@@ -340,7 +384,7 @@ private struct PresetButton: View {
 
     var body: some View {
         Button(action: action) {
-            Text(label).typo(10.5, .medium)
+            Text(label).typo(10.5, .medium).fixedSize()
                 .foregroundStyle(hover ? p.text : p.textMuted)
                 .padding(.horizontal, 8).frame(height: 22).contentShape(Rectangle())
         }
@@ -351,8 +395,10 @@ private struct PresetButton: View {
 }
 
 /// What the clicked face is: its feature first (that's what people mean), then the face.
-private struct SelectionCard: View {
+/// In an assembly, which part it is on comes before either.
+struct SelectionCard: View {
     var face: FaceInfo
+    var part: AssemblyPart?
     var ask: () -> Void
     var close: () -> Void
     @Environment(\.palette) private var p
@@ -360,33 +406,37 @@ private struct SelectionCard: View {
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(face.feature ?? face.kind).typo(12, .semibold).foregroundStyle(p.text)
-                    if let detail = face.featureDetail ?? (face.feature == nil ? face.detail : nil) {
-                        Text(detail).typo(12, .medium).foregroundStyle(p.text)
+                if let name = part?.name ?? face.component {
+                    HStack(spacing: 6) {
+                        if let part { PartSwatch(color: part.color) }
+                        Text(name).typo(12, .semibold).foregroundStyle(p.text)
                     }
+                    Text([face.feature ?? face.kind, face.featureDetail ?? face.detail, face.id]
+                        .compactMap { $0 }.joined(separator: " · "))
+                        .typo(10.5, .medium).foregroundStyle(p.textMuted)
+                } else {
+                    HStack(spacing: 6) {
+                        Text(face.feature ?? face.kind).typo(12, .semibold).foregroundStyle(p.text)
+                        if let detail = face.featureDetail ?? (face.feature == nil ? face.detail : nil) {
+                            Text(detail).typo(12, .medium).foregroundStyle(p.text)
+                        }
+                    }
+                    Text(subtitle).typo(10.5, .medium).foregroundStyle(p.textMuted)
                 }
-                Text(subtitle).typo(10.5, .medium).foregroundStyle(p.textMuted)
             }
             .textSelection(.enabled)
-            Button("Ask about this", action: ask).buttonStyle(PrimaryButtonStyle(compact: true))
-            Button(action: close) {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(p.textMuted)
-                    .frame(width: 18, height: 18).contentShape(Rectangle())
+            HStack(spacing: 6) {
+                Button("Ask about this", action: ask).buttonStyle(PrimaryButtonStyle(compact: true))
+                if let part { PartMenu(part: part) }
+                CardClose(help: "Clear selection", action: close)
             }
-            .buttonStyle(.plain)
-            .help("Clear selection")
         }
-        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 8)
-        .background(p.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
-        .shadow(color: .black.opacity(p.isDark ? 0.4 : 0.08), radius: 8, y: 2)
+        .viewerCard(p)
     }
 
     private var subtitle: String {
         var parts = [face.id]
         if face.feature != nil { parts.append([face.kind, face.detail].compactMap { $0 }.joined(separator: " ")) }
-        if let c = face.component { parts.append("in \(c)") }
         return parts.joined(separator: " · ")
     }
 }
@@ -409,24 +459,52 @@ private struct HighlightCard: View {
                 }
             }
             .textSelection(.enabled)
-            Button("Look at it", action: look).buttonStyle(GhostButtonStyle())
-                .help("Turn the view back to the highlighted faces")
-            Button(action: close) {
-                Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(p.textMuted)
-                    .frame(width: 18, height: 18).contentShape(Rectangle())
+            HStack(spacing: 6) {
+                Button("Look at it", action: look).buttonStyle(GhostButtonStyle())
+                    .help("Turn the view back to the highlighted faces")
+                CardClose(help: "Clear the highlight", action: close)
             }
-            .buttonStyle(.plain)
-            .help("Clear the highlight")
         }
-        .padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 8)
-        .background(p.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
-        .shadow(color: .black.opacity(p.isDark ? 0.4 : 0.08), radius: 8, y: 2)
+        .viewerCard(p)
     }
 
     private var subtitle: String {
         let faces = highlight.faces.count == 1 ? "F\(highlight.faces[0])" : "\(highlight.faces.count) faces"
         return "From the answer · \(faces)"
+    }
+}
+
+/// The × on a card in the view.
+struct CardClose: View {
+    var help: String
+    var action: () -> Void
+    @Environment(\.palette) private var p
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(p.textMuted)
+                .frame(width: 18, height: 18).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
+extension View {
+    /// The look of a card over the view: what is selected, and what can be done with it.
+    func viewerCard(_ p: Palette) -> some View {
+        padding(.leading, 12).padding(.trailing, 8).padding(.vertical, 8)
+            .background(p.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
+            .shadow(color: .black.opacity(p.isDark ? 0.4 : 0.08), radius: 8, y: 2)
+    }
+
+    /// The look of a bar of controls over the view.
+    func viewerBar(_ p: Palette) -> some View {
+        padding(.horizontal, 3)
+            .background(p.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(p.border, lineWidth: 1))
     }
 }
 
@@ -463,7 +541,7 @@ struct ViewerDivider: View {
 
 // MARK: - SceneKit
 
-private struct ViewerStyle {
+struct ViewerStyle {
     var background: UInt32
     var body: UInt32
     var edge: UInt32, edgeAlpha: Double
@@ -485,6 +563,9 @@ private struct ViewerStyle {
                                   box: 0xD0D0D6, boxAlpha: 0.7, label: 0xD0D0D6, ambient: 330)
 
     static func color(_ hex: UInt32, _ alpha: Double = 1) -> Color { Color(hex: hex, alpha: alpha) }
+
+    /// What a part with no colour of its own is drawn in.
+    static func plain(dark: Bool) -> Color { color((dark ? ViewerStyle.dark : .light).body) }
 
     /// A colour as SceneKit wants it in a vertex buffer: linear light, not sRGB.
     static func linear(_ hex: UInt32) -> SIMD3<Float> {
@@ -514,6 +595,9 @@ private extension Color {
 struct ModelViewer {
     var mesh: PartMesh?
     var highlighted: [Int]
+    /// Components (by index) not to show, and how far apart the rest are: 0 together, 1 exploded.
+    var hidden: Set<Int> = []
+    var exploded: Double = 0
     var command: ViewCommand
     var dark: Bool
     var showGrid: Bool
@@ -546,6 +630,7 @@ struct ModelViewer {
         c.onPick = onPick
         c.setDark(dark)
         c.show(mesh)
+        c.arrange(hidden: hidden, exploded: Float(exploded))
         c.setOverlays(grid: showGrid, dimensions: showDimensions)
         c.setHighlight(highlighted)
         c.apply(command)
@@ -622,9 +707,19 @@ final class ViewerController: NSObject {
     var onPick: (Int?) -> Void = { _ in }
 
     private var mesh: PartMesh?
-    private var partNode: SCNNode?
-    private var highlightNode: SCNNode?, ghostNode: SCNNode?
-    private var sources: [SCNGeometrySource] = []
+    /// What moves and hides as a whole: a component of an assembly, or all of a single part.
+    private struct Piece {
+        var node: SCNNode
+        var component: Int?
+        var triangles: Range<Int>
+        var vertices: Range<Int>
+        var sources: [SCNGeometrySource]
+    }
+    private var pieces: [Piece] = []
+    private var hidden: Set<Int> = []
+    private var exploded: Float = 0
+    private var justShown = false
+    private var highlightNodes: [SCNNode] = []
     private var highlighted: [Int] = []
     private var lastCommand: UUID?
     private var lastSnapshot: UUID?
@@ -634,6 +729,8 @@ final class ViewerController: NSObject {
     private var gridNode: SCNNode?, dimensionsNode: SCNNode?
     private let ambient = SCNLight()
     private let bodyMaterial = SCNMaterial()
+    /// The body material in each colour an assembly's parts have.
+    private var colored: [PartColor: SCNMaterial] = [:]
     private let edgeMaterial = SCNMaterial()
     private let highlightMaterial = SCNMaterial()
     private let ghostMaterial = SCNMaterial()
@@ -643,6 +740,7 @@ final class ViewerController: NSObject {
     private let tickMaterial = SCNMaterial()
 
     private static let partMask = 1, overlayMask = 2
+    private static let heightMark = "height"
     let labelScaler = LabelScaler()
 
     override init() {
@@ -759,6 +857,7 @@ final class ViewerController: NSObject {
         style = dark ? ViewerStyle.dark : .light
         scene.background.contents = ViewerStyle.color(style.background).platform
         bodyMaterial.diffuse.contents = ViewerStyle.color(style.body).platform
+        for (color, material) in colored { material.diffuse.contents = ViewerStyle.color(color.shown(dark: dark)).platform }
         edgeMaterial.diffuse.contents = ViewerStyle.color(style.edge, style.edgeAlpha).platform
         highlightMaterial.diffuse.contents = ViewerStyle.color(style.highlight).platform
         ghostMaterial.diffuse.contents = ViewerStyle.color(style.highlight).platform
@@ -771,48 +870,159 @@ final class ViewerController: NSObject {
 
     func show(_ mesh: PartMesh?) {
         guard mesh?.sessionId != self.mesh?.sessionId || mesh?.version != self.mesh?.version else { return }
-        partNode?.removeFromParentNode()
-        partNode = nil
-        highlightNode = nil
-        ghostNode = nil
+        for piece in pieces { piece.node.removeFromParentNode() }
+        pieces = []
+        highlightNodes = []
         highlighted = []
+        colored = [:]
+        hidden = []
+        exploded = 0
+        justShown = true
         gridNode?.removeFromParentNode(); gridNode = nil
         dimensionsNode?.removeFromParentNode(); dimensionsNode = nil
         refreshLabels()
         self.mesh = mesh
         guard let mesh else { return }
 
-        let vertices = SCNGeometrySource(data: mesh.positions, semantic: .vertex, vectorCount: mesh.vertexCount,
-                                         usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
-                                         dataOffset: 0, dataStride: 12)
-        let normals = SCNGeometrySource(data: mesh.normals, semantic: .normal, vectorCount: mesh.vertexCount,
-                                        usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
-                                        dataOffset: 0, dataStride: 12)
-        sources = [vertices, normals]
-        let triangles = SCNGeometryElement(data: mesh.indices, primitiveType: .triangles,
-                                           primitiveCount: mesh.triangleCount, bytesPerIndex: 4)
-        let body = SCNGeometry(sources: sources, elements: [triangles])
-        body.materials = [bodyMaterial]
-        let node = SCNNode(geometry: body)
-        node.categoryBitMask = Self.partMask
-
-        if mesh.edgeSegmentCount > 0 {
-            let points = SCNGeometrySource(data: mesh.edgePoints, semantic: .vertex, vectorCount: mesh.edgePointCount,
-                                           usesFloatComponents: true, componentsPerVector: 3, bytesPerComponent: 4,
-                                           dataOffset: 0, dataStride: 12)
-            let lines = SCNGeometryElement(data: mesh.edgeSegments, primitiveType: .line,
-                                           primitiveCount: mesh.edgeSegmentCount, bytesPerIndex: 4)
-            let edges = SCNGeometry(sources: [points], elements: [lines])
-            edges.materials = [edgeMaterial]
-            let edgeNode = SCNNode(geometry: edges)
-            edgeNode.categoryBitMask = Self.overlayMask
-            edgeNode.renderingOrder = 1
-            node.addChildNode(edgeNode)
+        // Faces between the listed components (all of them, for a single part) make pieces too.
+        var from = 0
+        for (i, c) in mesh.components.enumerated() {
+            addPiece(faces: from ..< c.faces.lowerBound, component: nil)
+            addPiece(faces: c.faces, component: i)
+            from = c.faces.upperBound
         }
-        scene.rootNode.addChildNode(node)
-        partNode = node
+        addPiece(faces: from ..< mesh.faceRanges.count, component: nil)
+        addEdges()
         if gridOn { buildGrid() }
         if dimensionsOn { buildDimensions() }
+    }
+
+    private func addPiece(faces: Range<Int>, component: Int?) {
+        guard let mesh else { return }
+        let triangles = mesh.triangles(ofFaces: faces)
+        guard !triangles.isEmpty else { return }
+        // Its own run of the vertices, so that SceneKit's box round it is its own.
+        let vertices = mesh.vertices(ofTriangles: triangles)
+        func source(_ data: Data, _ semantic: SCNGeometrySource.Semantic) -> SCNGeometrySource {
+            Self.source(data.subdata(in: vertices.lowerBound * 12 ..< vertices.upperBound * 12), semantic)
+        }
+        let sources = [source(mesh.positions, .vertex), source(mesh.normals, .normal)]
+        let indices = Self.rebased(mesh.indices.subdata(in: triangles.lowerBound * 12 ..< triangles.upperBound * 12),
+                                   by: vertices.lowerBound)
+        let body = SCNGeometry(sources: sources, elements: [
+            SCNGeometryElement(data: indices, primitiveType: .triangles, primitiveCount: triangles.count, bytesPerIndex: 4)])
+        body.materials = [material(for: component.flatMap { mesh.components[$0].color })]
+        let node = SCNNode(geometry: body)
+        node.categoryBitMask = Self.partMask
+        scene.rootNode.addChildNode(node)
+        pieces.append(Piece(node: node, component: component, triangles: triangles, vertices: vertices, sources: sources))
+    }
+
+    private func material(for color: PartColor?) -> SCNMaterial {
+        guard let color else { return bodyMaterial }
+        if let made = colored[color] { return made }
+        let material = bodyMaterial.copy() as! SCNMaterial
+        material.diffuse.contents = ViewerStyle.color(color.shown(dark: dark ?? true)).platform
+        colored[color] = material
+        return material
+    }
+
+    /// The part's edges, each with the component it belongs to.
+    private func addEdges() {
+        guard let mesh, mesh.edgeSegmentCount > 0 else { return }
+        func edges(_ segments: Data, count: Int, points: Range<Int>) -> SCNNode {
+            let source = Self.source(mesh.edgePoints.subdata(in: points.lowerBound * 12 ..< points.upperBound * 12), .vertex)
+            let lines = SCNGeometryElement(data: Self.rebased(segments, by: points.lowerBound), primitiveType: .line,
+                                           primitiveCount: count, bytesPerIndex: 4)
+            let geometry = SCNGeometry(sources: [source], elements: [lines])
+            geometry.materials = [edgeMaterial]
+            let node = SCNNode(geometry: geometry)
+            node.categoryBitMask = Self.overlayMask
+            node.renderingOrder = 1
+            return node
+        }
+        guard mesh.edgeOwners.count == mesh.edgeSegmentCount else {
+            pieces.first?.node.addChildNode(edges(mesh.edgeSegments, count: mesh.edgeSegmentCount, points: 0 ..< mesh.edgePointCount))
+            return
+        }
+        var segments = [Int: (data: Data, points: Range<Int>)]()
+        mesh.edgeSegments.withUnsafeBytes { raw in
+            let ends = raw.bindMemory(to: UInt32.self)
+            for (s, owner) in mesh.edgeOwners.enumerated() {
+                let (a, b) = (Int(ends[s * 2]), Int(ends[s * 2 + 1]))
+                var mine = segments[Int(owner)] ?? (Data(), min(a, b) ..< max(a, b) + 1)
+                mine.data.append(contentsOf: raw[s * 8 ..< s * 8 + 8])
+                mine.points = min(mine.points.lowerBound, a, b) ..< max(mine.points.upperBound, a + 1, b + 1)
+                segments[Int(owner)] = mine
+            }
+        }
+        for piece in pieces {
+            guard let component = piece.component, let mine = segments[component] else { continue }
+            piece.node.addChildNode(edges(mine.data, count: mine.data.count / 8, points: mine.points))
+        }
+    }
+
+    private static func source(_ data: Data, _ semantic: SCNGeometrySource.Semantic) -> SCNGeometrySource {
+        SCNGeometrySource(data: data, semantic: semantic, vectorCount: data.count / 12, usesFloatComponents: true,
+                          componentsPerVector: 3, bytesPerComponent: 4, dataOffset: 0, dataStride: 12)
+    }
+
+    /// Indices counted from *base* instead of from 0.
+    private static func rebased(_ indices: Data, by base: Int) -> Data {
+        guard base > 0 else { return indices }
+        var out = indices
+        out.withUnsafeMutableBytes { raw in
+            let index = raw.bindMemory(to: UInt32.self)
+            for i in index.indices { index[i] -= UInt32(base) }
+        }
+        return out
+    }
+
+    // MARK: Hiding parts and exploding
+
+    /// Show only some components, and move them apart. The view steps back as they spread, so
+    /// what was in the frame stays in it.
+    func arrange(hidden: Set<Int>, exploded: Float) {
+        guard let mesh, mesh.components.count > 0, hidden != self.hidden || exploded != self.exploded else { return }
+        let was = (box: mesh.bounds(hiding: hidden, exploded: self.exploded), exploded: self.exploded)
+        let hid = hidden != self.hidden
+        self.hidden = hidden
+        self.exploded = exploded
+
+        SCNTransaction.begin()
+        // A drag moves in small steps and needs no easing; a jump (a click on the track) does —
+        // but not an assembly that has only now come into view.
+        SCNTransaction.animationDuration = abs(exploded - was.exploded) > 0.1 && !justShown ? 0.3 : 0
+        justShown = false
+        for piece in pieces {
+            guard let c = piece.component else { continue }
+            if hid { piece.node.isHidden = hidden.contains(c) }
+            if !mesh.apart.isEmpty { piece.node.simdPosition = mesh.apart[c] * exploded }
+        }
+        if exploded != was.exploded {
+            let now = mesh.bounds(hiding: hidden, exploded: exploded)
+            follow(from: was.box, to: now)
+            gridNode?.simdPosition.z = min(0, now.min.z - mesh.boundsMin.z)
+        }
+        SCNTransaction.commit()
+
+        let (apart, wasApart) = (exploded > 0, was.exploded > 0)
+        if apart != wasApart { gridNode?.childNodes.filter { $0.name == Self.heightMark }.forEach { $0.isHidden = apart } }
+        if dimensionsOn, hid || apart != wasApart || showsOnePiece { buildDimensions() }
+    }
+
+    /// Whether what shows is one thing, with a size of its own however far it has moved.
+    private var showsOnePiece: Bool { (mesh?.components.count ?? 0) - hidden.count <= 1 }
+
+    /// Move the camera as what it looks at grows: the same view of it, from further off.
+    private func follow(from old: (min: SIMD3<Float>, max: SIMD3<Float>), to new: (min: SIMD3<Float>, max: SIMD3<Float>)) {
+        guard let view else { return }
+        let before = simd_length(old.max - old.min), after = simd_length(new.max - new.min)
+        guard before > 0, after > 0 else { return }
+        let target = SIMD3<Float>(view.defaultCameraController.target)
+        let moved = target + (new.min + new.max - old.min - old.max) / 2
+        cameraNode.simdPosition = moved + (cameraNode.simdPosition - target) * (after / before)
+        view.defaultCameraController.target = SCNVector3(moved)
     }
 
     // MARK: Grid and dimensions
@@ -868,7 +1078,13 @@ final class ViewerController: NSObject {
         let zMaterial = SCNMaterial()
         zMaterial.lightingModel = .constant
         zMaterial.diffuse.contents = ViewerStyle.color(style.axisZ).platform
-        root.addChildNode(Self.lines([SIMD3(axisAt.x, axisAt.y, z), SIMD3(axisAt.x, axisAt.y, top)], material: zMaterial))
+        // Heights are only true while the part stands on the floor, not exploded above and below it.
+        func height(_ node: SCNNode) {
+            node.name = Self.heightMark
+            node.isHidden = exploded > 0
+            root.addChildNode(node)
+        }
+        height(Self.lines([SIMD3(axisAt.x, axisAt.y, z), SIMD3(axisAt.x, axisAt.y, top)], material: zMaterial))
 
         // Lengths at the heavy lines near the part, in the model's own coordinates.
         let offset = step * 0.9
@@ -886,9 +1102,9 @@ final class ViewerController: NSObject {
         var zm = (z / major).rounded(.up) * major
         while zm <= top - step * 0.5 {
             if abs(zm - z) > step * 0.5 {
-                root.addChildNode(label(PartMesh.format(zm, signed: true),
-                                        at: SIMD3(axisAt.x - offset * 0.7, axisAt.y - offset * 0.7, zm),
-                                        points: 9.5, material: tickMaterial))
+                height(label(PartMesh.format(zm, signed: true),
+                             at: SIMD3(axisAt.x - offset * 0.7, axisAt.y - offset * 0.7, zm),
+                             points: 9.5, material: tickMaterial))
             }
             zm += major
         }
@@ -900,22 +1116,26 @@ final class ViewerController: NSObject {
             material.lightingModel = .constant
             material.isDoubleSided = true
             material.diffuse.contents = ViewerStyle.color(hex).platform
-            root.addChildNode(label(name, at: at, points: 11, material: material, weight: .bold))
+            let mark = label(name, at: at, points: 11, material: material, weight: .bold)
+            if name == "Z" { height(mark) } else { root.addChildNode(mark) }
         }
+        root.simdPosition.z = min(0, mesh.bounds(hiding: hidden, exploded: exploded).min.z - lo.z)
         scene.rootNode.addChildNode(root)
         gridNode = root
         refreshLabels()
     }
 
     /// Overall length, width and height as an engineering drawing shows them: dimension lines
-    /// standing off the part on extension lines, with arrowheads and the size at the middle.
+    /// standing off the part on extension lines, with arrowheads and the size at the middle. They
+    /// measure what shows; an exploded assembly has no such box, so then they go.
     private func buildDimensions() {
         dimensionsNode?.removeFromParentNode()
         dimensionsNode = nil
-        guard let mesh else { return }
-        let lo = mesh.boundsMin, hi = mesh.boundsMax, size = mesh.size
+        refreshLabels()
+        guard let mesh, exploded == 0 || showsOnePiece else { return }
+        let (lo, hi) = mesh.bounds(hiding: hidden, exploded: exploded), size = hi - lo
         // How far the dimension line stands off: clear of the grid's axis numbers too.
-        let gap = max(mesh.radius * 0.16, mesh.gridStep * 2.2)
+        let gap = max(simd_length(size) / 2 * 0.16, PartMesh.gridStep(for: size) * 2.2)
         var lines: [SIMD3<Float>] = []
         let root = SCNNode()
 
@@ -1012,45 +1232,67 @@ final class ViewerController: NSObject {
     func setHighlight(_ faces: [Int]) {
         guard faces != highlighted else { return }
         highlighted = faces
-        for node in [highlightNode, ghostNode] { node?.removeFromParentNode() }
-        highlightNode = nil
-        ghostNode = nil
-        guard let mesh, let partNode, !faces.isEmpty else { return }
-        let (data, count) = mesh.indices(ofFaces: faces)
-        guard count > 0 else { return }
-        let element = SCNGeometryElement(data: data, primitiveType: .triangles, primitiveCount: count, bytesPerIndex: 4)
-        func overlay(_ material: SCNMaterial, order: Int) -> SCNNode {
-            let geometry = SCNGeometry(sources: sources, elements: [element])
-            geometry.materials = [material]
-            let node = SCNNode(geometry: geometry)
-            node.categoryBitMask = Self.overlayMask
-            node.renderingOrder = order
-            partNode.addChildNode(node)
-            return node
+        highlightNodes.forEach { $0.removeFromParentNode() }
+        highlightNodes = []
+        guard let mesh else { return }
+        // On the piece each face is part of, so that a highlight moves and hides with it.
+        let real = faces.filter { $0 >= 1 && $0 <= mesh.faceRanges.count }
+        for (index, faces) in Dictionary(grouping: real, by: { piece(ofTriangle: mesh.faceRanges[$0 - 1].first) }) {
+            let (data, count) = mesh.indices(ofFaces: faces)
+            guard let index, count > 0 else { continue }
+            let piece = pieces[index]
+            let element = SCNGeometryElement(data: Self.rebased(data, by: piece.vertices.lowerBound),
+                                             primitiveType: .triangles, primitiveCount: count, bytesPerIndex: 4)
+            for (material, order) in [(highlightMaterial, 2), (ghostMaterial, 4)] {    // before the floor (5) and labels (10)
+                let geometry = SCNGeometry(sources: piece.sources, elements: [element])
+                geometry.materials = [material]
+                let node = SCNNode(geometry: geometry)
+                node.categoryBitMask = Self.overlayMask
+                node.renderingOrder = order
+                piece.node.addChildNode(node)
+                highlightNodes.append(node)
+            }
         }
-        highlightNode = overlay(highlightMaterial, order: 2)
-        ghostNode = overlay(ghostMaterial, order: 4)      // before the floor (5) and labels (10)
+    }
+
+    /// The piece a triangle is in; they are in triangle order.
+    private func piece(ofTriangle t: Int) -> Int? {
+        var lo = 0, hi = pieces.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if t < pieces[mid].triangles.lowerBound { hi = mid - 1 }
+            else if t >= pieces[mid].triangles.upperBound { lo = mid + 1 }
+            else { return mid }
+        }
+        return nil
     }
 
     /// Frame the whole part from a standard direction, or turn to some faces.
     func apply(_ command: ViewCommand) {
         guard command.token != lastCommand, let mesh, view != nil else { return }
+        let (lo, hi) = mesh.bounds(hiding: hidden, exploded: exploded)
+        let radius = max(simd_length(hi - lo) / 2, 1e-3)
+        if lastCommand == nil {     // a new view: the camera must be somewhere before it can turn
+            look(at: (lo + hi) / 2, radius: radius, from: ViewPreset.iso.direction, up: ViewPreset.iso.up, animated: false)
+        }
         lastCommand = command.token
+        let target = view.map { SIMD3<Float>($0.defaultCameraController.target) } ?? mesh.center
+        var direction = simd_normalize(cameraNode.simdPosition - target)
         switch command.target {
         case .preset(let preset):
-            look(at: mesh.center, radius: mesh.radius, from: preset.direction, up: preset.up, animated: command.animated)
+            look(at: (lo + hi) / 2, radius: radius, from: preset.direction, up: preset.up, animated: command.animated)
+        case .visible:
+            look(at: (lo + hi) / 2, radius: radius, from: direction, up: SIMD3(0, 0, 1), animated: command.animated)
         case .faces(let faces):
-            guard let region = mesh.region(ofFaces: faces) else { return }
+            guard let region = mesh.region(ofFaces: faces, exploded: exploded) else { return }
             // Keep the angle the user chose unless the faces turn away from it; then swing round
             // toward them. Come close enough to see them, never so close the part is lost.
-            let target = view.map { SIMD3<Float>($0.defaultCameraController.target) } ?? mesh.center
-            var direction = simd_normalize(cameraNode.simdPosition - target)
             if simd_length(region.facing) > 0.5 {
                 let facing = simd_normalize(region.facing)
                 if simd_dot(direction, facing) < 0.2 { direction = simd_normalize(facing * 1.5 + direction) }
             }
-            let radius = min(max(region.radius * 2.5, mesh.radius * 0.3), mesh.radius)
-            look(at: region.center, radius: radius, from: direction, up: SIMD3(0, 0, 1), animated: true)
+            let near = min(max(region.radius * 2.5, mesh.radius * 0.3), radius)
+            look(at: region.center, radius: near, from: direction, up: SIMD3(0, 0, 1), animated: true)
         #if DEBUG
         case .orbit(let degrees, let seconds):
             orbit(degrees: degrees, seconds: seconds)
@@ -1119,7 +1361,8 @@ final class ViewerController: NSObject {
     }
 
     func pick(at point: CGPoint) {
-        onPick(hit(at: point).flatMap { mesh?.face(ofTriangle: $0.faceIndex) })
+        guard let hit = hit(at: point), let piece = pieces.first(where: { $0.node === hit.node }) else { return onPick(nil) }
+        onPick(mesh?.face(ofTriangle: piece.triangles.lowerBound + hit.faceIndex))
     }
 
     /// Double-click: turn to face that point and orbit around it from now on.
@@ -1135,12 +1378,12 @@ final class ViewerController: NSObject {
     }
 
     private func hit(at point: CGPoint) -> SCNHitTestResult? {
-        guard let view, let partNode else { return nil }
+        guard let view else { return nil }
         return view.hitTest(point, options: [
             .searchMode: SCNHitTestSearchMode.closest.rawValue,
             .categoryBitMask: Self.partMask,
             .backFaceCulling: false,
-        ]).first { $0.node === partNode }
+        ]).first
     }
 
     #if os(iOS)

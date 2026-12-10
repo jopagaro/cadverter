@@ -14,11 +14,16 @@ struct ServerConfig: Decodable, Equatable {
     var design: Bool?
     /// The engine can make 2D drawings (`POST /design` with `"kind": "drawing"`).
     var drawing: Bool?
+    /// A design session can also build an assembly of several named parts.
+    var assemblies: Bool?
+    /// A drawing session can also make a set of sheets, and drawings save as PDF.
+    var drawingSets: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case providers, tools, design, drawing
+        case providers, tools, design, drawing, assemblies
         case localOnly = "local_only"
         case maxFileMB = "max_file_mb"
+        case drawingSets = "drawing_sets"
     }
 
     func info(for provider: AIProvider) -> ProviderInfo? { providers?[provider.rawValue] }
@@ -116,6 +121,41 @@ struct PartSummary: Decodable, Equatable {
     }
 }
 
+/// One row of an assembly's parts list: a part, and how many copies of it are fitted.
+struct AssemblyComponent: Decodable, Equatable {
+    var name: String?
+    var quantity: Int?
+    var color: String?          // "#8aa0b4"
+    var material: String?
+}
+
+/// One sheet of a set of drawings.
+struct DrawingSheet: Decodable, Equatable {
+    var number: String?         // "A-101"
+    var title: String?          // "GROUND FLOOR PLAN"
+    var size: String?           // "A3"
+    var scale: String?          // "1:100"
+
+    /// "A-101 · GROUND FLOOR PLAN"
+    var label: String { [number, title].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ") }
+
+    /// "A3 at 1:100", or as much of it as is known.
+    var paper: String? { Self.paper(size: size, scale: scale) }
+
+    static func paper(size: String?, scale: String?) -> String? {
+        let size = size.map { $0.replacingOccurrences(of: "_", with: " ") }
+        let known = [size, scale].compactMap { $0 }.filter { !$0.isEmpty }
+        return known.isEmpty ? nil : known.joined(separator: " at ")
+    }
+
+    /// Where to be in a set that has been redrawn: the sheet with the number that was open, or
+    /// the one now in its place if that number is gone.
+    static func index(keeping number: String?, at index: Int, in sheets: [DrawingSheet]) -> Int {
+        if let number, let same = sheets.firstIndex(where: { $0.number == number }) { return same }
+        return min(max(index, 0), max(sheets.count - 1, 0))
+    }
+}
+
 /// `POST /convert` — and `POST /design`, and the `part` event a design chat streams each time
 /// the model builds the part.
 struct ConvertResponse: Decodable, Equatable {
@@ -135,9 +175,15 @@ struct ConvertResponse: Decodable, Equatable {
     var version: Int?
     /// A design session that makes a 2D drawing (shown by `GET /drawing`) instead of a part.
     var drawing: Bool?
+    /// Several named parts fitted together, and the list of them.
+    var assembly: Bool?
+    var components: [AssemblyComponent]?
+    /// The sheets of a set of drawings, in order. A single drawing has none.
+    var sheets: [DrawingSheet]?
 
     enum CodingKeys: String, CodingKey {
         case hsd, tier0, images, format, filename, units, summary, design, version, drawing
+        case assembly, components, sheets
         case sessionId = "session_id"
         case isMesh = "is_mesh"
     }

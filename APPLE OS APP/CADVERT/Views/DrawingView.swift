@@ -14,8 +14,11 @@ struct DrawingPanel: View {
     var body: some View {
         @Bindable var model = model
         ZStack {
-            DrawingCanvas(drawing: model.drawing, dark: p.isDark, foreground: p.text, fitRequest: fitRequest)
-
+            DrawingCanvas(drawing: model.drawing, dark: p.isDark, foreground: p.text, fitRequest: fitRequest,
+                          turnPage: { model.showSheet(model.sheetIndex + $0) })
+                .opacity(model.currentSheet != nil && model.meshState != .ready ? 0.3 : 1)     // the sheet before, until this one comes
+                .accessibilityElement()
+                .accessibilityLabel(model.currentSheet.map { "Sheet \($0.label)" } ?? "Drawing")
             switch model.meshState {
             case .loading:
                 VStack(spacing: 10) {
@@ -29,11 +32,11 @@ struct DrawingPanel: View {
                         .multilineTextAlignment(.center).frame(maxWidth: 320)
                     Button("Try Again") { model.loadDrawing() }.buttonStyle(GhostButtonStyle())
                 }
-            case .ready:
-                overlays
-            case .none:
+            case .ready, .none:
                 EmptyView()
             }
+            // A set's other sheets stay in reach while one loads, or if one won't.
+            if model.meshState == .ready || (model.meshState != .none && model.currentSheet != nil) { overlays }
         }
         .background(p.bg)
         .clipped()
@@ -49,13 +52,19 @@ struct DrawingPanel: View {
         VStack(spacing: 0) {
             HStack(alignment: .top) {
                 DrawingTools { fitRequest += 1 }
-                Spacer()
+                Spacer(minLength: 8)
+                if let session = model.session, session.isSet {
+                    SheetSwitcher(sheets: session.sheets, index: model.sheetIndex, show: model.showSheet)
+                }
             }
             Spacer()
             HStack(alignment: .bottom) {
-                Text(hint).typo(10, .medium).foregroundStyle(p.textDim)
+                ViewThatFits(in: .horizontal) {     // the sheet's name comes first where there isn't room for both
+                    Text(hint).typo(10, .medium).foregroundStyle(p.textDim).lineLimit(1)
+                    Color.clear.frame(width: 0, height: 0)
+                }
                 Spacer()
-                if let drawing = model.drawing { legend(drawing) }
+                if let drawing = model.drawing, model.meshState == .ready { legend(drawing) }
             }
         }
         .padding(10)
@@ -64,7 +73,10 @@ struct DrawingPanel: View {
     private func legend(_ drawing: DrawingPreview) -> some View {
         let s = model.session?.summary
         return VStack(alignment: .trailing, spacing: 2) {
-            if let sheet = s?.sheet, let scale = s?.scale {
+            if let sheet = model.currentSheet {
+                if let title = sheet.title, !title.isEmpty { Text(title).lineLimit(1) }
+                Text(sheet.paper ?? drawing.sizeLabel).foregroundStyle(p.textMuted)
+            } else if let sheet = s?.sheet, let scale = s?.scale {
                 Text("\(sheet.replacingOccurrences(of: "_", with: " ")) at \(scale)")
             } else {
                 Text(drawing.sizeLabel)
@@ -82,6 +94,67 @@ struct DrawingPanel: View {
         return "Drag to pan · Scroll to zoom · Double-click to fit"
         #else
         return "Drag to pan · Pinch to zoom · Double-tap to fit"
+        #endif
+    }
+}
+
+/// Which sheet of a set is open: the one before, a menu of them all, and the one after.
+struct SheetSwitcher: View {
+    var sheets: [DrawingSheet]
+    var index: Int
+    var show: (Int) -> Void
+    @Environment(\.palette) private var p
+
+    var body: some View {
+        HStack(spacing: 0) {
+            step(-1, "chevron.left", "Previous sheet")
+            Menu {
+                Picker("Sheet", selection: Binding(get: { index }, set: { show($0) })) {
+                    ForEach(sheets.indices, id: \.self) { i in
+                        Text(sheets[i].label.isEmpty ? "Sheet \(i + 1)" : sheets[i].label).tag(i)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                HStack(spacing: 6) {
+                    Text(sheet.number ?? "Sheet").typo(10.5, .semibold).foregroundStyle(p.text)
+                    Text("\(index + 1) of \(sheets.count)").typo(10.5, .medium).foregroundStyle(p.textMuted)
+                        .monospacedDigit()
+                    Image(systemName: "chevron.down").font(.system(size: 7, weight: .bold)).foregroundStyle(p.textMuted)
+                }
+                .padding(.horizontal, 4).frame(height: 22)
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Choose a sheet")
+            .accessibilityLabel("Sheet \(sheet.label), \(index + 1) of \(sheets.count)")
+            .accessibilityHint("Choose another sheet")
+            step(1, "chevron.right", "Next sheet")
+        }
+        .viewerBar(p)
+    }
+
+    private var sheet: DrawingSheet { sheets.indices.contains(index) ? sheets[index] : DrawingSheet() }
+
+    @ViewBuilder
+    private func step(_ by: Int, _ symbol: String, _ name: String) -> some View {
+        let there = sheets.indices.contains(index + by)
+        Button { show(index + by) } label: {
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold)).foregroundStyle(p.textMuted)
+                .frame(width: 26, height: 22).contentShape(Rectangle())
+                .opacity(there ? 1 : 0.35)
+        }
+        .buttonStyle(.plain)
+        .disabled(!there)
+        .help(name)
+        .accessibilityLabel(name)
+        #if os(iOS)
+        // On the Mac these belong to the View menu's items.
+        .keyboardShortcut(by < 0 ? "[" : "]", modifiers: .command)
         #endif
     }
 }
@@ -124,11 +197,15 @@ private struct DrawingTools: View {
             .fixedSize()
             .padding(.horizontal, 8).frame(height: 22)
             .disabled(model.exporting != nil)
-            .help("Save the drawing as a DXF for AutoCAD and other CAD programs, or as an SVG")
+            .help(help)
         }
-        .padding(.horizontal, 3)
-        .background(p.surface.opacity(0.92), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(p.border, lineWidth: 1))
+        .viewerBar(p)
+    }
+
+    private var help: String {
+        model.session?.isSet == true
+            ? "Save all the sheets as one PDF or as DXF files, or this sheet by itself"
+            : "Save the drawing as a DXF for AutoCAD and other CAD programs, or to print"
     }
 }
 
@@ -218,6 +295,9 @@ enum DrawingRenderer {
 private struct FitKey: Equatable {
     var session: String
     var version: Int
+    var sheet: Int
+
+    init(_ d: DrawingPreview) { (session, version, sheet) = (d.sessionId, d.version, d.index) }
 }
 
 struct DrawingCanvas {
@@ -225,6 +305,8 @@ struct DrawingCanvas {
     var dark: Bool
     var foreground: Color
     var fitRequest: Int
+    /// Go this many sheets on (the arrow and page keys, while the drawing has the keyboard).
+    var turnPage: (Int) -> Void = { _ in }
 }
 
 #if os(macOS)
@@ -232,6 +314,7 @@ extension DrawingCanvas: NSViewRepresentable {
     func makeNSView(context: Context) -> DrawingNSView { DrawingNSView() }
 
     func updateNSView(_ view: DrawingNSView, context: Context) {
+        view.turnPage = turnPage
         view.update(drawing: drawing, dark: dark, foreground: NSColor(foreground).cgColor, fitRequest: fitRequest)
     }
 }
@@ -247,12 +330,14 @@ final class DrawingNSView: NSView {
     /// Set once the user pans or zooms; until then a resize keeps the drawing fitted.
     private var moved = false
 
+    var turnPage: (Int) -> Void = { _ in }
+
     override var isFlipped: Bool { false }
     override var isOpaque: Bool { false }
     override var acceptsFirstResponder: Bool { true }
 
     func update(drawing: DrawingPreview?, dark: Bool, foreground: CGColor, fitRequest: Int) {
-        let key = drawing.map { FitKey(session: $0.sessionId, version: $0.version) }
+        let key = drawing.map(FitKey.init)
         if key != fitted || fitRequest != self.fitRequest { needsFit = true }
         self.drawing = drawing
         self.dark = dark
@@ -270,7 +355,7 @@ final class DrawingNSView: NSView {
         guard let d = drawing, let ctx = NSGraphicsContext.current?.cgContext else { return }
         if needsFit, bounds.width > 1, bounds.height > 1 {
             camera.fit(d.bounds, in: bounds.size)
-            fitted = FitKey(session: d.sessionId, version: d.version)
+            fitted = FitKey(d)
             needsFit = false
             moved = false
         }
@@ -294,6 +379,14 @@ final class DrawingNSView: NSView {
 
     override func magnify(with event: NSEvent) {
         zoom(by: 1 + event.magnification, at: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.specialKey {
+        case .leftArrow, .upArrow, .pageUp: turnPage(-1)
+        case .rightArrow, .downArrow, .pageDown: turnPage(1)
+        default: super.keyDown(with: event)
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -347,7 +440,7 @@ final class DrawingUIView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
     func update(drawing: DrawingPreview?, dark: Bool, foreground: CGColor, fitRequest: Int) {
-        let key = drawing.map { FitKey(session: $0.sessionId, version: $0.version) }
+        let key = drawing.map(FitKey.init)
         if key != fitted || fitRequest != self.fitRequest { needsFit = true }
         self.drawing = drawing
         self.dark = dark
@@ -366,7 +459,7 @@ final class DrawingUIView: UIView {
         guard let d = drawing, let ctx = UIGraphicsGetCurrentContext() else { return }
         if needsFit, bounds.width > 1, bounds.height > 1 {
             camera.fit(d.bounds, in: bounds.size)
-            fitted = FitKey(session: d.sessionId, version: d.version)
+            fitted = FitKey(d)
             needsFit = false
             moved = false
         }

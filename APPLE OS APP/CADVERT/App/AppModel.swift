@@ -59,11 +59,23 @@ final class AppModel {
     /// A drawing session's drawing, for the 2D view. Its loading state is `meshState`, which
     /// stands for whichever view the session shows.
     var drawing: DrawingPreview?
+    /// Which sheet of a set is open, counting from 0.
+    var sheetIndex = 0
+    /// The sheets loaded so far, of the set as it is now.
+    private var loadedSheets: [Int: DrawingPreview] = [:]
     var meshState: MeshState = .none
     var selectedFace: FaceInfo?
     /// What the last answer pointed to in the view, until a click or the card's × clears it.
     var answerHighlight: ViewerHighlight?
     var highlightedFaces: [Int] = []
+    /// An assembly's parts list, for the sidebar; empty for a single part.
+    var parts: [AssemblyPart] = []
+    /// The part chosen in the list, or the one the clicked face is on.
+    var selectedPart: AssemblyPart?
+    /// Parts (by their place in the list) not shown in the view.
+    var hiddenParts: Set<AssemblyPart.ID> = []
+    /// How far the assembly is pulled apart in the view: 0 together, 1 all the way.
+    var explode = 0.0
     var viewCommand = ViewCommand(preset: .iso, animated: false)
     /// Bumped to move keyboard focus to the question field.
     var inputFocusRequest = 0
@@ -411,6 +423,7 @@ final class AppModel {
             processing?.percent = 98
             let elapsed = processing?.elapsed ?? 0
             session = PartSession(r)
+            listParts()
             transcript = [
                 .system(id: UUID(), text: session!.systemSummaryLine),
                 .chips(id: UUID(), questions: SuggestedQuestions.for(session!)),
@@ -479,7 +492,12 @@ final class AppModel {
         doneLabel = nil
         mesh = nil
         drawing = nil
+        loadedSheets = [:]
+        sheetIndex = 0
         meshState = .none
+        parts = []
+        hiddenParts = []
+        explode = 0
         clearSelection()
     }
 
@@ -503,8 +521,8 @@ final class AppModel {
             let r = try await client.design(kind: kind)
             session = PartSession(r)
             transcript = [
-                .system(id: UUID(), text: session!.systemSummaryLine),
-                .chips(id: UUID(), questions: kind == .drawing ? SuggestedDrawings.all : SuggestedDesigns.all),
+                .system(id: UUID(), text: kind.introduction(serverConfig)),
+                .chips(id: UUID(), questions: kind == .drawing ? SuggestedDrawings.for(serverConfig) : SuggestedDesigns.for(serverConfig)),
             ]
             inputFocusRequest += 1
         } catch {
@@ -513,11 +531,17 @@ final class AppModel {
     }
 
     /// The model built (or rebuilt) the design: show the new part in place of the old one.
-    private func applyBuiltPart(_ r: ConvertResponse, recipe: Data?) {
+    func applyBuiltPart(_ r: ConvertResponse, recipe: Data?) {
         guard session?.id == r.sessionId else { return }
+        let sheet = currentSheet?.number
         session = PartSession(r)
         designRecipe = recipe
         clearSelection()
+        // A set that was revised stays open at the sheet it was at; an assembly shows whole.
+        loadedSheets = [:]
+        sheetIndex = DrawingSheet.index(keeping: sheet, at: sheetIndex, in: session?.sheets ?? [])
+        hiddenParts = []
+        listParts()
         if session?.isDrawing == true { loadDrawing() } else { loadMesh() }
     }
 
@@ -531,6 +555,7 @@ final class AppModel {
             session = PartSession(r)
             designRecipe = recipe
             transcript = kept
+            listParts()
             if session?.hasPart == true {
                 if kind == .drawing { loadDrawing() } else { loadMesh() }
             }
@@ -543,21 +568,41 @@ final class AppModel {
 
     func loadDrawing() {
         guard let client, let id = session?.id else { return }
-        let version = session?.version ?? 0
+        let version = session?.version ?? 0, index = sheetIndex, isSet = session?.isSet == true
+        if let loaded = loadedSheets[index] {
+            drawing = loaded
+            meshState = .ready
+            return
+        }
         meshState = .loading
         Task {
             do {
-                var d = try await client.drawing(sessionId: id)
+                var d = try await client.drawing(sessionId: id, sheet: isSet ? index : nil)
                 // A drawing redrawn while this was loading has a newer one on its way.
                 guard session?.id == id, session?.version == version else { return }
                 d.version = version
+                d.index = index
+                loadedSheets[index] = d
+                guard sheetIndex == index else { return }      // another sheet was chosen meanwhile
                 drawing = d
                 meshState = .ready
             } catch {
-                guard session?.id == id, session?.version == version else { return }
+                guard session?.id == id, session?.version == version, sheetIndex == index else { return }
                 meshState = .failed(error.localizedDescription)
             }
         }
+    }
+
+    /// The sheet of a set that is open; nil for a single drawing.
+    var currentSheet: DrawingSheet? {
+        guard let sheets = session?.sheets, sheets.indices.contains(sheetIndex) else { return nil }
+        return sheets[sheetIndex]
+    }
+
+    func showSheet(_ index: Int) {
+        guard let session, session.sheets.indices.contains(index), index != sheetIndex else { return }
+        sheetIndex = index
+        loadDrawing()
     }
 
     // MARK: - 3D view
@@ -573,6 +618,7 @@ final class AppModel {
                 guard session?.id == id, session?.version == version else { return }
                 m.version = version
                 mesh = m
+                listParts()
                 meshState = .ready
                 viewCommand = ViewCommand(preset: .iso, animated: false)
             } catch {
@@ -592,6 +638,7 @@ final class AppModel {
             let info = try? await client.faceInfo(sessionId: s.id, faceId: face)
             guard pendingPick == face, session?.id == s.id else { return }
             selectedFace = info
+            selectedPart = part(ofFace: face)
             highlightedFaces = info?.featureFaces ?? [face]
         }
     }
@@ -599,17 +646,81 @@ final class AppModel {
     func clearSelection() {
         pendingPick = nil
         selectedFace = nil
+        selectedPart = nil
         answerHighlight = nil
         highlightedFaces = []
     }
 
     /// Light up what an answer points to and turn the view to it.
     func show(_ highlight: ViewerHighlight) {
-        pendingPick = nil
-        selectedFace = nil
+        clearSelection()
+        // What an answer points to must show, whatever was hidden before.
+        let components = Set(highlight.faces.compactMap { mesh?.component(ofFace: $0) })
+        for part in parts where !components.isDisjoint(with: part.copies) { hiddenParts.remove(part.id) }
         answerHighlight = highlight
         highlightedFaces = highlight.faces
         viewCommand = ViewCommand(faces: highlight.faces)
+    }
+
+    // MARK: - An assembly's parts
+
+    private func listParts() {
+        guard session?.isAssembly == true || (mesh?.components.count ?? 0) > 1 else { parts = []; return }
+        let current = mesh.flatMap { $0.sessionId == session?.id && $0.version == session?.version ? $0 : nil }
+        parts = AssemblyPart.list(session?.components, mesh: current)
+    }
+
+    private func part(ofFace face: Int) -> AssemblyPart? {
+        mesh?.component(ofFace: face).flatMap { c in parts.first { $0.copies.contains(c) } }
+    }
+
+    /// Whether there is anything to pull apart.
+    var canExplode: Bool { (mesh?.components.count ?? 0) > 1 && !parts.isEmpty }
+    /// The same for the view: an engine with no components leaves the slider out and this at 0.
+    var exploded: Double { canExplode ? explode : 0 }
+
+    /// The hidden parts' copies, as the view counts them.
+    var hiddenComponents: Set<Int> { Set(parts.filter { hiddenParts.contains($0.id) }.flatMap(\.copies)) }
+
+    /// The overall size of what shows, at the size it is (not as exploded).
+    var shownSize: SIMD3<Float> {
+        guard let box = mesh?.bounds(hiding: hiddenComponents) else { return .zero }
+        return box.max - box.min
+    }
+
+    var shownSizeNote: String? {
+        switch (!hiddenParts.isEmpty, exploded > 0) {
+        case (true, _): return "Of the parts shown, as assembled"
+        case (false, true): return "As assembled"
+        default: return nil
+        }
+    }
+
+    /// Choose a part in the list: light up every copy of it. Choosing it again lets go.
+    func select(_ part: AssemblyPart) {
+        let again = selectedPart?.id == part.id && selectedFace == nil
+        clearSelection()
+        guard !again, let mesh else { return }
+        selectedPart = part
+        hiddenParts.remove(part.id)
+        highlightedFaces = part.copies.flatMap { c in mesh.components[c].faces.map { $0 + 1 } }
+    }
+
+    func setHidden(_ part: AssemblyPart, _ hidden: Bool) {
+        if hidden { hiddenParts.insert(part.id) } else { hiddenParts.remove(part.id) }
+        if hidden, selectedPart?.id == part.id { clearSelection() }
+    }
+
+    /// Show one part (all its copies) by itself, close up.
+    func isolate(_ part: AssemblyPart) {
+        hiddenParts = Set(parts.map(\.id)).subtracting([part.id])
+        clearSelection()
+        viewCommand = .visible
+    }
+
+    func showAllParts() {
+        hiddenParts = []
+        viewCommand = .visible
     }
 
     /// Save exactly what the 3D view shows, at twice its on-screen size.
@@ -640,15 +751,16 @@ final class AppModel {
         }
     }
 
-    /// The part as a file for another program — a slicer, a web page, a spreadsheet.
-    func export(_ kind: PartExport) async {
+    /// The part as a file for another program — a slicer, a web page, a spreadsheet. *sheet*
+    /// is the one sheet of a set to save, rather than all of them.
+    func export(_ kind: PartExport, sheet: Int? = nil) async {
         guard let client, let s = session, exporting == nil else { return }
         exporting = kind
         defer { exporting = nil }
         do {
-            let data = try await client.export(sessionId: s.id, kind: kind)
+            let data = try await client.export(sessionId: s.id, kind: kind, sheet: sheet)
             guard session?.id == s.id else { return }
-            let name = kind.filename(for: s.stem)
+            let name = kind.filename(for: s.stem, sheet: sheet.flatMap { s.sheets.indices.contains($0) ? s.sheets[$0].number ?? "\($0 + 1)" : nil })
             fileExport = ExportDocument(name: name, files: [(name, data)], type: kind.contentType,
                                         saved: "\(kind.shortName) saved")
             showFileExporter = true
@@ -659,9 +771,14 @@ final class AppModel {
 
     /// Start a question about the selected face; the user can send it as is or edit it.
     func askAboutSelection() {
-        guard let f = selectedFace else { return }
-        let subject = f.feature.map { "\($0) (\(f.id))" } ?? "face \(f.id)"
-        draft = "Tell me about \(subject)" + (f.component.map { " in \($0)" } ?? "") + "."
+        if let f = selectedFace {
+            let subject = f.feature.map { "\($0) (\(f.id))" } ?? "face \(f.id)"
+            draft = "Tell me about \(subject)" + ((f.component ?? selectedPart?.name).map { " in \($0)" } ?? "") + "."
+        } else if let part = selectedPart {
+            draft = "Tell me about the \(part.name)."
+        } else {
+            return
+        }
         inputFocusRequest += 1
     }
 
@@ -719,7 +836,8 @@ final class AppModel {
             stream = appleChat.stream(question: text, part: session, client: client)
         } else {
             stream = client.chat(sessionId: session.id, history: history, provider: provider,
-                                 apiKey: settings.currentKey, model: settings.currentModel)
+                                 apiKey: settings.currentKey, model: settings.currentModel,
+                                 sheet: currentSheet == nil ? nil : sheetIndex)
         }
         Task { await self.consume(stream, text: text, userId: userMsg.id, typingId: typing.id) }
     }

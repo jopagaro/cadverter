@@ -63,21 +63,10 @@ struct EmptyStateView: View {
                     .buttonStyle(PrimaryButtonStyle())
                     .padding(.top, 8)
             }
-            HStack(spacing: 8) {
-                if model.serverConfig?.design == true {
-                    Button { Task { await model.newDesign(.part) } } label: {
-                        Label("Or design a new part", systemImage: "wand.and.stars")
-                    }
-                    .buttonStyle(GhostButtonStyle())
-                    .disabled(!model.canDesign)
-                }
-                if model.serverConfig?.drawing == true {
-                    Button { Task { await model.newDesign(.drawing) } } label: {
-                        Label("Make a drawing", systemImage: "pencil.and.ruler")
-                    }
-                    .buttonStyle(GhostButtonStyle())
-                    .disabled(!model.canDraw)
-                }
+            // Side by side where there is room, one above the other on an iPhone.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { startButtons }
+                VStack(spacing: 8) { startButtons }
             }
             .padding(.top, isCompact ? 2 : 8)
             Button("New here? See how it works →") { model.sheet = .about }
@@ -88,6 +77,28 @@ struct EmptyStateView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(40)
+    }
+
+    @ViewBuilder
+    private var startButtons: some View {
+        if model.serverConfig?.design == true {
+            Button { Task { await model.newDesign(.part) } } label: {
+                Label(model.serverConfig?.assemblies == true ? "Or design a part or assembly" : "Or design a new part",
+                      systemImage: "wand.and.stars")
+                    .fixedSize()
+            }
+            .buttonStyle(GhostButtonStyle())
+            .disabled(!model.canDesign)
+        }
+        if model.serverConfig?.drawing == true {
+            Button { Task { await model.newDesign(.drawing) } } label: {
+                Label(model.serverConfig?.drawingSets == true ? "Make a drawing or plans" : "Make a drawing",
+                      systemImage: "pencil.and.ruler")
+                    .fixedSize()
+            }
+            .buttonStyle(GhostButtonStyle())
+            .disabled(!model.canDraw)
+        }
     }
 }
 

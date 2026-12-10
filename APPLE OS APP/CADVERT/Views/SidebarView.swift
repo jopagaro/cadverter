@@ -109,9 +109,9 @@ struct DesignButton: View {
                     .foregroundStyle(hover ? p.accent : p.textMuted)
                     .frame(width: 16)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(kind == .drawing ? "Make a 2D drawing" : "Design a new part")
-                        .typo(12, .medium).foregroundStyle(p.text)
-                    Text(kind == .drawing ? "Describe it and AI draws a DXF" : "Describe it and AI builds the solid")
+                    Text(title).typo(12, .medium).foregroundStyle(p.text)
+                    Text(kind == .drawing ? (more ? "Describe it and AI draws it" : "Describe it and AI draws a DXF")
+                                          : (more ? "Describe it and AI builds it" : "Describe it and AI builds the solid"))
                         .typo(10, .medium).foregroundStyle(p.textDim)
                 }
                 Spacer(minLength: 0)
@@ -127,8 +127,22 @@ struct DesignButton: View {
         .opacity(enabled ? 1 : 0.5)
         .onHover { hover = $0 }
         .animation(.easeOut(duration: 0.15), value: hover)
-        .help(kind == .drawing ? "Start a new 2D drawing from a description"
-                               : "Start a new part from a description")
+        .help(kind == .drawing ? (more ? "Start a new 2D drawing, or a whole set of plans, from a description"
+                                       : "Start a new 2D drawing from a description")
+                               : (more ? "Start a new part, or an assembly of several, from a description"
+                                       : "Start a new part from a description"))
+    }
+
+    /// Whether the engine makes assemblies (or sets of drawings) as well as single ones.
+    private var more: Bool {
+        (kind == .drawing ? model.serverConfig?.drawingSets : model.serverConfig?.assemblies) == true
+    }
+
+    private var title: String {
+        switch kind {
+        case .part: return more ? "New part or assembly" : "Design a new part"
+        case .drawing: return more ? "New drawing or plans" : "Make a 2D drawing"
+        }
     }
 }
 
@@ -162,13 +176,17 @@ struct PartInfoCard: View {
     var body: some View {
         let s = session.summary
         VStack(alignment: .leading, spacing: 0) {
-            SectionLabel(text: session.isDrawing ? "Drawing Info" : "Part Info").padding(.bottom, 10)
+            SectionLabel(text: session.isDrawing ? "Drawing Info" : session.isAssembly ? "Assembly Info" : "Part Info")
+                .padding(.bottom, 10)
 
             InfoRow(key: "File") { Text(session.filename).lineLimit(1).truncationMode(.middle) }
             InfoRow(key: "Format") { Badge(text: session.format, style: session.isMesh ? .orange : .blue) }
             if let schema = s.schema, !schema.isEmpty { InfoRow(key: "Schema") { Text(schema) } }
             InfoRow(key: "Units") { Text(session.units) }
-            if session.isDrawing {
+            if session.isAssembly, session.partCount > 0 { InfoRow(key: "Parts") { Text("\(session.partCount)") } }
+            if session.isSet {
+                InfoRow(key: "Sheets") { Text("\(session.sheets.count)") }
+            } else if session.isDrawing {
                 if let n = s.entities { InfoRow(key: "Entities") { Text("\(n)") } }
                 if let n = s.layers { InfoRow(key: "Layers") { Text("\(n)") } }
                 if let sheet = s.sheet {
@@ -184,6 +202,9 @@ struct PartInfoCard: View {
                 InfoRow(key: "Triangles") { Text((s.triangles ?? 0).formatted()) }
                 InfoRow(key: "Analysis") { Badge(text: "mesh only", style: .orange) }
             }
+
+            if session.isSet { SheetList(sheets: session.sheets).padding(.top, 10) }
+            if !model.parts.isEmpty { PartsList(parts: model.parts).padding(.top, 10) }
 
             let feats = s.sortedFeatures
             if !feats.isEmpty {

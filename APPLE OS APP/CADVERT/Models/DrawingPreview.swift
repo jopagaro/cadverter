@@ -21,6 +21,8 @@ struct DrawingPreview {
     var sessionId: String
     /// Which drawing of the session this is: each redraw keeps the session and bumps it.
     var version = 0
+    /// Which sheet of the set it is, counting from 0.
+    var index = 0
     var units: String
     var bounds: CGRect
     /// The paper, when the drawing is on a sheet: shown white in either appearance.

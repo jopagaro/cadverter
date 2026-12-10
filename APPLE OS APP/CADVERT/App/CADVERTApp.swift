@@ -96,10 +96,10 @@ struct AppCommands: Commands {
                 .keyboardShortcut("o", modifiers: .command)
             Button("New Session") { model.newSession() }
                 .keyboardShortcut("n", modifiers: .command)
-            Button("Design a New Part") { Task { await model.newDesign(.part) } }
+            Button(model.serverConfig?.assemblies == true ? "Design a New Part or Assembly" : "Design a New Part") { Task { await model.newDesign(.part) } }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
                 .disabled(!model.canDesign || model.streaming)
-            Button("Make a New Drawing") { Task { await model.newDesign(.drawing) } }
+            Button(model.serverConfig?.drawingSets == true ? "Make a New Drawing or Set of Plans" : "Make a New Drawing") { Task { await model.newDesign(.drawing) } }
                 .keyboardShortcut("n", modifiers: [.command, .option])
                 .disabled(!model.canDraw || model.streaming)
         }
@@ -107,7 +107,7 @@ struct AppCommands: Commands {
             Button("Export HSD…") { model.showHSDExporter = true }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
                 .disabled(model.session?.hasPart != true)
-            Menu(model.session?.isDrawing == true ? "Export Drawing" : "Export Part") { PartExportItems(model: model) }
+            Menu(exportTitle) { PartExportItems(model: model) }
                 .disabled(model.session?.hasPart != true || model.exporting != nil)
             Button("Copy HSD") { model.copyHSD() }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
@@ -125,6 +125,16 @@ struct AppCommands: Commands {
             Button("Engine Log…") { model.refreshEngineLog(); model.sheet = .engineLog }
         }
         CommandGroup(after: .toolbar) {
+            let sheets = model.session?.sheets ?? []
+            Button("Previous Sheet") { model.showSheet(model.sheetIndex - 1) }
+                .keyboardShortcut("[", modifiers: .command)
+                .disabled(!sheets.indices.contains(model.sheetIndex - 1))
+            Button("Next Sheet") { model.showSheet(model.sheetIndex + 1) }
+                .keyboardShortcut("]", modifiers: .command)
+                .disabled(!sheets.indices.contains(model.sheetIndex + 1))
+            Button("Show All Parts") { model.showAllParts() }
+                .disabled(model.hiddenParts.isEmpty)
+            Divider()
             Picker("Theme", selection: Binding(get: { model.settings.theme }, set: { model.settings.theme = $0 })) {
                 ForEach(ThemePreference.allCases) { t in Text(t.label).tag(t) }
             }
@@ -135,6 +145,11 @@ struct AppCommands: Commands {
             Divider()
             Button("Acknowledgements") { model.sheet = .acknowledgements }
         }
+    }
+
+    private var exportTitle: String {
+        guard let session = model.session else { return "Export Part" }
+        return session.isSet ? "Export Drawings" : session.isDrawing ? "Export Drawing" : session.isAssembly ? "Export Assembly" : "Export Part"
     }
 }
 #endif

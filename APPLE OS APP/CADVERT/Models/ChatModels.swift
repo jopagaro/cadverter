@@ -104,11 +104,26 @@ struct PartSession: Equatable {
     var version: Int
     /// A 2D drawing (a DXF) rather than a part: one the model is making, or one the user opened.
     var isDrawing: Bool
+    /// What an assembly is made of, one row per part; empty for a single part.
+    var components: [AssemblyComponent]
+    /// Several parts fitted together, as the engine says or its product tree shows.
+    var isAssembly: Bool
+    /// The sheets of a set of drawings; empty for a single drawing.
+    var sheets: [DrawingSheet]
 
     init(_ r: ConvertResponse) {
         id = r.sessionId; filename = r.filename; hsd = r.hsd; tier0 = r.tier0; images = r.images
         format = r.format; isMesh = r.isMesh; units = r.units; summary = r.summary
         isDesign = r.design ?? false; version = r.version ?? 0; isDrawing = r.drawing ?? false
+        components = r.components ?? []; sheets = isDrawing ? r.sheets ?? [] : []
+        isAssembly = !isDrawing && (r.assembly ?? ((r.summary.components ?? 0) > 1))
+    }
+
+    var isSet: Bool { !sheets.isEmpty }
+
+    /// How many parts are fitted, counting every copy; 0 when it isn't an assembly.
+    var partCount: Int {
+        summary.components ?? (isAssembly ? components.reduce(0) { $0 + ($1.quantity ?? 1) } : 0)
     }
 
     var kind: DesignKind { isDrawing ? .drawing : .part }
@@ -121,11 +136,9 @@ struct PartSession: Equatable {
 
     /// The `.msg-system` line shown after a successful upload (or a design's first build).
     var systemSummaryLine: String {
-        if isDrawing, !hasPart {
-            return "New drawing · Describe what to draw — a part with dimensions, a floor plan, a layout — and it will be drawn as a DXF you can open in AutoCAD or any CAD program."
-        }
-        if isDesign, !hasPart {
-            return "New part · Describe what you need — size, holes, material thickness — and it will be built as a solid you can save as STEP."
+        if !hasPart { return kind.introduction() }
+        if isSet {
+            return "\(filename) · \(sheets.count) sheet\(sheets.count == 1 ? "" : "s") · \(summary.entities ?? 0) entities · \(units)"
         }
         if isDrawing {
             return "\(filename) · \(summary.entities ?? 0) entities · \(summary.layers ?? 0) layers · \(units)"
@@ -133,7 +146,9 @@ struct PartSession: Equatable {
         if isMesh {
             return "\(filename) · \(format) (mesh) · Ask about shape and size."
         }
-        var s = "\(filename) processed · \(summary.faces ?? 0) faces · \(summary.edges ?? 0) edges · \(units)"
+        var s = "\(filename) processed · "
+        if isAssembly, partCount > 1 { s += "\(partCount) parts · " }
+        s += "\(summary.faces ?? 0) faces · \(summary.edges ?? 0) edges · \(units)"
         let feats = summary.sortedFeatures
         if !feats.isEmpty {
             s += " · " + feats.map { "\($0.count) \($0.name.lowercased().replacingOccurrences(of: "_", with: " "))" }.joined(separator: ", ")
@@ -161,22 +176,59 @@ enum SuggestedQuestions {
         "What does the text say?",
     ]
 
-    static func `for`(_ session: PartSession) -> [String] { session.isDrawing ? drawing : all }
+    /// For an assembly the user opened.
+    static let assembly = [
+        "What parts is this made of?",
+        "Which screws does it use, and how many?",
+        "What is the overall bounding box?",
+        "What are the hole diameters?",
+        "What would it weigh in steel?",
+    ]
+
+    static func `for`(_ session: PartSession) -> [String] {
+        session.isDrawing ? drawing : session.isAssembly ? assembly : all
+    }
 }
 
 /// Offered as chips when a design session starts.
 enum SuggestedDesigns {
     static let all = [
-        "A 80 × 50 × 6 mm mounting plate with four M5 clearance holes and rounded corners",
+        "An 80 × 50 × 6 mm mounting plate with four M5 clearance holes and rounded corners",
         "A NEMA 17 motor mount bracket, 4 mm thick",
         "A flange: 100 mm across, 30 mm bore, six M6 bolt holes",
         "An open-top enclosure 100 × 60 × 40 mm with 2.5 mm walls",
     ]
+    /// For an engine that also makes threads, flowing shapes and assemblies.
+    static let withAssemblies = [
+        "An 80 × 50 × 6 mm mounting plate with four M5 clearance holes and rounded corners",
+        "An M20 threaded bushing with a hex head and a 10 mm bore",
+        "A computer mouse with smooth, flowing sides and a scroll wheel slot",
+        "A door hinge: two leaves and the pin that joins them, with holes for M4 screws",
+        "A box 100 × 60 × 40 mm with 2.5 mm walls and a lid held by four M3 screws",
+    ]
+
+    static func `for`(_ engine: ServerConfig?) -> [String] { engine?.assemblies == true ? withAssemblies : all }
 }
 
-/// What a design session makes: a solid part, or a 2D drawing.
+/// What a design session makes: a solid part (or an assembly of them), or a 2D drawing (or a
+/// set of them).
 enum DesignKind: Equatable {
     case part, drawing
+
+    /// The line that opens a session, saying what to ask for. An older engine makes only the
+    /// single part or drawing.
+    func introduction(_ engine: ServerConfig? = nil) -> String {
+        switch self {
+        case .part where engine?.assemblies == true:
+            return "New part or assembly · Describe what you need — sizes, holes, threads, curves, the parts and how they fit — and it will be built as exact solids you can save as STEP."
+        case .part:
+            return "New part · Describe what you need — size, holes, material thickness — and it will be built as a solid you can save as STEP."
+        case .drawing where engine?.drawingSets == true:
+            return "New drawing or set of plans · Describe what to draw — a part with dimensions, a floor plan, every sheet for a house — and it will be drawn to scale, to print as a PDF or open as a DXF in AutoCAD or any CAD program."
+        case .drawing:
+            return "New drawing · Describe what to draw — a part with dimensions, a floor plan, a layout — and it will be drawn as a DXF you can open in AutoCAD or any CAD program."
+        }
+    }
 }
 
 /// Offered as chips when a drawing session starts.
@@ -187,13 +239,21 @@ enum SuggestedDrawings {
         "A flange drawing on an A3 sheet with a title block",
         "A site plan: a 20 × 30 m plot with a 10 × 12 m house set 5 m back from the road",
     ]
+    /// For an engine that also makes sets of plans.
+    static let withSets = [
+        "A full set of plans for a two-bedroom house: floor plan, elevations, a section, the roof and schedules",
+    ] + all
+
+    static func `for`(_ engine: ServerConfig?) -> [String] { engine?.drawingSets == true ? withSets : all }
 }
 
 /// Copied from index.html `_toolLabel`.
 enum ToolLabels {
     static let map: [String: String] = [
         "build_part":        "Building the part",
+        "build_assembly":    "Building the assembly",
         "make_drawing":      "Drawing",
+        "make_drawing_set":  "Drawing the sheets",
         "get_feature":       "Fetching feature geometry",
         "get_face":          "Reading face geometry",
         "get_edge":          "Reading edge geometry",

@@ -24,6 +24,27 @@ struct PartMesh {
     var boundsMax: SIMD3<Float>
     var units: String
 
+    /// An assembly's placed copies, in face order; empty for a single part.
+    var components: [Component] = []
+    /// The component each edge segment belongs to (empty for a single part).
+    var edgeOwners: [Int32] = []
+    /// How far each component moves when the assembly is fully exploded.
+    var apart: [SIMD3<Float>] = []
+
+    /// One placed copy of a part: a run of faces, drawn in the part's colour.
+    struct Component {
+        var name: String
+        var color: PartColor?
+        var faces: Range<Int>          // 0-based: face ID − 1
+        var triangles: Range<Int>
+        var vertices: Range<Int>
+        var boundsMin: SIMD3<Float>
+        var boundsMax: SIMD3<Float>
+
+        var center: SIMD3<Float> { (boundsMin + boundsMax) / 2 }
+        var size: SIMD3<Float> { boundsMax - boundsMin }
+    }
+
     var center: SIMD3<Float> { (boundsMin + boundsMax) / 2 }
     var radius: Float { max(simd_length(boundsMax - boundsMin) / 2, 1e-3) }
 
@@ -43,6 +64,9 @@ struct PartMesh {
             var edge_points: Int
             var edge_segments: Int
             var bbox: [Double]
+            /// Assemblies only: one per placed copy, its faces contiguous and in face order.
+            struct Component: Decodable { var name: String?; var color: String?; var first: Int; var count: Int }
+            var components: [Component]?
         }
         guard let h = try? JSONDecoder().decode(Header.self, from: data.subdata(in: 8 ..< 8 + headerLength)),
               h.bbox.count == 6 else { throw ParseError.badHeader }
@@ -70,6 +94,82 @@ struct PartMesh {
         boundsMin = SIMD3(Float(h.bbox[0]), Float(h.bbox[1]), Float(h.bbox[2]))
         boundsMax = SIMD3(Float(h.bbox[3]), Float(h.bbox[4]), Float(h.bbox[5]))
         units = h.units ?? "mm"
+
+        // A list that doesn't fit the faces is ignored: the part then shows in one piece.
+        let listed = h.components ?? []
+        var end = 0
+        for c in listed {
+            guard c.first >= end, c.count >= 0, c.first + c.count <= h.faces else { return }
+            end = c.first + c.count
+        }
+        components = listed.map { c in
+            let faces = c.first ..< c.first + c.count
+            let triangles = self.triangles(ofFaces: faces), vertices = self.vertices(ofTriangles: triangles)
+            let (lo, hi) = bounds(ofVertices: vertices)
+            return Component(name: c.name ?? "Part", color: PartColor(c.color), faces: faces,
+                             triangles: triangles, vertices: vertices, boundsMin: lo, boundsMax: hi)
+        }
+        if components.count > 1 {
+            edgeOwners = EdgeOwners.find(in: self)
+            apart = ExplodedView.offsets(for: self)
+        }
+    }
+
+    /// The triangles of a run of faces (0-based); a mesh lists its triangles in face order.
+    func triangles(ofFaces faces: Range<Int>) -> Range<Int> {
+        guard let first = faces.first, let last = faces.last else { return 0 ..< 0 }
+        let from = faceRanges[first].first
+        return from ..< max(from, faceRanges[last].first + faceRanges[last].count)
+    }
+
+    /// The smallest run of vertices that some triangles use.
+    func vertices(ofTriangles triangles: Range<Int>) -> Range<Int> {
+        guard !triangles.isEmpty, triangles.upperBound <= triangleCount else { return 0 ..< 0 }
+        var lo = UInt32.max, hi: UInt32 = 0
+        indices.withUnsafeBytes { raw in
+            let index = raw.bindMemory(to: UInt32.self)
+            for i in triangles.lowerBound * 3 ..< triangles.upperBound * 3 {
+                lo = min(lo, index[i]); hi = max(hi, index[i])
+            }
+        }
+        return Int(lo) ..< min(Int(hi) + 1, vertexCount)
+    }
+
+    private func bounds(ofVertices range: Range<Int>) -> (SIMD3<Float>, SIMD3<Float>) {
+        guard !range.isEmpty else { return (center, center) }
+        var lo = SIMD3<Float>(repeating: .infinity), hi = -lo
+        positions.withUnsafeBytes { raw in
+            let p = raw.bindMemory(to: Float.self)
+            for v in range {
+                let at = SIMD3(p[v * 3], p[v * 3 + 1], p[v * 3 + 2])
+                lo = simd_min(lo, at); hi = simd_max(hi, at)
+            }
+        }
+        return (lo, hi)
+    }
+
+    /// The component a face (1-based ID) belongs to.
+    func component(ofFace id: Int) -> Int? {
+        var lo = 0, hi = components.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) / 2, faces = components[mid].faces
+            if id - 1 < faces.lowerBound { hi = mid - 1 }
+            else if id - 1 >= faces.upperBound { lo = mid + 1 }
+            else { return mid }
+        }
+        return nil
+    }
+
+    /// The box round the components that show, with each moved by its offset; the whole part's
+    /// box if there are none to go by.
+    func bounds(hiding hidden: Set<Int> = [], exploded: Float = 0) -> (min: SIMD3<Float>, max: SIMD3<Float>) {
+        guard !hidden.isEmpty || exploded > 0 else { return (boundsMin, boundsMax) }
+        var lo = SIMD3<Float>(repeating: .infinity), hi = -lo
+        for (i, c) in components.enumerated() where !c.triangles.isEmpty && !hidden.contains(i) {
+            let by = apart.isEmpty ? .zero : apart[i] * exploded
+            lo = simd_min(lo, c.boundsMin + by); hi = simd_max(hi, c.boundsMax + by)
+        }
+        return lo.x <= hi.x ? (lo, hi) : (boundsMin, boundsMax)
     }
 
     /// The face (1-based ID) a triangle belongs to.
@@ -101,8 +201,9 @@ struct PartMesh {
 
     /// Where some faces are: the centre and radius of their bounding box, and which way they
     /// face on average — area-weighted, so its length runs from 0 (facing every way, like a
-    /// bore) to 1 (one flat face). Nil if none of the faces has a triangle.
-    func region(ofFaces ids: [Int]) -> (center: SIMD3<Float>, radius: Float, facing: SIMD3<Float>)? {
+    /// bore) to 1 (one flat face). Nil if none of the faces has a triangle. With the assembly
+    /// `exploded` they are where their components have moved to.
+    func region(ofFaces ids: [Int], exploded: Float = 0) -> (center: SIMD3<Float>, radius: Float, facing: SIMD3<Float>)? {
         var lo = SIMD3<Float>(repeating: .infinity), hi = -lo
         var facing = SIMD3<Float>.zero
         var area: Float = 0
@@ -116,8 +217,9 @@ struct PartMesh {
                 }
                 for id in Set(ids) where id >= 1 && id <= faceRanges.count {
                     let r = faceRanges[id - 1]
+                    let moved = exploded > 0 && !apart.isEmpty ? component(ofFace: id).map { apart[$0] * exploded } ?? .zero : .zero
                     for t in r.first ..< r.first + r.count {
-                        let a = corner(t, 0), b = corner(t, 1), c = corner(t, 2)
+                        let a = corner(t, 0) + moved, b = corner(t, 1) + moved, c = corner(t, 2) + moved
                         lo = simd_min(lo, simd_min(a, simd_min(b, c)))
                         hi = simd_max(hi, simd_max(a, simd_max(b, c)))
                         let n = simd_cross(b - a, c - a)     // outward (the engine winds them so), 2 × area long
@@ -149,7 +251,9 @@ extension PartMesh {
 
     /// Grid spacing for the scale guide: the round number (1, 2 or 5 × 10ⁿ) nearest to a
     /// tenth of the part's footprint, so there are about ten squares across it.
-    var gridStep: Float {
+    var gridStep: Float { Self.gridStep(for: size) }
+
+    static func gridStep(for size: SIMD3<Float>) -> Float {
         let raw = max(size.x, size.y, 1e-3) / 10
         let magnitude = pow(10, floor(log10(raw)))
         return [1, 2, 5, 10].map { $0 * magnitude }.min { abs(log($0 / raw)) < abs(log($1 / raw)) }!
@@ -208,6 +312,8 @@ struct ViewCommand: Equatable {
     enum Target: Equatable {
         case preset(ViewPreset)
         case faces([Int])
+        /// What shows now — some parts may be hidden — from where the camera is.
+        case visible
         #if DEBUG
         /// Demo recordings only (see DemoDirector): turn round the vertical axis over some seconds.
         case orbit(degrees: Float, seconds: Double)
@@ -223,6 +329,12 @@ struct ViewCommand: Equatable {
     }
 
     init(faces: [Int]) { target = .faces(faces) }
+
+    static var visible: ViewCommand {
+        var command = ViewCommand(preset: .iso)
+        command.target = .visible
+        return command
+    }
 
     #if DEBUG
     init(orbit degrees: Float, seconds: Double) { target = .orbit(degrees: degrees, seconds: seconds) }

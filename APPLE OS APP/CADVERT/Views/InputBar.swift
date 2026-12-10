@@ -7,13 +7,16 @@ struct InputBar: View {
     @FocusState private var focused: Bool
 
     private var placeholder: String {
-        guard let s = model.session, s.isDesign else {
-            return model.session?.isDrawing == true ? "Ask about this drawing..." : "Ask about this part..."
+        guard let s = model.session else { return "Ask about this part..." }
+        guard s.isDesign else {
+            return s.isDrawing ? "Ask about this drawing..." : s.isAssembly ? "Ask about this assembly..." : "Ask about this part..."
         }
         if s.isDrawing {
-            return s.hasPart ? "Ask about the drawing, or describe a change..." : "Describe what to draw..."
+            return s.isSet ? "Ask about the drawings, or describe a change..."
+                : s.hasPart ? "Ask about the drawing, or describe a change..." : "Describe what to draw..."
         }
-        return s.hasPart ? "Ask about the part, or describe a change..." : "Describe the part you need..."
+        return s.isAssembly ? "Ask about the assembly, or describe a change..."
+            : s.hasPart ? "Ask about the part, or describe a change..." : "Describe what you need..."
     }
 
     var body: some View {

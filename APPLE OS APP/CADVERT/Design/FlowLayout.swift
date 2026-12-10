@@ -38,7 +38,10 @@ struct FlowLayout: Layout {
         var rows: [Row] = []
         var current = Row()
         for sub in subviews {
-            let size = sub.sizeThatFits(.unspecified)
+            var size = sub.sizeThatFits(.unspecified)
+            if size.width > maxWidth {      // too long for a row of its own: let it wrap
+                size = sub.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+            }
             let extra = current.items.isEmpty ? 0 : spacing
             if current.width + extra + size.width > maxWidth, !current.items.isEmpty {
                 rows.append(current)

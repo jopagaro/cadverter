@@ -79,7 +79,10 @@ struct CadvertClient {
     }
 
     /// Builds the `/chat` request — provider, model and BYOK key travel as headers.
-    func chatRequest(sessionId: String, history: [[String: String]], provider: AIProvider, apiKey: String?, model: String) throws -> URLRequest {
+    /// `sheet` is the one on screen when a set of drawings is open, so that "this window" means
+    /// something to the model.
+    func chatRequest(sessionId: String, history: [[String: String]], provider: AIProvider, apiKey: String?, model: String,
+                     sheet: Int? = nil) throws -> URLRequest {
         var req = request("/chat/\(sessionId)", method: "POST")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
@@ -90,16 +93,19 @@ struct CadvertClient {
         }
         // "rich": this app renders tables and ```chart blocks, so the engine may ask for them.
         // "viewer": it has a 3D view, so the model may point at faces in it (show_in_viewer).
-        req.httpBody = try JSONSerialization.data(withJSONObject: ["messages": history, "rich": true, "viewer": true])
+        var body: [String: Any] = ["messages": history, "rich": true, "viewer": true]
+        body["sheet"] = sheet
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
         return req
     }
 
     /// `POST /chat/{session}` — streams `ChatEvent`s until `[DONE]`.
-    func chat(sessionId: String, history: [[String: String]], provider: AIProvider, apiKey: String?, model: String) -> AsyncThrowingStream<ChatEvent, Error> {
+    func chat(sessionId: String, history: [[String: String]], provider: AIProvider, apiKey: String?, model: String,
+              sheet: Int? = nil) -> AsyncThrowingStream<ChatEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let req = try chatRequest(sessionId: sessionId, history: history, provider: provider, apiKey: apiKey, model: model)
+                    let req = try chatRequest(sessionId: sessionId, history: history, provider: provider, apiKey: apiKey, model: model, sheet: sheet)
 
                     let (bytes, resp) = try await Self.session.bytes(for: req)
                     guard let http = resp as? HTTPURLResponse else { throw CadvertError.invalidResponse }
@@ -156,8 +162,9 @@ struct CadvertClient {
     }
 
     /// `GET /drawing/{session}` — a drawing session's drawing as lines and fills for the 2D view.
-    func drawing(sessionId: String) async throws -> DrawingPreview {
-        var req = request("/drawing/\(sessionId)")
+    /// *sheet* picks one of a set, counting from 0.
+    func drawing(sessionId: String, sheet: Int? = nil) async throws -> DrawingPreview {
+        var req = request("/drawing/\(sessionId)" + Self.query(sheet))
         req.timeoutInterval = 120
         // Redrawn under the same URL each time; never answer from a cached copy.
         req.cachePolicy = .reloadIgnoringLocalCacheData
@@ -166,9 +173,10 @@ struct CadvertClient {
         do { return try DrawingPreview(data: data, sessionId: sessionId) } catch { throw CadvertError.invalidResponse }
     }
 
-    /// `GET /export/{session}/{kind}` — the part written as a file to save (see `PartExport`).
-    func export(sessionId: String, kind: PartExport) async throws -> Data {
-        var req = request("/export/\(sessionId)/\(kind.rawValue)")
+    /// `GET /export/{session}/{kind}` — the part written as a file to save (see `PartExport`),
+    /// or one *sheet* of a set of drawings.
+    func export(sessionId: String, kind: PartExport, sheet: Int? = nil) async throws -> Data {
+        var req = request("/export/\(sessionId)/\(kind.rawValue)" + Self.query(sheet))
         req.timeoutInterval = 600
         let (data, resp) = try await Self.session.data(for: req)
         try Self.check(resp, data)
@@ -234,6 +242,8 @@ struct CadvertClient {
     }
 
     // MARK: Helpers
+
+    private static func query(_ sheet: Int?) -> String { sheet.map { "?sheet=\($0)" } ?? "" }
 
     private static func check(_ resp: URLResponse, _ data: Data) throws {
         guard let http = resp as? HTTPURLResponse else { throw CadvertError.invalidResponse }
