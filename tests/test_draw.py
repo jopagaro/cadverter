@@ -1,5 +1,6 @@
 """Drawings from JSON recipes (cadvert.draw): what they draw, how they fail, how they read back."""
 
+import json
 import math
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 ezdxf = pytest.importorskip("ezdxf")
 
 from cadvert.build import RecipeError  # noqa: E402
-from cadvert.draw import (_bulge, build_drawing, drawing_preview, drawing_svg,  # noqa: E402
+from cadvert.draw import (_bulge, build_drawing, drawing_preview, drawing_svg, dxf_bytes,  # noqa: E402
                           write_dxf)
 from cadvert.dxf import load_dxf  # noqa: E402
 
@@ -160,8 +161,8 @@ def test_preview_keeps_lines_and_arrowheads():
 def test_labels_printed_over_each_other_warn():
     d = build_drawing({"steps": [
         {"op": "line", "from": [0, 0], "to": [1000, 0]},
-        {"op": "dimension", "from": [0, 0], "to": [1000, 0], "offset": 50, "text": "WALL <>"},
-        {"op": "text", "text": "WALL 1000", "at": [500, 75], "align": "middle_center"},
+        {"op": "dimension", "from": [400, 0], "to": [600, 0], "offset": 50, "text": "WALL <>"},
+        {"op": "text", "text": "WALL 200", "at": [500, 75], "align": "middle_center"},
         {"op": "text", "text": "FAR AWAY", "at": [500, 600], "align": "middle_center"},
     ]})
     clashes = [w for w in d.warnings if "printed over" in w]
@@ -233,3 +234,42 @@ def test_warnings():
         {"op": "rect", "corner": [0, 0], "size": [10000, 5000]},
         {"op": "text", "text": "note", "at": [0, 0], "height": 2}]})
     assert any("too small to read" in w for w in tiny.warnings)
+
+
+def brick(units, size, **more):
+    hatch = {"pattern": "AR-BRSTD", "color": "gray", **more}
+    d = build_drawing({"units": units, "steps": [{"op": "rect", "size": [size, size / 2], "hatch": hatch},
+                                                 {"op": "sheet", "size": "A3", "scale": "1:20"}]})
+    return d.doc.modelspace().query("HATCH")[0]
+
+
+def test_a_hatch_is_as_dense_on_paper_in_any_unit_and_keeps_its_colour():
+    mm, inch, feet = brick("mm", 3048), brick("in", 120), brick("ft", 10)
+    widest = [max(max(abs(v) for v in line.offset) for line in h.pattern.lines) for h in (mm, inch, feet)]
+    assert widest[0] == pytest.approx(widest[1] * 25.4, rel=0.02)
+    assert widest[0] == pytest.approx(widest[2] * 304.8, rel=0.02)
+    assert all(h.dxf.color == 8 for h in (mm, inch, feet))
+
+
+def test_a_saved_drawing_names_its_fonts(tmp_path):
+    d = build_drawing({"steps": [{"op": "rect", "size": [100, 60]}, {"op": "sheet", "title": "LID", "size": "A4"}]})
+    write_dxf(d.doc, tmp_path / "lid.dxf")
+    assert (tmp_path / "lid.dxf").read_bytes().count(b"AcDbText") == dxf_bytes(d.doc).count(b"AcDbText") > 10
+    back = ezdxf.readfile(tmp_path / "lid.dxf")
+    assert back.audit().errors == []
+    assert any(style.has_extended_font_data and style.get_extended_font_data()[2] for style in back.styles)       # a bold one
+
+
+def test_the_preview_carries_the_words_where_they_are_drawn():
+    d = build_drawing({"steps": [{"op": "rect", "size": [100, 60]},
+                                 {"op": "text", "text": "LID", "at": [10, 20], "height": 5},
+                                 {"op": "text", "text": "UP", "at": [80, 10], "height": 5, "angle": 90}]})
+    lid, up = drawing_preview(d.doc)["texts"]
+    assert lid[0] == "LID" and lid[1:3] == pytest.approx([10, 20], abs=.6) and lid[4] == pytest.approx(5, rel=.1) and lid[5] == 0
+    assert up[0] == "UP" and up[5] == 90
+
+
+def test_a_broken_letter_in_a_file_does_not_stop_the_preview():
+    doc = ezdxf.new()
+    doc.modelspace().add_text("100\udcb0C", height=5)
+    assert json.dumps(drawing_preview(doc), ensure_ascii=False).encode("utf-8")

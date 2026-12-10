@@ -19,25 +19,30 @@ Sizes that should read the same on paper whatever the drawing's scale — text, 
 lengths, hatch spacing — are worked out at the end from the sheet's scale, or from the
 drawing's size when it has no sheet, so a 100 mm gasket and a 20 m floor plan both come out
 legible. What a drafter would decide — pens, rows of dimensions, where callouts go, room
-between views, the title block — is in ``drafting.py``. ``drawing_preview`` flattens a document into the vector JSON the app's 2D view
-draws; ``drawing_svg`` writes it as an SVG.
+between views — is in ``drafting.py``, the marks that refer to other sheets in ``marks.py``, and
+the sheet with its title block, notes and tables in ``sheet.py``. ``drawing_preview`` flattens a
+document into the vector JSON the app's 2D view draws; ``drawing_svg`` writes it as an SVG.
 
 Requires ezdxf (the ``dxf`` extra).
 """
 
 from __future__ import annotations
 
+import io
 import math
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
 from .build import RecipeError, _label, _number
-from .drafting import (FIRST_ROW_MM, IMPERIAL_SCALES, MARGIN_MM, ROW_MM, SECTION_MM, SIDES, TITLE_H_MM, Drafting, _trim,
-                       feet_and_inches, layer_look, spread)
+from .drafting import SIDES, Drafting, _trim, feet_and_inches, layer_look, spread
+from .marks import MARKS, Marks
+from .sheet import TITLE_BLOCKS, Sheet
 
 MAX_ATTEMPTS = 30          # drawings tried to find a scale and room for everything
 MAX_STEPS = 300
+MAX_LINES = 20000          # points in one "lines" step
 MAX_COPIES = 500           # entities one step may make through its pattern
 MAX_COORD = 1e7            # drawing units; anything bigger is a typo
 MIN_SIZE = 1e-6
@@ -71,9 +76,10 @@ _SCALES = [(10, 1), (5, 1), (2, 1), (1, 1), (1, 2), (1, 5), (1, 10), (1, 20), (1
            (1, 100), (1, 200), (1, 250), (1, 500), (1, 1000), (1, 2000), (1, 2500), (1, 5000),
            (1, 10000), (1, 20000), (1, 50000)]
 _TEXT_ON_PAPER = 3.5       # paper mm: notes and dimension text (3 on A3 and smaller)
-_AIR = 5.0                 # paper mm kept clear inside the frame
 _DASH_ON_PAPER = 4.0       # paper mm: one dash of a dashed line
 _HATCH_ON_PAPER = 3.175    # paper mm between hatch lines (the patterns' own spacing)
+
+_BOLD = "CADVERT-BOLD"     # the text style of titles and headings
 
 _STYLE = {"layer", "color", "linetype", "lineweight"}
 _COMMON = {"op", "id", "note"}
@@ -82,6 +88,7 @@ _CLOSED = {"hatch", "outline", "holes"}
 _FIELDS = {
     "line":        {"from", "to"} | _STYLE | _COPY,
     "polyline":    {"points", "closed", "corner_radius"} | _CLOSED | _STYLE | _COPY,
+    "lines":       {"lines", "closed"} | _STYLE | _COPY,
     "rect":        {"corner", "center", "size", "corner_radius", "angle"} | _CLOSED | _STYLE | _COPY,
     "circle":      {"center", "diameter", "radius", "center_mark", "callout"} | _CLOSED | _STYLE | _COPY,
     "arc":         {"center", "radius", "diameter", "start_angle", "end_angle", "from", "through",
@@ -93,25 +100,34 @@ _FIELDS = {
     "symbol":      {"name", "at", "angle", "size"} | _STYLE | _COPY,
     "stairs":      {"corner", "center", "size", "direction", "steps"} | _STYLE,
     "bolt_circle": {"center", "diameter", "count", "hole", "start_angle", "callout"} | _STYLE,
-    "section_line": {"from", "to", "label", "looking"},
+    "section_line": {"from", "to", "label", "looking", "sheet"},
+    "elevation_mark": {"at", "looking", "label", "sheet", "around"},
+    "detail_mark": {"center", "diameter", "radius", "size", "label", "sheet", "angle"},
+    "level_mark":  {"at", "side", "text", "value"},
+    "grid_line":   {"from", "to", "label", "bubble"},
     "text":        {"text", "at", "height", "align", "angle", "style"} | _STYLE | _COPY,
-    "leader":      {"points", "at", "text", "height"} | _STYLE,
+    "leader":      {"points", "at", "text", "height", "balloon"} | _STYLE,
     "center_mark": {"center", "size"} | _STYLE | _COPY,
     "dimension":   {"type", "from", "to", "points", "along", "side", "around", "offset", "center", "radius",
                     "diameter", "angle", "text"} | {"layer", "color"},
-    "view_title":  {"text", "at", "under"},
+    "view_title":  {"text", "at", "under", "number"},
     "notes":       {"items", "title", "at"},
     "table":       {"columns", "rows", "title", "at"},
     "north_arrow": {"at", "angle"},
     "scale_bar":   {"at"},
+    "cover":       {"title", "lines"},
     "sheet":       {"size", "orientation", "scale", "title", "number", "revision", "drawn_by",
-                    "checked_by", "date", "company", "project", "material", "finish", "tolerances"},
+                    "checked_by", "date", "company", "project", "material", "finish", "tolerances",
+                    "address", "page", "title_block"},
 }
 _DEFAULT_LAYER = {"text": "TEXT", "wall": "WALLS"}          # everything else: OUTLINE
 # Text sizes next to a drawing's normal text: whole labels, and the lines of a "label".
 _TEXT_STYLES = {"normal": 1.0, "title": 1.5, "label": 1.0, "note": 0.75}
 # Drawn once the rest is placed, because they go in what the sheet has left.
-_AFTER_FRAME = ("notes", "table", "north_arrow", "scale_bar")
+_AFTER_FRAME = ("cover", "notes", "table", "north_arrow", "scale_bar")
+# Steps that point at the drawing rather than being part of it: no view's size, nor what is
+# measured, goes by them.
+_POINTERS = {"section_line", "detail_mark"}
 _HOLE_OPS = {"rect", "circle", "slot", "polygon", "polyline"}
 _ALIGN = {
     "left": "LEFT", "center": "CENTER", "right": "RIGHT",
@@ -135,6 +151,9 @@ class DrawingResult:
     steps: list[dict] = field(default_factory=list)   # what each step drew, and where
     extents: tuple[float, float, float, float] | None = None
     scale: str | None = None                   # "1:50" when the drawing is on a sheet
+    ratio: float | None = None                 # the same as a number: 50
+    fits: bool = True                          # everything lies inside the frame
+    fill: float = 1.0                          # how much of the sheet's room it takes, across or up
     sheet: str | None = None                   # "A3 landscape"
     paper: tuple[float, float] | None = None   # the sheet's width and height in millimetres
     sheet_box: tuple[float, float, float, float] | None = None   # where the paper lies, in drawing units
@@ -142,8 +161,10 @@ class DrawingResult:
     moved: list[str] = field(default_factory=list)    # how views were moved apart to make room
 
 
-def build_drawing(recipe: dict) -> DrawingResult:
-    """Draw what a recipe describes. Raises RecipeError naming the step that failed."""
+def build_drawing(recipe: dict, max_steps: int = MAX_STEPS, building: bool = False) -> DrawingResult:
+    """Draw what a recipe describes. Raises RecipeError naming the step that failed. Sheets worked
+    out from a building take more steps than anyone would write, so there the limit is higher.
+    ``building`` says it is one of a set of plans, dimensioned as they are whatever is on it."""
     if not isinstance(recipe, dict):
         raise RecipeError("The recipe must be a JSON object with a \"steps\" list")
     unknown = set(recipe) - {"name", "units", "text_height", "layers", "steps", "note",
@@ -154,8 +175,8 @@ def build_drawing(recipe: dict) -> DrawingResult:
     steps = recipe.get("steps")
     if not isinstance(steps, list) or not steps:
         raise RecipeError("The recipe needs a non-empty \"steps\" list")
-    if len(steps) > MAX_STEPS:
-        raise RecipeError(f"A recipe can have at most {MAX_STEPS} steps")
+    if len(steps) > max_steps:
+        raise RecipeError(f"A recipe can have at most {max_steps} steps")
     units = str(recipe.get("units", "mm")).strip().lower()
     if units not in _UNITS:
         raise RecipeError(f"\"units\" must be one of {', '.join(_UNITS)}")
@@ -166,7 +187,7 @@ def build_drawing(recipe: dict) -> DrawingResult:
 
     first, room = 0, ([], [])
     for _ in range(MAX_ATTEMPTS):
-        d = _draw({**recipe, "steps": spread(steps, room)}, name, units, text_height, first)
+        d = _draw({**recipe, "steps": spread(steps, room)}, name, units, text_height, first, building)
         # Dimensions, callouts and titles take room too: views that crowd each other move apart,
         # and what doesn't fit the sheet goes to the next scale.
         more = d.more_room(room, d.paper_unit)
@@ -180,23 +201,26 @@ def build_drawing(recipe: dict) -> DrawingResult:
         d.moved = [f"everything {'right of x' if axis == 0 else 'above y'} = {where:.4g} by {much:.4g}"
                    for axis in (0, 1) for where, much in room[axis]]
     return DrawingResult(doc=d.doc, name=name, units=units, warnings=d.warnings,
-                         steps=d.step_summaries(), extents=d.extents, scale=d.scale_label,
+                         steps=d.step_summaries(), extents=d.extents, scale=d.scale_label, ratio=d.ratio, fits=d.fits, fill=d.fill,
                          sheet=d.sheet_label, paper=_sheet_size(d.sheet[1]) if d.sheet else None, sheet_box=d.sheet_box,
                          entity_count=len(d.doc.modelspace()), moved=d.moved)
 
 
-def _draw(recipe: dict, name: str, units: str, text_height: float | None, first_scale: int) -> _Drawing:
+def _draw(recipe: dict, name: str, units: str, text_height: float | None, first_scale: int,
+          building: bool = False) -> _Drawing:
     """One attempt at a recipe, on a sheet at the first scale it could fit, from ``first_scale``."""
     import ezdxf
 
     code, mm_per_unit = _UNITS[units]
-    doc = ezdxf.new("R2018", setup=True, units=code)
+    doc = ezdxf.new("R2018", setup=["linetypes"], units=code)
     doc.header["$MEASUREMENT"] = 0 if units in ("in", "ft") else 1
     doc.header["$PROJECTNAME"] = name
     # CAD programs draw the default style with a stick font.
     doc.styles.get("Standard").dxf.font = "arial.ttf"
+    doc.styles.add(_BOLD, font=_bold_font())
     d = _Drawing(doc, units, mm_per_unit, text_height)
     d.name, d.first_scale = name, first_scale
+    d.architectural |= building
     d.declare_layers(recipe.get("layers"))
 
     for i, step in enumerate(recipe["steps"], start=1):
@@ -222,10 +246,43 @@ def _draw(recipe: dict, name: str, units: str, text_height: float | None, first_
 
 
 def write_dxf(doc, path) -> None:
-    doc.saveas(str(path))
+    with _as_cad_expects(doc):
+        doc.saveas(str(path))
 
 
-class _Drawing(Drafting):
+def dxf_bytes(doc) -> bytes:
+    """The drawing as the contents of a DXF file."""
+    out = io.StringIO()
+    with _as_cad_expects(doc):
+        doc.write(out)
+    return doc.encode(out.getvalue())
+
+
+@contextmanager
+def _as_cad_expects(doc):
+    """While it is saved, a drawing's bold text is in the font CAD programs know by this file name."""
+    bold = doc.styles.get(_BOLD) if _BOLD in doc.styles else None
+    here = bold.dxf.font if bold is not None else ""
+    if bold is not None:
+        bold.dxf.font = "arialbd.ttf"
+        bold.set_extended_font_data("Arial", bold=True)
+    try:
+        yield
+    finally:
+        if bold is not None:
+            bold.dxf.font = here
+            bold.discard_extended_font_data()
+
+
+def _bold_font() -> str:
+    """The file that bold Arial, or the next best thing, is in on this computer."""
+    from ezdxf.fonts import fonts
+
+    names = ("arialbd.ttf", "Arial Bold.ttf", "LiberationSans-Bold.ttf", "DejaVuSansCondensed-Bold.ttf", "DejaVuSans-Bold.ttf")
+    return next((name for name in names if fonts.font_manager.has_font(name)), "arial.ttf")
+
+
+class _Drawing(Drafting, Marks, Sheet):
     def __init__(self, doc, units: str, mm_per_unit: float, text_height: float | None):
         self.doc = doc
         self.msp = doc.modelspace()
@@ -248,21 +305,30 @@ class _Drawing(Drafting):
         self.step = 0                         # the step being drawn
         self.first_scale = 0                  # where in the list of scales to start
         self.scale_index: int | None = None   # the one used, unless the recipe named it
-        self.overflow = False                 # the sheet was too small for everything
+        self.overflow = False                 # the sheet was too small for everything, with air round it
+        self.fits = True                      # everything is inside the frame
+        self.fill = 1.0                       # how much of the room on the sheet it takes
         self.architectural = units in ("m", "ft")
         self.wall_units: list[tuple[int, int]] = []   # (step, entities in each copy of its wall)
         self.nudges: list[tuple] = []         # (text, the way to move it, in text heights)
         self.center_marks: list[tuple] = []   # (line, radius of the circle it marks)
-        self.callouts: list[tuple] = []       # (step, point, radius, text) to find room for
+        self.callouts: list[tuple] = []       # (step, point, radius, text, in a ring or not) to find room for
         self.late: list[tuple] = []           # (step, op, its fields), sized to the drawing
+        self.details: list[tuple] = []        # (step, centre, radius, its fields) of ringed details
+        self.ground: list[tuple] = []         # boxes of the lines drawn for the ground
+        self.marked: list[tuple] = []         # boxes of the bubbles and heights round the views
         self.view_boxes: list[tuple] = []
         self.rows: dict[int, tuple] = {}      # dimension step → (side, view, row)
         self.row_counts: dict[str, int] = {}
         self.sheet_box = None                 # the paper, and the frame on it, in drawing units
         self.frame = None
         self.scale_bar_at = None              # its lower left corner on the sheet
-        self.notes_box = None                 # where notes go on it: x, y, width
-        self.table_drop = 0.0
+        self.layout = None                    # where everything on the sheet goes, in paper millimetres
+        self.on_sheet = None                  # paper millimetres → drawing units
+        self.words_only = False               # a sheet of tables and notes, without a drawing
+        self.on_paper = _TEXT_ON_PAPER        # the height of the drawing's text there
+        self.text_widths: dict[tuple, float] = {}     # (text, bold) → its width at height 1
+        self.ratio: float | None = None
         self.paper_unit = 1.0                 # drawing units per paper millimetre
         self.runs: dict[int, tuple] = {}      # walls: their points, whether a ring, and the cuts in them
         self.axes: list = []                  # centre lines
@@ -370,7 +436,7 @@ class _Drawing(Drafting):
             if "points" in s:
                 self.leaders.append((i, s))
             else:
-                self.callouts.append((i, _xy(s, "at"), 0.0, _text(s, "text")))
+                self.callouts.append((i, _xy(s, "at"), 0.0, _text(s, "text"), s.get("balloon")))
             return
         if op == "sheet":
             if self.sheet is not None:
@@ -397,6 +463,16 @@ class _Drawing(Drafting):
             pts = _round_corners(pts, closed, _positive(s, "corner_radius"))
         return self._closed_shape(s, ("poly", pts, closed))
 
+    def _op_lines(self, s: dict) -> list:
+        """Many lines of one kind in one step: boards, tiles, joists."""
+        raw, closed = s.get("lines"), _bool(s, "closed", False)
+        if not isinstance(raw, list) or not raw:
+            raise RecipeError("\"lines\" must list lines, each a list of points: [[[0, 0], [100, 0]], [[0, 50], [100, 50]]]")
+        if sum(len(one) for one in raw if isinstance(one, list)) > MAX_LINES:
+            raise RecipeError(f"one step can draw lines with at most {MAX_LINES} points in all")
+        attribs = self._attribs(s)
+        return [self._add_loop(("poly", _path(one, f"lines[{k}]", closed), closed), attribs) for k, one in enumerate(raw)]
+
     def _op_rect(self, s: dict) -> list:
         return self._closed_shape(s, ("poly", _rect_points(s), True))
 
@@ -414,7 +490,7 @@ class _Drawing(Drafting):
             text = _text({"callout": callout}, "callout")
             if "<>" not in text and not any(ch.isdigit() for ch in text):
                 text = f"Ø<> {text}"
-            self.callouts.append((self.step, c, r, text.replace("<>", _trim(2 * r))))
+            self.callouts.append((self.step, c, r, text.replace("<>", _trim(2 * r)), False))
         return made
 
     def _op_slot(self, s: dict) -> list:
@@ -504,6 +580,8 @@ class _Drawing(Drafting):
         if not isinstance(style, str) or style not in _TEXT_STYLES:
             raise RecipeError(f"\"style\" must be one of {', '.join(_TEXT_STYLES)}")
         attribs = self._attribs(s, "TEXT")
+        if attribs["layer"].upper() == "OPENING TAGS":
+            self.tagged = True
         return [self._add_text(text, at, height, align, angle, attribs, _TEXT_STYLES[style], style == "label")]
 
     def _add_text(self, text: str, at, height, align: str, angle: float, attribs: dict, factor: float = 1.0,
@@ -626,7 +704,7 @@ class _Drawing(Drafting):
         attribs = {"layer": self._layer(str(layer))}
         if "color" in spec:
             attribs.update(_color(spec["color"], "hatch color"))
-        hatch = self.msp.add_hatch(dxfattribs=attribs)
+        hatch = self.msp.add_hatch(color=attribs.get("color", 256), dxfattribs=attribs)
         if pattern == "SOLID":
             hatch.set_solid_fill(color=attribs.get("color", 256), style=0)
             if "true_color" in attribs:
@@ -641,7 +719,7 @@ class _Drawing(Drafting):
                     "the usual distance apart — the spacing is already set from the drawing's scale, "
                     "so leave \"scale\" out unless the user wants it denser or sparser.")
             # Scaled to the drawing at the end, like text; the recipe's scale multiplies that.
-            hatch.set_pattern_fill(pattern, scale=1.0, angle=_number(spec, "angle", default=0.0))
+            hatch.set_pattern_fill(pattern, color=hatch.dxf.color, scale=1.0, angle=_number(spec, "angle", default=0.0))
             self.hatches.append((hatch, pattern, scale, _number(spec, "angle", default=0.0)))
         for loop in loops:
             kind = loop[0]
@@ -737,7 +815,10 @@ class _Drawing(Drafting):
                     if key in s:
                         pts.append(_xy(s, key))
             if not pts:
-                raise RecipeError("The drawing has nothing in it to measure")
+                self.words_only = self.sheet is not None and any(op in ("table", "notes", "cover") for _, op, _ in self.late)
+                if not self.words_only:
+                    raise RecipeError("The drawing has nothing in it to measure")
+                pts = [(0.0, 0.0)]
             xs, ys = [p[0] for p in pts], [p[1] for p in pts]
             box = (min(xs), min(ys), max(xs), max(ys))
         span = max(box[2] - box[0], box[3] - box[1], MIN_SIZE)
@@ -746,14 +827,21 @@ class _Drawing(Drafting):
             return bool(re.search(r"CENT(ER|RE)|AXIS|AXES|PCD", e.dxf.layer.upper()))
 
         self.axes = [e for e in geometry if e.dxftype() == "LINE" and axis(e)]
-        solid = [e for e in geometry if not axis(e) and e.dxf.layer.upper() != "SECTION"] or geometry
+        pointers = {id(e) for i, op in self.ops.items() if op["op"] in _POINTERS for e in self.made.get(i, [])}
+        ground = [e for e in geometry if re.search(r"\bGROUND\b|\bGRADE\b", e.dxf.layer.upper())
+                  and (e.dxftype() in ("LINE", "ARC") or e.dxftype() == "LWPOLYLINE" and not e.closed)]
+        self.ground = [b for b in (_extents([e]) for e in ground) if b]
+        pointers |= {id(e) for e in ground}          # it runs on past the building that is measured
+        solid = [e for e in geometry if not axis(e) and id(e) not in pointers] or geometry
         self.view_boxes = self.views(solid, span) or [box]
         self.plan_dimensions(self.view_boxes)
 
-        f = self._sheet_scale(box) if self.sheet is not None else None   # drawing units per paper mm
-        on_paper = _TEXT_ON_PAPER
-        if f and max(_sheet_size(self.sheet[1])) <= 432:
-            on_paper = 3.0
+        f = None                                  # drawing units per paper mm
+        if self.sheet is not None:
+            if max(_sheet_size(self.sheet[1])) <= 432:
+                self.on_paper = 3.0
+            f = self._sheet_scale(box)
+        on_paper = self.on_paper
         if self.text_height is None:
             self.text_height = (on_paper * f) if f else _nice(span / 36)
         if f is None:
@@ -779,7 +867,9 @@ class _Drawing(Drafting):
         self.doc.header["$LTSCALE"] = _DASH_ON_PAPER * f / (dashed[0] if dashed else 1.27)
         self.doc.header["$TEXTSIZE"] = th
         for hatch, pattern, scale, angle in self.hatches:
-            hatch.set_pattern_fill(pattern, scale=f * scale * _HATCH_ON_PAPER / 3.175, angle=angle)
+            # A drawing in inches gets its patterns from a table in inches.
+            own = 3.175 if self.doc.header["$MEASUREMENT"] else 0.125
+            hatch.set_pattern_fill(pattern, color=hatch.dxf.color, scale=f * scale * _HATCH_ON_PAPER / own, angle=angle)
         for height in self.explicit_text:
             if height < span / 400:
                 self.warnings.append(f"Text {height:g} {self.units} high is too small to read on a "
@@ -789,7 +879,7 @@ class _Drawing(Drafting):
                                      f"{span:.4g} {self.units} across.")
 
         self._dimstyle(th)
-        self._late([job for job in self.late if job[1] == "section_line"], th, f)
+        self._late([job for job in self.late if job[1] == "section_line" and "sheet" not in job[2]], th, f)
         round_ones = []
         for i, s in self.dimensions:
             if s.get("type") in ("radius", "diameter"):
@@ -799,18 +889,22 @@ class _Drawing(Drafting):
                 if s.get("type") != "angular":
                     box, pts = _extents(self.made[i]), self._measured(s)
                     self.beside.append(((sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)), box))
+        if any(op in MARKS for _, op, _ in self.late):
+            self.place_marks(th, f)
         for i, s in self.leaders:
             self.made[i] = self._leader(s, th)
         for i, s in round_ones:
             self.made[i] = self._guarded(i, s, lambda i=i, s=s: self._dimension(i, s, th, f))
+        self.place_details(th)
         self.place_callouts(th, f)
+        self.clear_numbers(th)
         self._late([job for job in self.late if job[1] == "view_title"
                     or job[1] in _AFTER_FRAME and "at" in job[2]], th, f)
 
         after = [job for job in self.late if job[1] in _AFTER_FRAME and "at" not in job[2]]
         if self.sheet is not None:
             i, s = self.sheet
-            self.made[i] = self._draw_sheet(s, f, th, after)
+            self.made[i] = self._guarded(i, s, lambda: self._draw_sheet(s, f, th))
         self._late(after, th, f)
         self.clear_hatches(th)
 
@@ -820,7 +914,9 @@ class _Drawing(Drafting):
         self.doc.header["$DIMSTYLE"] = "CADVERT"
         try:
             from ezdxf import zoom
-            zoom.extents(self.msp, factor=1.05)
+            x0, y0, x1, y1 = _union([self.extents, *([self.sheet_box] if self.sheet_box else [])])
+            px, py = (x1 - x0) * .025, (y1 - y0) * .025
+            zoom.window(self.msp, (x0 - px, y0 - py), (x1 + px, y1 + py))
         except Exception:
             pass
 
@@ -866,7 +962,9 @@ class _Drawing(Drafting):
             shown = text
             if self.units == "ft" and kind not in ("angular", "radius", "diameter"):
                 shown = (text or "<>").replace("<>", feet_and_inches(measured))
-            return {} if shown is None else {"text": shown}
+            # Nobody builds a wall to a tenth of a millimetre.
+            whole = self.architectural and self.units == "mm" and measured >= 100
+            return {**({} if shown is None else {"text": shown}), **({"override": {"dimdec": 0}} if whole else {})}
 
         if kind in ("linear", "horizontal", "vertical", "aligned", "chain"):
             points = self._measured(s)
@@ -896,8 +994,9 @@ class _Drawing(Drafting):
                     if len(points) > 2:
                         continue
                     raise RecipeError(f"there is nothing to measure {'across' if k == 0 else 'up'} between the two points")
+                measured = abs(a[k] - b[k])
                 dim = self.msp.add_linear_dim(base=(a[0], at) if k == 0 else (at, a[1]), p1=a, p2=b, angle=90 * k,
-                                              dimstyle=style, dxfattribs=attribs, **words(abs(a[k] - b[k])))
+                                              dimstyle=style, dxfattribs=attribs, **words(measured))
                 dim.render()
                 made.append(dim.dimension)
             return made
@@ -954,74 +1053,6 @@ class _Drawing(Drafting):
         made.append(self._add_text(text, at, height, "middle_left" if rightwards else "middle_right",
                                    0.0, dict(attribs)))
         return made
-
-    def _sheet_scale(self, box) -> float:
-        """Drawing units per paper millimetre, from the sheet's scale or the best one that fits."""
-        _, s = self.sheet
-        w, h = _sheet_size(s)
-        avail_w = w - 2 * (MARGIN_MM + _AIR)
-        avail_h = h - 2 * (MARGIN_MM + _AIR) - TITLE_H_MM
-        span_w = max(box[2] - box[0], MIN_SIZE) * self.mm_per_unit
-        span_h = max(box[3] - box[1], MIN_SIZE) * self.mm_per_unit
-        self.sheet_label = _sheet_name(s)
-        if "scale" in s:
-            paper, real = _scale(s["scale"])
-            self.scale_label = next((name for p, r, name in IMPERIAL_SCALES if self.units == "ft" and p * real == r * paper),
-                                    f"{paper}:{real}")
-            return real / paper / self.mm_per_unit
-        # Room the dimension rows need, whatever the scale.
-        rows = {side: FIRST_ROW_MM + n * ROW_MM - ROW_MM / 2 + (SECTION_MM if any(op == "section_line" for _, op, _ in self.late) else 0 if not self.tagged else 4 if side in ("top", "bottom") else 7)
-                for side, n in self.row_counts.items() if n}
-        feet = self.units == "ft" or (self.units == "in" and self.architectural)
-        scales = IMPERIAL_SCALES if feet else [(p, r, f"{p}:{r}") for p, r in _SCALES]
-        for k, (paper, real, label) in enumerate(scales):
-            if (k >= self.first_scale and span_w * paper / real + rows.get("left", 0) + rows.get("right", 0) <= avail_w
-                    and span_h * paper / real + rows.get("top", 0) + rows.get("bottom", 0) <= avail_h):
-                self.scale_index, self.scale_label = k, label
-                return real / paper / self.mm_per_unit
-        raise RecipeError(f"the drawing is too big for a {_sheet_name(s)} sheet at any "
-                          "standard scale; give \"scale\" yourself")
-
-    def _draw_sheet(self, s: dict, f: float, th: float, after: list) -> list:
-        """The paper, its frame and the title block, in drawing units, around the drawing.
-        ``after`` are the steps still to go on it, which need room of their own."""
-        w, h = _sheet_size(s)
-        box = _extents(self._everything()) or (0.0, 0.0, 0.0, 0.0)
-        wanted = {op: step for _, op, step in after}
-        # Notes go left of the title block, or above it on a narrow sheet; a table on the right.
-        beside = w - 2 * MARGIN_MM - 180.0
-        low, right = TITLE_H_MM, 0.0
-        if "notes" in wanted:
-            size = 0.75 * th / f
-            width = beside - 10 if beside >= 70 else w - 2 * MARGIN_MM - 10
-            tall = size * (2.2 + 1.65 * len(self._note_lines(wanted["notes"], width * f, size * f)))
-            low = max(TITLE_H_MM, tall + 4) if beside >= 70 else TITLE_H_MM + tall + 4
-        if "scale_bar" in wanted:
-            low += 12
-        for _, op, step in after:
-            if op == "table":
-                right = max(right, sum(self.table_size(step, th)[0]) / f + 6)
-        inner_w = w - 2 * MARGIN_MM - right
-        inner_h = h - 2 * MARGIN_MM - low
-        self.overflow = (box[2] - box[0] > (inner_w - 2 * _AIR) * f + 1e-9 or box[3] - box[1] > (inner_h - 2 * _AIR) * f + 1e-9)
-        if self.overflow and self.scale_index is None:
-            self.warnings.append(f"At {self.scale_label} the drawing doesn't fit a {self.sheet_label} sheet: leave \"scale\" "
-                                 "out to have one chosen, or use a larger \"size\".")
-        cx, cy = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
-        x0 = cx - (MARGIN_MM + inner_w / 2) * f
-        y0 = cy - (MARGIN_MM + low + inner_h / 2) * f
-
-        def P(u, v):     # paper millimetres from the paper's corner → drawing units
-            return (x0 + u * f, y0 + v * f)
-
-        self.sheet_box = (*P(0, 0), *P(w, h))
-        self.frame = (*P(MARGIN_MM, MARGIN_MM), *P(w - MARGIN_MM, h - MARGIN_MM))
-        self.scale_bar_at = P(MARGIN_MM + 8, MARGIN_MM + low - 7)
-        if "notes" in wanted:
-            top = low - (12 if "scale_bar" in wanted else 0)
-            self.notes_box = (*P(MARGIN_MM + 5, MARGIN_MM + top - 3), width * f)
-        return self.draw_frame(P, w, h, f) + self.draw_title_block(
-            s, P, w, f, _sheet_name(s).split()[0].replace("_", " "), self.scale_label or "", self.name)
 
     def _sheet_text(self, text: str, at, height: float, align: str, attribs: dict):
         from ezdxf.enums import TextEntityAlignment
@@ -1094,12 +1125,13 @@ def drawing_preview(doc) -> dict:
 
     ``strokes`` are polylines grouped by colour and lineweight (mm); ``fills`` are filled
     regions, each a list of rings filled even-odd. Colour #ffffff is the drawing's foreground
-    (AutoCAD's white/black), which a viewer shows in its own text colour.
+    (AutoCAD's white/black), which a viewer shows in its own text colour. ``texts`` are the words
+    among the fills: [text, x and y of its lower left corner, width, height, angle].
 
     An image in the drawing is shown as its frame. Its file is never opened: a DXF from someone
     else can name any path, and on Windows opening one on another machine signs in to it.
     """
-    from ezdxf.addons.drawing import Frontend, RenderContext, config
+    from ezdxf.addons.drawing import Frontend, config
     from ezdxf.addons.drawing.recorder import (FilledPathsRecord, PathRecord, PointsRecord,
                                                Recorder, SolidLinesRecord)
 
@@ -1108,16 +1140,18 @@ def drawing_preview(doc) -> dict:
     cfg = config.Configuration(background_policy=config.BackgroundPolicy.BLACK,
                                lineweight_policy=config.LineweightPolicy.ABSOLUTE,
                                image_policy=config.ImagePolicy.RECT)
-    Frontend(RenderContext(doc), recorder, config=cfg).draw_layout(msp, finalize=True)
+    frontend = Frontend(_render_context(doc), recorder, config=cfg)
+    words = _note_texts(frontend)
+    frontend.draw_layout(msp, finalize=True)
     player = recorder.player()
     box = player.bbox()
     if not box.has_data:
-        return {"units": _units_name(doc), "bounds": [0, 0, 1, 1], "strokes": [], "fills": []}
+        return {"units": _units_name(doc), "bounds": [0, 0, 1, 1], "strokes": [], "fills": [], "texts": []}
     x0, y0 = box.extmin.x, box.extmin.y
     x1, y1 = box.extmax.x, box.extmax.y
     span = max(x1 - x0, y1 - y0, MIN_SIZE)
     digits = max(0, min(8, 5 - int(math.floor(math.log10(span)))))
-    tol = span / 3000
+    fine, tol = span / 50000, span / 3000      # for lines, whose corners show in print, and for letters
 
     def flat(points) -> list[float]:
         out: list[float] = []
@@ -1148,7 +1182,7 @@ def drawing_preview(doc) -> dict:
                 group.append(flat([a, b]))
         elif isinstance(record, PathRecord):
             for sub in record.path.sub_paths():
-                pts = list(sub.flattening(tol))
+                pts = list(sub.flattening(fine))
                 if len(pts) >= 2:
                     strokes.setdefault(key, []).append(flat(pts))
         elif isinstance(record, FilledPathsRecord):
@@ -1165,27 +1199,68 @@ def drawing_preview(doc) -> dict:
         "bounds": [round(v, digits) for v in (x0, y0, x1, y1)],
         "strokes": [{"c": c, "w": w, "p": paths} for (c, w), paths in strokes.items()],
         "fills": fills,
+        "texts": [[text, *(round(v, digits) for v in (x, y, w, h)), round(angle, 2)] for text, x, y, w, h, angle in words],
     }
+
+
+def _note_texts(frontend) -> list[tuple]:
+    """Have a frontend, which turns text into outlines, write down every text it draws and where."""
+    from ezdxf.addons.drawing.pipeline import prepare_string_for_rendering
+
+    found: list[tuple] = []
+    pipeline = frontend.pipeline
+    draw = pipeline.draw_text
+
+    def noting(text, transform, properties, cap_height, dxftype="TEXT") -> None:
+        draw(text, transform, properties, cap_height, dxftype)
+        # A byte that isn't a letter in the file's encoding is half a character to ezdxf: no file can hold it.
+        words = prepare_string_for_rendering(text, dxftype).strip().encode("utf-8", "replace").decode("utf-8")
+        if words:
+            wide = pipeline.text_engine.get_text_line_width(words, properties.font or pipeline.default_font_face, cap_height)
+            a, b, up = (transform.transform(p) for p in ((0, 0, 0), (wide, 0, 0), (0, cap_height, 0)))
+            found.append((words, a.x, a.y, math.hypot(b.x - a.x, b.y - a.y), math.hypot(up.x - a.x, up.y - a.y),
+                          math.degrees(math.atan2(b.y - a.y, b.x - a.x))))
+
+    pipeline.draw_text = noting
+    return found
 
 
 def drawing_svg(doc, paper: tuple[float, float] | None = None) -> str:
     """The drawing as an SVG: dark lines on white. On a sheet (``paper``, in millimetres) the
     page is the paper at the drawing's scale; otherwise it is the drawing's own size, one
     unit to a millimetre, up to A0."""
-    from ezdxf.addons.drawing import Frontend, RenderContext, config, layout, svg
+    from ezdxf.addons.drawing import Frontend, config, layout, svg
 
     msp = doc.modelspace()
     backend = svg.SVGBackend()
     cfg = config.Configuration(background_policy=config.BackgroundPolicy.WHITE,
                                lineweight_policy=config.LineweightPolicy.ABSOLUTE,
                                image_policy=config.ImagePolicy.RECT)
-    Frontend(RenderContext(doc), backend, config=cfg).draw_layout(msp, finalize=True)
+    Frontend(_render_context(doc), backend, config=cfg).draw_layout(msp, finalize=True)
     if paper:
         page = layout.Page(paper[0], paper[1], layout.Units.mm)
     else:
         page = layout.Page(0, 0, layout.Units.mm, margins=layout.Margins.all(5),
                            max_width=1189, max_height=1189)
     return backend.get_string(page, settings=layout.Settings(fit_page=True))
+
+
+def _render_context(doc):
+    """What ezdxf draws a document with. A text style names the file of its font, and the same font
+    is in another file on another system ("arialbd.ttf", "Arial Bold.ttf"): where the file isn't
+    there, go by the family and the weight the style also gives."""
+    from ezdxf.addons.drawing import RenderContext
+    from ezdxf.fonts import fonts
+
+    context = RenderContext(doc)
+    for style in doc.styles:
+        family, italic, bold = style.get_extended_font_data()
+        if family and not fonts.font_manager.has_font(style.dxf.font):
+            face = fonts.find_best_match(family=family, style="Bold" if bold else "Regular", weight=700 if bold else 400,
+                                         italic=italic)
+            if face is not None:
+                context.fonts[style.dxf.name.lower()] = face
+    return context
 
 
 def _units_name(doc) -> str:
@@ -1442,6 +1517,11 @@ def _check_dimension(s: dict) -> None:
 
 
 def _check_leader(s: dict) -> None:
+    if s.get("balloon"):
+        if "points" in s:
+            raise RecipeError("a \"balloon\" finds its own place: give \"at\", the point on the part, not \"points\"")
+        if len(_text(s, "text")) > 4:
+            raise RecipeError("a \"balloon\" holds an item number: 4 characters at most")
     if "at" in s and "points" not in s:
         _xy(s, "at")
         _text(s, "text")
@@ -1467,6 +1547,8 @@ def _sheet_size(s: dict) -> tuple[float, float]:
         raise RecipeError("\"orientation\" must be \"landscape\" or \"portrait\"")
     if "scale" in s:
         _scale(s["scale"])
+    if s.get("title_block", "corner") not in TITLE_BLOCKS:
+        raise RecipeError("\"title_block\" must be \"corner\", or \"strip\" for one down the right-hand side")
     for key in _FIELDS["sheet"] - {"size", "orientation", "scale"}:
         if key in s and not isinstance(s[key], (str, int, float)):
             raise RecipeError(f"\"{key}\" must be text")
@@ -1481,9 +1563,15 @@ def _sheet_name(s: dict) -> str:
 def _scale(v) -> tuple[float, float]:
     if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
         return 1, v
+    feet = re.fullmatch(r"\s*(?:(\d+)[\s-]+)?(\d+)(?:/(\d+))?\s*(?:\"|''|in)\s*=\s*(\d+)\s*(?:'|ft)(?:\s*-?\s*0\s*(?:\"|'')?)?\s*", str(v))
+    if feet and int(feet.group(3) or 1) and int(feet.group(4)):         # 1/4" = 1'-0"
+        inches = int(feet.group(1) or 0) + int(feet.group(2)) / int(feet.group(3) or 1)
+        real = int(feet.group(4)) * 12 / inches if inches else 0
+        if real:
+            return 1, int(real) if real.is_integer() else real
     m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*[:/]\s*(\d+(?:\.\d+)?)\s*", str(v))
     if not m or float(m.group(1)) <= 0 or float(m.group(2)) <= 0:
-        raise RecipeError("\"scale\" must be like \"1:50\" (paper:real) or \"2:1\"")
+        raise RecipeError("\"scale\" must be like \"1:50\" (paper:real), \"2:1\" or \"1/4\\\" = 1'-0\\\"\"")
     paper, real = float(m.group(1)), float(m.group(2))
     return (int(paper) if paper.is_integer() else paper), (int(real) if real.is_integer() else real)
 
@@ -1631,15 +1719,54 @@ def _round(v: float) -> float:
 
 def _extents(entities) -> tuple[float, float, float, float] | None:
     from ezdxf import bbox
-    if not entities:
-        return None
-    boxes = [b for b in (_text_box(e) for e in entities if e.dxftype() == "MTEXT") if b]
-    rest = [e for e in entities if e.dxftype() != "MTEXT"]
+
+    boxes, rest = [], []
+    for e in entities:
+        box = _text_box(e) if e.dxftype() == "MTEXT" else _simple_box(e)
+        if box:
+            boxes.append(box)
+        elif e.dxftype() != "MTEXT":
+            rest.append(e)
     if rest:
         box = bbox.extents(rest, fast=True)
         if box.has_data:
             boxes.append((box.extmin.x, box.extmin.y, box.extmax.x, box.extmax.y))
     return _union(boxes) if boxes else None
+
+
+def _simple_box(e) -> tuple[float, float, float, float] | None:
+    """The box of what most drawings are mostly made of. ezdxf's way round takes fifty times as long."""
+    kind = e.dxftype()
+    if kind == "LINE":
+        (ax, ay, _), (bx, by, _) = e.dxf.start, e.dxf.end
+        return min(ax, bx), min(ay, by), max(ax, bx), max(ay, by)
+    if kind == "CIRCLE":
+        (x, y, _), r = e.dxf.center, e.dxf.radius
+        return x - r, y - r, x + r, y + r
+    if kind == "LWPOLYLINE" and not e.has_arc and len(e):
+        xs, ys = zip(*e.get_points("xy"))
+        return float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))      # numpy's are slow to add up
+    if kind == "DIMENSION" and e.doc is not None and e.dxf.get("geometry") in e.doc.blocks:
+        boxes = []
+        for part in e.doc.blocks.get(e.dxf.geometry):
+            if part.dxftype() != "POINT":                      # what it measures: not drawn
+                box = _insert_box(part) if part.dxftype() == "INSERT" else _extents([part])
+                if box:
+                    boxes.append(box)
+        return _union(boxes) if boxes else None
+    return None
+
+
+def _insert_box(e) -> tuple[float, float, float, float] | None:
+    """The box of an arrowhead or a tick: its block's, put where it stands."""
+    from ezdxf import bbox
+
+    block = e.doc.blocks.get(e.dxf.name)
+    box = bbox.extents(block, fast=True) if block is not None else None
+    if box is None or not box.has_data:
+        return None
+    pts = [e.matrix44().transform((x, y, 0)) for x in (box.extmin.x, box.extmax.x) for y in (box.extmin.y, box.extmax.y)]
+    return min(p.x for p in pts), min(p.y for p in pts), max(p.x for p in pts), max(p.y for p in pts)
 
 
 def _plain(e) -> str:

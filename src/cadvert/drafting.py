@@ -3,22 +3,20 @@
 ``layer_look`` gives a layer its usual pen, colour and line type from its name. ``Drafting`` is
 the part of the recipe drawer that works out what a drafter would: where dimensions and hole
 callouts go, how walls meet and what stands in their openings, plan symbols at their real size,
-and the sheet's frame, title block, notes and tables. Sizes named *_MM are on paper.
+and the titles of views and the room between them. Sizes named *_MM are on paper.
 """
 
 from __future__ import annotations
 
-import datetime
 import math
 import re
-from typing import Any, NamedTuple
+from typing import NamedTuple
 
 from .build import RecipeError, _number
 
-MARGIN_MM = 10.0           # between the paper's edge and the frame
-TITLE_W_MM, TITLE_H_MM = 180.0, 36.0
 SECTION_MM = 10.0          # the arrow and letter at the end of a section line
 FIRST_ROW_MM, ROW_MM = 11.0, 8.5          # dimension rows: from the shape, and between rows
+BALLOON = 1.5              # the radius of the ring round an item number, in text heights
 
 # ── layers ────────────────────────────────────────────────────────────────────
 # What a layer's name says it holds → how that is usually drawn. The first match wins.
@@ -30,6 +28,15 @@ _LOOKS: list[tuple[str, dict]] = [
     (r"HIDDEN", {"color": 7, "linetype": "hidden", "lineweight": 0.25}),
     (r"THREAD", {"color": 7, "lineweight": 0.18}),
     (r"CUTTING|SECTION", {"color": 7, "linetype": "center", "lineweight": 0.35}),
+    (r"^GRID|GRID.?LINE", {"color": 8, "linetype": "center", "lineweight": 0.18}),
+    (r"LEVEL|DATUM", {"color": 8, "linetype": "dashed", "lineweight": 0.18}),
+    (r"SYMBOL", {"color": 7, "lineweight": 0.25}),
+    (r"SIDING|CLADDING|BOARD|SHINGLE|TILE|ROOFING|BRICKWORK|INSULATION", {"color": 8, "lineweight": 0.13}),
+    (r"FOOTING|FOUNDATION", {"color": 7, "linetype": "hidden", "lineweight": 0.35}),
+    (r"BEAM|JOIST|RAFTER|TRUSS|FRAMING|STRUCT|COLUMN", {"color": 7, "lineweight": 0.35}),
+    (r"ELECTR|POWER|LIGHTING|SOCKET|SWITCH", {"color": 7, "lineweight": 0.35}),
+    (r"CIRCUIT|WIRING", {"color": 7, "linetype": "dashed", "lineweight": 0.18}),
+    (r"GROUND|GRADE", {"color": 7, "lineweight": 0.7}),
     (r"BORDER|FRAME", {"color": 7, "lineweight": 0.7}),
     (r"TITLE", {"color": 7, "lineweight": 0.25}),
     (r"WALL", {"color": 7, "lineweight": 0.5}),
@@ -484,7 +491,7 @@ class Drafting:
             best = max(range(count), key=lambda k: math.cos(start + 2 * math.pi * k / count - math.pi / 4))
             a = start + 2 * math.pi * best / count
             self.callouts.append((self.step, (c[0] + math.cos(a) * pcd / 2, c[1] + math.sin(a) * pcd / 2), hole / 2,
-                                  text.replace("<>", _trim(hole))))
+                                  text.replace("<>", _trim(hole)), False))
         return made
 
     def _op_section_line(self, s: dict) -> list:
@@ -496,21 +503,22 @@ class Drafting:
         looking = s.get("looking")
         if looking is not None and SIDES.get(str(looking).lower()) is None:
             raise RecipeError("\"looking\" must be \"up\", \"down\", \"left\" or \"right\"")
+        self._refers_to(s)
         self.late.append((self.step, "section_line", s))
+        if "sheet" in s:
+            return []
         return [self.msp.add_line(a, b, dxfattribs={"layer": self._layer("SECTION"), "lineweight": 18})]
 
     def _late_section_line(self, s: dict, th: float, f: float) -> list:
         """The thick ends, arrows and letters of a cutting line, sized to the drawing."""
         from .draw import _xy
 
+        if "sheet" in s:
+            return self.section_bubbles(s, th, f)
         a, b = _xy(s, "from"), _xy(s, "to")
         length = math.dist(a, b)
         u = ((b[0] - a[0]) / length, (b[1] - a[1]) / length)
-        normal = (-u[1], u[0])
-        want = {"top": (0, 1), "bottom": (0, -1), "left": (-1, 0), "right": (1, 0)}.get(
-            SIDES.get(str(s.get("looking") or ("up" if abs(u[0]) > abs(u[1]) else "left")).lower()))
-        if normal[0] * want[0] + normal[1] * want[1] < 0:
-            normal = (-normal[0], -normal[1])
+        normal = self._looking(s, u)
         thick = {"layer": self._layer("SECTION"), "lineweight": 60, "linetype": "Continuous"}
         letter = str(s.get("label", "A"))[:3]
         made = []
@@ -524,13 +532,37 @@ class Drafting:
             made.append(self._sheet_text(letter, at, th * 1.4, "middle_center", {"layer": self._layer("TEXT")}))
         return made
 
+    @staticmethod
+    def _looking(s: dict, u) -> tuple[float, float]:
+        """Which way a section along ``u`` looks: square to the line, on the side asked for."""
+        normal = (-u[1], u[0])
+        want = {"top": (0, 1), "bottom": (0, -1), "left": (-1, 0), "right": (1, 0)}.get(
+            SIDES.get(str(s.get("looking") or ("up" if abs(u[0]) > abs(u[1]) else "left")).lower()))
+        return (-normal[0], -normal[1]) if normal[0] * want[0] + normal[1] * want[1] < 0 else normal
+
     # ── dimensions that place themselves ──────────────────────────────────────
 
     def views(self, geometry: list, span: float) -> list[tuple[float, float, float, float]]:
-        """The separate views in a drawing: shapes close to one another belong together."""
+        """The separate views in a drawing: shapes close to one another belong together, unless
+        each has a title of its own."""
+        titled = []
+        for _, op, s in self.late:
+            if op == "view_title" and "under" in s:
+                box = (*s["under"], *s["under"]) if _is_point(s["under"]) else self._around({"around": s["under"]})
+                titled.append(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2))
+        first = None
+        for part in (0.04, 0.015, 0.005, 0.001):
+            groups = self._clusters(geometry, span * part)
+            first = first or groups
+            under = [g for g in groups for p in titled if g[0] <= p[0] <= g[2] and g[1] <= p[1] <= g[3]]
+            if len(set(under)) == len(under):
+                return groups
+        return first
+
+    @staticmethod
+    def _clusters(geometry: list, gap: float) -> list[tuple[float, float, float, float]]:
         from .draw import _extents, _union
 
-        gap = span * 0.04
         groups: list[tuple] = []
         for e in geometry:
             box = _extents([e])
@@ -553,10 +585,10 @@ class Drafting:
 
     def plan_dimensions(self, views: list) -> None:
         """Give every dimension without an "offset" a side of its view and a row there: the
-        shortest nearest the shape, chains in one row and inside the overall size, none crossing
-        another."""
+        shortest nearest the shape, chains in one row and inside the overall size (two chains over
+        the same length in the order given), none crossing another."""
         rows: dict[tuple, list[list[tuple[float, float]]]] = {}
-        waiting = []
+        waiting, chains = [], {}
         for i, s in self.dimensions:
             if not self._places_itself(s):
                 continue
@@ -573,8 +605,10 @@ class Drafting:
             lo, hi = x if side in ("top", "bottom") else y
             stops = sorted(p[0] if side in ("top", "bottom") else p[1] for p in points)
             longest = max(b - a for a, b in zip(stops, stops[1:]))
-            waiting.append(((round(longest, 9), len(points) == 2, i), side, box, lo, hi))
-        for (_, _, i), side, box, lo, hi in sorted(waiting, key=lambda w: w[0]):
+            same = (side, box, round(lo, 6), round(hi, 6)) if len(points) > 2 else i
+            chains[same] = min(longest, chains.get(same, longest))
+            waiting.append((same, len(points) == 2, i, side, box, lo, hi))
+        for _, _, i, side, box, lo, hi in sorted(waiting, key=lambda w: (round(chains[w[0]], 9), *w[1:3])):
             taken = rows.setdefault((side, box), [])
             # Beyond every row that holds something this one spans, so no extension line is crossed.
             row = 0
@@ -671,7 +705,7 @@ class Drafting:
 
         upright = side in ("top", "bottom")
         for _, op, s in self.late:
-            if op != "section_line":
+            if op != "section_line" or "sheet" in s:
                 continue
             a, b = _xy(s, "from"), _xy(s, "to")
             across = 0 if upright else 1
@@ -693,15 +727,16 @@ class Drafting:
 
     # ── callouts that find their own room ─────────────────────────────────────
 
-    def find_room(self, at, radius: float, text: str, th: float, angle: float | None = None) -> Spot:
-        """Where a leader from a circle (or a point) and its text fit best: near, clear of other
-        labels, and crossing as little as possible. ``angle`` is the direction to prefer."""
+    def find_room(self, at, radius: float, text: str, th: float, angle: float | None = None, size=None,
+                  inside: float = 1.5) -> Spot:
+        """Where a leader from a circle (or a point) and its text, or anything of a ``size``, fit
+        best: near, clear of other labels, and crossing as little as possible. ``angle`` is the
+        direction to prefer; ``inside`` is what it costs to stand on the part."""
         if self.obstacles is None:
             self.obstacles = _Obstacles(self._everything())
             self.taken = [box for _, _, box in self._labels()]
         rows = text.split("\n")
-        w = max(self._text_width(r, th) for r in rows)
-        h = th * (1.0 + 1.6 * (len(rows) - 1))
+        w, h = size or (max(self._text_width(r, th) for r in rows), th * (1.0 + 1.6 * (len(rows) - 1)))
         view = self._view_of([at], self.view_boxes)
         best = None
         around = (45, 135, -45, -135, 30, 150, 60, 120, -30, -150, -60, -120)
@@ -724,9 +759,9 @@ class Drafting:
                 box = (x0, land[1] - h / 2, x0 + w, land[1] + h / 2)
                 grown = (box[0] - th * .4, box[1] - th * .5, box[2] + th * .4, box[3] + th * .5)
                 # Sizes read best outside the part.
-                inside = view[0] < (box[0] + box[2]) / 2 < view[2] and view[1] < land[1] < view[3]
+                on_part = view[0] < (box[0] + box[2]) / 2 < view[2] and view[1] < land[1] < view[3]
                 struck = sum(1 for b in self.taken if _crosses(tip, elbow, b) or _crosses(elbow, land, b))
-                cost = (against + 1.5 * inside + 8 * struck + (reach - radius) / th * 0.25 + 12 * sum(1 for b in self.taken if _overlap(grown, b))
+                cost = (against + inside * on_part + 8 * struck + (reach - radius) / th * 0.25 + 12 * sum(1 for b in self.taken if _overlap(grown, b))
                         + 5 * min(self.obstacles.in_box(grown), 4) + 1.2 * self.obstacles.crossing(tip, elbow))
                 if best is None or cost < best[0] - 1e-9:
                     best = (cost, Spot(tip, elbow, land, box, right))
@@ -751,10 +786,17 @@ class Drafting:
         dimension.dxf.text_midpoint = (*spot.middle, 0)
 
     def place_callouts(self, th: float, f: float) -> None:
-        for i, at, radius, text in self.callouts:
-            from .draw import _union
+        from .draw import _union
 
+        # A number that a parts list on the drawing explains is an item: it goes in a ring.
+        items = {str(row[0]).strip() for _, op, s in self.late if op == "table" for row in s.get("rows") or []
+                 if isinstance(row, list) and row and re.fullmatch(r"\d{1,3}[A-Za-z]?", str(row[0]).strip())}
+        for i, at, radius, text, balloon in self.callouts:
             text = re.sub(r"\s*\n\s*", "\n", text.strip())
+            if balloon or balloon is None and text in items:
+                self.made[i] = self.made.get(i, []) + self._balloon(at, text, th)
+                self.beside.append((at, self.taken[-1]))
+                continue
             spot = self.find_room(at, radius, text, th)
             attribs = {"layer": self._layer("DIMENSIONS")}
             made = self._arrow_line(spot.tip, spot.elbow, th * 0.95, attribs)
@@ -766,13 +808,103 @@ class Drafting:
             self.obstacles.add(made[:1] + made[2:3])
             self.beside.append((at, _union([spot.box, (*spot.elbow, *spot.elbow)])))
 
-    def _text_width(self, text: str, height: float) -> float:
-        from .draw import _extents
+    def _balloon(self, at, text: str, th: float) -> list:
+        """An item number in a ring outside the part, with a line to it that ends in a dot, or in
+        an arrow where it points at an edge."""
+        r = BALLOON * th
+        spot = self.find_room(at, 0.0, "", th, size=(2 * r, 2 * r), inside=8.0)
+        c = spot.middle
+        away = math.dist(c, at)
+        rim = (c[0] + (at[0] - c[0]) * r / away, c[1] + (at[1] - c[1]) * r / away)
+        line, dot = {"layer": self._layer("DIMENSIONS")}, th * .22
+        if self.obstacles.in_box((at[0] - dot, at[1] - dot, at[0] + dot, at[1] + dot)):
+            made = self._arrow_line(at, rim, th * 0.95, line)
+        else:
+            end = self.msp.add_hatch(color=256, dxfattribs=line)
+            end.paths.add_polyline_path([(at[0] - dot, at[1], 1), (at[0] + dot, at[1], 1)], is_closed=True)
+            made = [self.msp.add_line(at, rim, dxfattribs=line), end]
+        self.obstacles.add(made[:1])
+        return [*made, self.msp.add_circle(c, r, dxfattribs=line),
+                self._fitted(text, c, r * 1.4, th, {"layer": self._layer("TEXT")})]
 
-        probe = self.msp.add_text(text, height=height)
-        box = _extents([probe])
-        self.msp.delete_entity(probe)
-        return box[2] - box[0] if box else len(text) * height * 0.7
+    def clear_numbers(self, th: float) -> None:
+        """Keep the thin lines of one dimension off the numbers of another, and off other labels: a
+        number slides along its own line to where nothing runs through it; where there is no such
+        place, the line that would strike it is broken."""
+        linear = [(i, e) for i, s in self.dimensions if s.get("type") not in ("radius", "diameter", "angular")
+                  for e in self.made.get(i, []) if e.dxftype() == "DIMENSION"]
+        lines = []                             # (line, the layout it is in, the step of its own)
+        for i, e in linear:
+            block = self.doc.blocks.get(e.dxf.geometry)
+            a = math.radians(e.dxf.angle)
+            for line in block.query("LINE"):
+                d = line.dxf.end - line.dxf.start
+                if abs(d.x * math.cos(a) + d.y * math.sin(a)) < 1e-3 * d.magnitude:        # not the one with the number
+                    lines.append((line, block, None))
+        for i, op in self.ops.items():
+            if op["op"] in ("section_line", "grid_line"):
+                lines += [(e, self.msp, i) for e in self.made.get(i, []) if e.dxftype() == "LINE"]
+        if not lines:
+            return
+
+        labels = [box for step, _, box in self._labels() if self.ops.get(step, {}).get("op") != "dimension"]
+        for _, e in linear:
+            k = {0: 0, 90: 1}.get(round(e.dxf.angle, 6))
+            if k is not None:
+                self._slide(e, k, [line for line, *_ in lines], labels, th)
+
+        boxes = [box for _, _, box in self._labels()]
+        air = th * .25
+        grown = [(b[0] - air, b[1] - air, b[2] + air, b[3] + air) for b in boxes]
+        for line, layout, i in lines:
+            p, q = line.dxf.start, line.dxf.end
+            length = math.dist(p, q)
+            cuts = sorted(c for c in (_within(p, q, box) for box in grown) if c)
+            if not cuts or length < th * .5:
+                continue
+            kept, at = [], 0.0
+            for start, end in [*cuts, (1.0, 1.0)]:
+                if (start - at) * length > th * .4:
+                    kept.append((at, start))
+                at = max(at, end)
+            if not kept:
+                continue                       # all of it is under the label: leave that to the warning
+            for k, (start, end) in enumerate(kept):
+                one = line if k == 0 else line.copy()
+                if k:
+                    layout.add_entity(one)
+                    if i is not None:
+                        self.made[i].append(one)
+                one.dxf.start, one.dxf.end = p.lerp(q, start), p.lerp(q, end)
+
+    def _slide(self, dimension, k: int, lines: list, labels: list, th: float) -> None:
+        """Move the number of a level (k = 0) or upright dimension clear of the lines and words across it."""
+        from .draw import _dimension_texts, _text_box
+
+        texts = _dimension_texts(self.doc, dimension)
+        box = _text_box(texts[0]) if texts else None
+        if box is None:
+            return
+        o, air = 1 - k, th * .3
+        half, middle = (box[k + 2] - box[k]) / 2 + air, (box[k] + box[k + 2]) / 2
+        ends = sorted((dimension.dxf.defpoint2[k], dimension.dxf.defpoint3[k]))
+        if not ends[0] < middle < ends[1]:
+            return                             # too long for its place, it stands beside it already
+        across = [(v[0][k], v[0][k]) for v in ((line.dxf.start, line.dxf.end) for line in lines) if abs(v[0][k] - v[1][k]) < 1e-6 * th
+                  and min(v[0][o], v[1][o]) < box[o + 2] and max(v[0][o], v[1][o]) > box[o] and ends[0] < v[0][k] < ends[1]]
+        across += [(b[k], b[k + 2]) for b in labels if b[o] < box[o + 2] and b[o + 2] > box[o] and b[k] < ends[1] and b[k + 2] > ends[0]]
+        if not any(a - half < middle < b + half for a, b in across):
+            return
+        free = [x for a, b in across for x in (a - half * 1.001, b + half * 1.001)]
+        free = [x for x in free if ends[0] + half <= x <= ends[1] - half and not any(a - half < x < b + half for a, b in across)]
+        if not free:
+            return
+        by = min(free, key=lambda x: abs(x - middle)) - middle
+        move = (by, 0, 0) if k == 0 else (0, by, 0)
+        for text in texts:
+            text.dxf.insert = text.dxf.insert + move
+        dimension.dxf.text_midpoint = dimension.dxf.text_midpoint + move
+        dimension.dxf.dimtype |= 128           # so that a CAD program leaves it there
 
     def clear_hatches(self, th: float) -> None:
         """Leave a gap in a pattern hatch behind every label printed on it."""
@@ -790,174 +922,14 @@ class Drafting:
                 if all(_inside(p, loops, 0.0) is True for p in corners):
                     hatch.paths.add_polyline_path(corners, is_closed=True, flags=const.BOUNDARY_PATH_OUTERMOST)
 
-    # ── the sheet ─────────────────────────────────────────────────────────────
-
-    def draw_frame(self, P, w: float, h: float, f: float) -> list:
-        """The paper's edge, a frame, and the letters and numbers along it that name its zones."""
-        m = MARGIN_MM
-        edge = {"layer": self._layer("BORDER"), "lineweight": 13}
-        frame = {"layer": self._layer("BORDER")}
-        label = {"layer": self._layer("TITLE")}
-        made = [self.msp.add_lwpolyline([P(0, 0), P(w, 0), P(w, h), P(0, h)], close=True, dxfattribs=edge),
-                self.msp.add_lwpolyline([P(m, m), P(w - m, m), P(w - m, h - m), P(m, h - m)], close=True, dxfattribs=frame)]
-        for length, across in ((w, True), (h, False)):
-            n = max(2, 2 * round((length - 2 * m) / 100))
-            for k in range(n + 1):
-                t = m + (length - 2 * m) * k / n
-                middle = 2 * k == n
-                for near, far in ((m, m - (6 if middle else 4)), ((h if across else w) - m, (h if across else w) - m + (6 if middle else 4))):
-                    a, b = (P(t, near), P(t, far)) if across else (P(near, t), P(far, t))
-                    if 0 < k < n:
-                        made.append(self.msp.add_line(a, b, dxfattribs={**edge, "lineweight": 50 if middle else 13}))
-                if k < n:
-                    c = t + (length - 2 * m) / n / 2
-                    name = str(k + 1) if across else "ABCDEFGHJKLMNPQRSTUVWXYZ"[(n - 1 - k) % 24]
-                    for side in (m / 2 + 1, (h if across else w) - m / 2 - 1):
-                        at = P(c, side) if across else P(side, c)
-                        made.append(self._sheet_text(name, at, 2.2 * f, "middle_center", label))
-        return made
-
-    def draw_title_block(self, s: dict, P, w: float, f: float, sheet: str, scale: str, name: str) -> list:
-        """The title block in the lower right corner. Only what is known gets a box."""
-        from .draw import _clean
-
-        def given(key: str, default: Any = "") -> str:
-            return _clean(str(s.get(key, default) or ""))
-
-        today = datetime.date.today()
-        date = f"{today:%Y-%m-%d}" if self.units not in ("in", "ft") else f"{today:%m/%d/%Y}"
-        bottom = [("SCALE", scale, 30), ("SIZE", sheet, 18), ("DATE", given("date", date), 26), ("DRAWN BY", given("drawn_by"), 30),
-                  ("CHECKED BY", given("checked_by"), 28), ("DRAWING NO.", given("number"), 36), ("REV", given("revision"), 14)]
-        middle = [("MATERIAL", given("material"), 50), ("FINISH", given("finish"), 40), ("TOLERANCES", given("tolerances"), 45),
-                  ("PROJECT", given("project"), 50), ("DIMENSIONS IN", {"in": "INCHES", "ft": "FEET AND INCHES", "m": "METRES",
-                                                                       "cm": "CENTIMETRES"}.get(self.units, "MILLIMETRES"), 36)]
-        top = [("TITLE", given("title", name) or name, 120), ("COMPANY", given("company"), 60)]
-        rows = [(bottom, 10.5, 2.8), (middle, 10.5, 2.8), (top, 15.0, 5.0)]
-        frame, thin = {"layer": self._layer("BORDER")}, {"layer": self._layer("BORDER"), "lineweight": 18}
-        text = {"layer": self._layer("TITLE")}
-        bx, y = w - MARGIN_MM - TITLE_W_MM, MARGIN_MM
-        made = [self.msp.add_lwpolyline([P(bx, y), P(bx + TITLE_W_MM, y), P(bx + TITLE_W_MM, y + TITLE_H_MM),
-                                         P(bx, y + TITLE_H_MM)], close=True, dxfattribs=frame)]
-        for cells, height, size in rows:
-            cells = [c for c in cells if c[1]]
-            whole, x = sum(c[2] for c in cells), bx
-            for k, (label, value, share) in enumerate(cells):
-                cw = TITLE_W_MM * share / whole
-                if k:
-                    made.append(self.msp.add_line(P(x, y), P(x, y + height), dxfattribs=thin))
-                made.append(self._sheet_text(label, P(x + 1.5, y + height - 1.3), 1.6 * f, "top_left", text))
-                value_h = 3.5 if label == "COMPANY" else size
-                wide = self._text_width(value, value_h * f) / f
-                if wide > cw - 3:                        # shrink to fit, then shorten
-                    value_h = max(value_h * (cw - 3) / wide, 1.8)
-                    while len(value) > 4 and self._text_width(value, value_h * f) / f > cw - 3:
-                        value = value[:-2].rstrip() + "…"
-                made.append(self._sheet_text(value, P(x + 1.5, y + (2.2 if height < 12 else 3.4)), value_h * f, "left", text))
-                x += cw
-            y += height
-            if y < MARGIN_MM + TITLE_H_MM - 0.1:
-                made.append(self.msp.add_line(P(bx, y), P(bx + TITLE_W_MM, y), dxfattribs=thin))
-        return made
-
-    # ── notes, tables, titles, the north arrow and the scale bar ──────────────
-
-    def _op_notes(self, s: dict) -> list:
-        items = s.get("items")
-        if not isinstance(items, list) or not items or not all(isinstance(v, str) and v.strip() for v in items):
-            raise RecipeError("\"items\" must be a list of notes, e.g. [\"BREAK SHARP EDGES\"]")
-        if len(items) > 30:
-            raise RecipeError("a list of notes can have at most 30 items")
-        self.late.append((self.step, "notes", s))
-        return []
-
-    def _note_lines(self, s: dict, width: float, height: float) -> list[str]:
-        """The numbered notes, wrapped to a width (both on paper)."""
-        from .draw import _clean
-
-        lines = []
-        for k, item in enumerate(s["items"], start=1):
-            line = f"{k}."
-            for word in _clean(item).split():
-                if self._text_width(f"{line} {word}", height) > width and line != f"{k}.":
-                    lines.append(line)
-                    line = "   "
-                line = f"{line} {word}"
-            lines.append(line)
-        return lines
-
-    def _late_notes(self, s: dict, th: float, f: float) -> list:
-        from .draw import _clean, _xy
-
-        size = 0.75 * th
-        attribs = {"layer": self._layer("TEXT")}
-        if "at" in s:
-            (x, y), width = _xy(s, "at"), 110 * f
-        elif self.notes_box:
-            x, y, width = self.notes_box
-        else:
-            box = self.so_far()
-            x, y, width = box[0], box[1] - 3 * th, max(box[2] - box[0], 60 * f)
-        made = [self._sheet_text(_clean(str(s.get("title", "NOTES"))), (x, y), size * 1.15, "top_left", attribs)]
-        for k, line in enumerate(self._note_lines(s, width, size), start=1):
-            made.append(self._sheet_text(line, (x, y - size * (0.5 + 1.65 * k)), size, "top_left", attribs))
-        return made
-
-    def _op_table(self, s: dict) -> list:
-        columns, rows = s.get("columns"), s.get("rows")
-        if not isinstance(columns, list) or not 1 <= len(columns) <= 12:
-            raise RecipeError("\"columns\" must list 1 to 12 headings")
-        if not isinstance(rows, list) or not 1 <= len(rows) <= 60 or not all(isinstance(r, list) and len(r) == len(columns) for r in rows):
-            raise RecipeError(f"\"rows\" must be 1 to 60 lists of {len(columns)} values, one for each column")
-        self.late.append((self.step, "table", s))
-        return []
-
-    def table_size(self, s: dict, th: float) -> tuple[list[float], float]:
-        size = 0.75 * th
-        cells = [[str(v) for v in r] for r in [s["columns"], *s["rows"]]]
-        widths = [max(self._text_width(r[c] or " ", size) for r in cells) + size * 1.6 for c in range(len(cells[0]))]
-        if s.get("title"):                           # at least as wide as its title
-            widths[-1] += max(self._text_width(str(s["title"]), size * 1.2) - sum(widths), 0.0)
-        return widths, size * 2.1
-
-    def _late_table(self, s: dict, th: float, f: float) -> list:
-        from .draw import _clean, _xy
-
-        widths, row = self.table_size(s, th)
-        size, total = 0.75 * th, sum(widths)
-        rows = [s["columns"], *s["rows"]]
-        if "at" in s:
-            x, y = _xy(s, "at")
-        elif self.frame:
-            x, y = self.frame[2] - total - 4 * f, self.frame[3] - 4 * f - self.table_drop
-            self.table_drop += row * len(rows) + (size * 2.4 if s.get("title") else 0) + 6 * f
-        else:
-            box = self.so_far()
-            x, y = box[2] + 4 * th, box[3]
-        text, line = {"layer": self._layer("TEXT")}, {"layer": self._layer("TEXT"), "lineweight": 18}
-        made = []
-        if s.get("title"):
-            made.append(self._sheet_text(_clean(str(s["title"])), (x, y), size * 1.2, "top_left", text))
-            y -= size * 2.4
-        height = row * len(rows)
-        made.append(self.msp.add_lwpolyline([(x, y), (x + total, y), (x + total, y - height), (x, y - height)], close=True,
-                                            dxfattribs={**text, "lineweight": 35}))
-        for k in range(1, len(rows)):
-            made.append(self.msp.add_line((x, y - row * k), (x + total, y - row * k), dxfattribs={**line, "lineweight": 35 if k == 1 else 13}))
-        left = x
-        for c, cw in enumerate(widths):
-            if c:
-                made.append(self.msp.add_line((left, y), (left, y - height), dxfattribs=line))
-            for k, r in enumerate(rows):
-                value = _clean(str(r[c]))
-                if value:
-                    made.append(self._sheet_text(value, (left + size * .8, y - row * (k + .5)), size, "middle_left", text))
-            left += cw
-        return made
+    # ── titles of views, and the room between them ────────────────────────────
 
     def _op_view_title(self, s: dict) -> list:
         from .draw import _text
 
         _text(s, "text")
+        if "number" in s and len(_text(s, "number")) > 3:
+            raise RecipeError("\"number\" stands in a small bubble beside the title: 3 characters at most")
         self.late.append((self.step, "view_title", s))
         return []
 
@@ -1027,10 +999,11 @@ class Drafting:
         return gap
 
     def _below(self, view, f: float) -> float:
-        """How far down a view's dimensions and section arrows reach."""
+        """How far down a view's dimensions, section arrows and bubbles reach."""
         rows = [r for side, box, r in self.rows.values() if side == "bottom" and _overlap(box, view)]
         dims = FIRST_ROW_MM + max(rows) * ROW_MM if rows else 0
-        return view[1] - (dims + self.past("bottom", view, f)) * f
+        marks = [b[1] for at, b in self.beside if b in self.marked and self._view_of([at], self.view_boxes) == view]
+        return min([view[1] - (dims + self.past("bottom", view, f)) * f, *marks])
 
     def _late_view_title(self, s: dict, th: float, f: float) -> list:
         from .draw import _text, _union, _xy
@@ -1050,76 +1023,29 @@ class Drafting:
             # Below the view's dimensions, and level with the titles of the views beside it.
             y = min(self._below(v, f) for v in self.view_boxes or [view]
                     if v[1] < view[3] and v[3] > view[1]) - 2.4 * th
-        wide = self._text_width(text, size)
+        number = str(s.get("number", "")).strip()
+        r = size * 1.25 if number else 0.0            # its bubble, to the left
+        wide = self._text_width(text, size) + 2.4 * r
         under = min((v for v in self.view_boxes if v[0] < x < v[2] and v[1] > y), key=lambda v: v[1], default=None)
         if under:
             self.titled.add(under)
             self.beside.append((((under[0] + under[2]) / 2, (under[1] + under[3]) / 2),
                                 (x - wide / 2 - th, y - size * 1.8 - th, x + wide / 2 + th, y)))
+        if number:
+            made = [self._sheet_text(text, (x - wide / 2 + 2.4 * r, y), size, "top_left", attribs),
+                    self.msp.add_line((x - wide / 2 + 2 * r, y - size * 1.4), (x + wide / 2 + th * .4, y - size * 1.4),
+                                      dxfattribs={**attribs, "lineweight": 50}),
+                    self.msp.add_circle((x - wide / 2 + r, y - size * 1.4), r, dxfattribs={**attribs, "lineweight": 35}),
+                    self._sheet_text(number, (x - wide / 2 + r, y - size * 1.4), size, "middle_center", attribs)]
+            if self.scale_label:
+                made.append(self._sheet_text(f"SCALE {self.scale_label}", (x - wide / 2 + 2.4 * r, y - size * 1.8), th * .75,
+                                             "top_left", attribs))
+            return made
         made = [self._sheet_text(text, (x, y), size, "top_center", attribs),
                 self.msp.add_line((x - wide / 2 - th * .4, y - size * 1.4), (x + wide / 2 + th * .4, y - size * 1.4),
                                   dxfattribs={**attribs, "lineweight": 50})]
         if self.scale_label:
             made.append(self._sheet_text(f"SCALE {self.scale_label}", (x, y - size * 1.8), th * .75, "top_center", attribs))
-        return made
-
-    def _op_north_arrow(self, s: dict) -> list:
-        self.late.append((self.step, "north_arrow", s))
-        return []
-
-    def _late_north_arrow(self, s: dict, th: float, f: float) -> list:
-        from .draw import _xy
-
-        r = 8 * f
-        if "at" in s:
-            x, y = _xy(s, "at")
-        elif self.frame:
-            x, y = self.frame[0] + r * 2, self.frame[3] - r * 2.2
-        else:
-            box = self.so_far()
-            x, y = box[2] + r * 2, box[3] - r
-        a = math.radians(90 + _number(s, "angle", default=0.0))
-        attribs = {"layer": self._layer("TEXT")}
-
-        def Q(along: float, out: float) -> tuple[float, float]:
-            return x + r * (along * math.cos(a) + out * math.sin(a)), y + r * (along * math.sin(a) - out * math.cos(a))
-
-        return [self.msp.add_circle((x, y), r, dxfattribs=attribs),
-                self.msp.add_solid([Q(1, 0), Q(-.72, -.55), Q(-.4, 0)], dxfattribs=attribs),
-                self.msp.add_lwpolyline([Q(1, 0), Q(-.4, 0), Q(-.72, .55)], close=True, dxfattribs=attribs),
-                self._sheet_text("N", Q(1.42, 0), th * 1.2, "middle_center", attribs)]
-
-    def _op_scale_bar(self, s: dict) -> list:
-        self.late.append((self.step, "scale_bar", s))
-        return []
-
-    def _late_scale_bar(self, s: dict, th: float, f: float) -> list:
-        from .draw import _xy
-
-        size = 12 * f                                # each of its four parts: a round number near 12 mm
-        ten = 10 ** math.floor(math.log10(size))
-        step = min((m * ten for m in (1, 2, 2.5, 5, 10)), key=lambda v: abs(math.log(v / size)))
-        height = 1.8 * f
-        unit = {"ft": "'", "in": "\""}.get(self.units, f" {self.units}")
-        shown, label = step, unit
-        if self.units == "mm" and step >= 250:                  # people read plans in metres
-            shown, label = step / 1000, " m"
-        if "at" in s:
-            x, y = _xy(s, "at")
-        elif self.frame:
-            x, y = self.scale_bar_at
-        else:
-            box = self.so_far()
-            x, y = box[0], box[1] - 4 * th
-        attribs = {"layer": self._layer("TEXT"), "lineweight": 18}
-        made = [self.msp.add_lwpolyline([(x, y), (x + 4 * step, y), (x + 4 * step, y + height), (x, y + height)], close=True,
-                                        dxfattribs=attribs)]
-        for k in (0, 2):
-            made.append(self.msp.add_solid([(x + k * step, y), (x + (k + 1) * step, y), (x + k * step, y + height),
-                                            (x + (k + 1) * step, y + height)], dxfattribs=attribs))
-        for k in range(5):
-            made.append(self._sheet_text(_trim(shown * k) + (label if k == 4 else ""), (x + k * step, y + height + th * .3),
-                                         th * .65, "bottom_center", attribs))
         return made
 
     # ── shared ────────────────────────────────────────────────────────────────
@@ -1134,6 +1060,20 @@ class Drafting:
 
 
 # ── geometry ──────────────────────────────────────────────────────────────────
+
+def _within(p, q, box) -> tuple[float, float] | None:
+    """The part of the line p→q that lies in a box, as fractions of its length."""
+    t0, t1 = 0.0, 1.0
+    for k in (0, 1):
+        d, lo, hi = q[k] - p[k], box[k] - p[k], box[k + 2] - p[k]
+        if abs(d) < 1e-12:
+            if lo >= 0 or hi <= 0:
+                return None
+            continue
+        a, b = sorted((lo / d, hi / d))
+        t0, t1 = max(t0, a), min(t1, b)
+    return (t0, t1) if t0 < t1 else None
+
 
 def _crosses(p, q, box) -> bool:
     """Whether the line p→q passes through a box."""
@@ -1170,6 +1110,8 @@ def spread(steps: list, room: tuple[list, list]) -> list:
         for key in ("from", "to", "through", "center", "corner", "at", "under"):
             if key in s:
                 s[key] = point(s[key])
+        if isinstance(s.get("lines"), list):
+            s["lines"] = [step({"points": one})["points"] if isinstance(one, list) else one for one in s["lines"]]
         if isinstance(s.get("points"), list):
             s["points"] = [step(p) if isinstance(p, dict) else point(p) for p in s["points"]]
         for key in ("holes", "openings"):

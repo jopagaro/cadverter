@@ -367,3 +367,205 @@ def test_picture_of_a_drawing():
     assert max(picture.size) <= 800 and picture.size[0] > picture.size[1]
     low, high = picture.getextrema()
     assert low < 60 and high > 250                             # dark lines on white
+
+
+# ── marks, levels and grid lines ──────────────────────────────────────────────
+
+HOUSE = [{"op": "rect", "corner": [0, 0], "size": [9000, 6000], "id": "house"}]
+ROWS = [{"op": "dimension", "from": [0, 0], "to": [9000, 0], "side": "bottom"},
+        {"op": "dimension", "from": [0, 0], "to": [4000, 0], "side": "bottom"}]
+
+
+def rings(d):
+    return [e for e in d.doc.modelspace().query("CIRCLE") if e.dxf.layer == "SYMBOLS"]
+
+
+def where(d, text):
+    """The middle of the one text that reads so."""
+    [box] = [b for t, b in texts(d) if t == text]
+    return (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
+
+
+def test_many_polylines_in_one_step():
+    d = draw({"op": "lines", "lines": [[[0, 0], [10, 0]], [[0, 5], [10, 5], [10, 9]]], "layer": "SIDING"})
+    assert [len(e) for e in d.doc.modelspace().query("LWPOLYLINE")] == [2, 3]
+    with pytest.raises(RecipeError, match=r"lines"):
+        draw({"op": "lines", "lines": [[[0, 0]]]})
+
+
+def test_the_bubble_of_a_grid_line_stands_outside_the_dimensions():
+    d = draw(*HOUSE, *ROWS, {"op": "grid_line", "from": [4000, 5900], "to": [4000, 100], "label": "2"})
+    x, y = where(d, "2")
+    assert x == pytest.approx(4000, abs=1)
+    assert y < min(e.dxf.defpoint.y for e in d.doc.modelspace().query("DIMENSION"))
+    [line] = [e for e in d.doc.modelspace().query("LINE") if e.dxf.layer == "GRID"]
+    assert max(line.dxf.start.y, line.dxf.end.y) > 6000        # it runs out past the far wall
+
+
+def test_a_section_on_another_sheet_is_marked_at_its_two_ends():
+    cut = {"op": "section_line", "from": [3000, 0], "to": [3000, 6000], "label": "A", "looking": "left", "sheet": "A-301"}
+    d = draw(*HOUSE, *ROWS, cut)
+    assert [t for t, _ in texts(d)].count("A-301") == 2
+    low, high = sorted(e.dxf.center.y for e in rings(d))
+    assert low < min(e.dxf.defpoint.y for e in d.doc.modelspace().query("DIMENSION")) and high > 6000
+    thick = [e for e in d.doc.modelspace().query("LINE") if e.dxf.layer == "SECTION"]
+    assert not any(min(e.dxf.start.y, e.dxf.end.y) < 3000 < max(e.dxf.start.y, e.dxf.end.y) for e in thick)
+    assert len(thick) == 3                     # across the dimensions below, only both ends of it
+    with pytest.raises(RecipeError, match="sheet"):
+        draw(*HOUSE, {**cut, "sheet": "A-301 AND MORE"})
+
+
+def test_elevation_marks_stand_where_you_look_from():
+    d = draw(*HOUSE, *ROWS, *({"op": "elevation_mark", "looking": way, "label": str(n), "sheet": "A-201"}
+                              for n, way in enumerate(("up", "left", "down", "right"), 1)))
+    south, east, north, west = (where(d, str(n)) for n in range(1, 5))
+    assert south[1] < min(e.dxf.defpoint.y for e in d.doc.modelspace().query("DIMENSION"))
+    assert east[0] > 9000 and north[1] > 6000 and west[0] < 0
+    with pytest.raises(RecipeError, match="looking"):
+        draw(*HOUSE, {"op": "elevation_mark", "label": "1"})
+
+
+def test_a_detail_is_ringed_and_named():
+    d = draw(*HOUSE, {"op": "detail_mark", "center": [9000, 6000], "diameter": 900, "label": "3", "sheet": "A-501"},
+             {"op": "detail_mark", "center": [0, 0], "size": [1200, 800], "label": "4"})
+    ring = [e for e in d.doc.modelspace() if e.dxf.layer == "SECTION"]
+    assert [e.dxftype() for e in ring] == ["CIRCLE", "LWPOLYLINE"]
+    assert math.dist(where(d, "3"), (9000, 6000)) > 450
+    assert "A-501" in [t for t, _ in texts(d)]
+    with pytest.raises(RecipeError, match="size.*diameter"):
+        draw(*HOUSE, {"op": "detail_mark", "center": [0, 0], "size": [12, 8], "diameter": 9})
+
+
+@pytest.mark.parametrize("units, k, shown", [
+    ("mm", 1000, ["±0.000  GROUND", "+2.700  FLOOR"]), ("m", 1, ["±0.000  GROUND", "+2.700  FLOOR"]),
+    ("ft", 10 / 2.7, ["0'-0\"  GROUND", "+10'-0\"  FLOOR"])])
+def test_levels_in_the_units_people_use(units, k, shown):
+    d = draw({"op": "rect", "corner": [0, 0], "size": [8 * k, 5 * k]},
+             {"op": "level_mark", "at": [8 * k, 0], "text": "GROUND"},
+             {"op": "level_mark", "at": [8 * k, 2.7 * k], "text": "FLOOR"}, units=units)
+    assert [t for t, _ in texts(d)] == shown
+
+
+def test_levels_too_close_for_their_words_move_apart():
+    d = draw(*HOUSE, *({"op": "level_mark", "at": [9000, y], "text": name} for y, name in ((0, "FLOOR"), (-150, "GROUND"))),
+             {"op": "level_mark", "at": [0, 2400], "side": "left", "text": "EAVES", "value": "+2.400 m"})
+    (floor, ground, eaves) = (next(b for t, b in texts(d) if w in t) for w in ("FLOOR", "GROUND", "EAVES"))
+    assert ground[3] <= floor[1] and floor[0] > 9000
+    assert eaves[2] < 0 and any(t == "+2.400 m  EAVES" for t, _ in texts(d))
+
+
+def test_the_ground_line_does_not_push_dimensions_away():
+    ground = {"op": "line", "from": [-9000, 0], "to": [18000, 0], "layer": "GROUND"}
+    rest = [{"op": "dimension", "from": [9000, 0], "to": [9000, 6000], "side": "right"}, {"op": "sheet", "size": "A3", "scale": "1:100"}]
+    assert dimension_line(draw(*HOUSE, ground, *rest), 0).x == pytest.approx(dimension_line(draw(*HOUSE, *rest), 0).x)
+
+
+# ── numbers and labels kept apart ─────────────────────────────────────────────
+
+
+def test_a_number_slides_out_of_a_line_that_crosses_it():
+    d = draw(*HOUSE, {"op": "dimension", "from": [0, 0], "to": [9000, 0], "side": "bottom"},
+             {"op": "dimension", "type": "chain", "side": "bottom", "points": [[0, 0], [4500, 0], [9000, 0]]},
+             {"op": "dimension", "type": "chain", "side": "bottom", "points": [[0, 0], [2250, 0], [9000, 0]]})
+    for dim in d.doc.modelspace().query("DIMENSION"):
+        for text in d.doc.blocks.get(dim.dxf.geometry).query("MTEXT"):
+            x0, y0, x1, y1 = _text_box(text)
+            for other in d.doc.modelspace().query("DIMENSION"):
+                for line in d.doc.blocks.get(other.dxf.geometry).query("LINE"):
+                    a, b = line.dxf.start, line.dxf.end
+                    if abs(a.x - b.x) < 1e-6:
+                        assert not (x0 < a.x < x1 and min(a.y, b.y) < y1 and max(a.y, b.y) > y0)
+
+
+def test_a_number_slides_out_of_a_label():
+    steps = [*HOUSE, {"op": "dimension", "from": [0, 0], "to": [9000, 0], "side": "bottom"}]
+    [(_, box)] = texts(draw(*steps))
+    d = draw(*steps, {"op": "text", "text": "W1", "at": [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2], "align": "middle_center"})
+    assert d.warnings == []
+
+
+def test_chains_over_the_same_length_keep_the_order_given():
+    openings = {"op": "dimension", "type": "chain", "side": "right", "points": [[9000, 0], [9000, 500], [9000, 6000]]}
+    walls = {"op": "dimension", "type": "chain", "side": "right", "points": [[9000, 0], [9000, 3000], [9000, 6000]]}
+    for first, second in ((openings, walls), (walls, openings)):
+        d = draw(*HOUSE, {"op": "dimension", "from": [9000, 0], "to": [9000, 6000], "side": "right"}, first, second)
+        whole, a, _, b, _ = (dimension_line(d, n).x for n in range(5))
+        assert a < b < whole
+
+
+# ── buildings ─────────────────────────────────────────────────────────────────
+
+
+def test_buildings_have_ticks_and_whole_millimetres():
+    steps = [*HOUSE, {"op": "dimension", "from": [0, 0], "to": [1234.56, 0], "side": "bottom"},
+             {"op": "dimension", "type": "aligned", "from": [0, 0], "to": [300, 400.4], "offset": 0}]
+    d = build_drawing({"steps": steps}, building=True)
+    assert {e.dxf.dimstyle for e in d.doc.modelspace().query("DIMENSION")} == {"CADVERT-TICKS"}
+    assert [t for t, _ in texts(d)] == ["1235", "500"]
+    assert [t for t, _ in texts(draw(*steps))] == ["1234.56", "500.32"]
+
+
+def test_many_steps_only_for_those_who_ask():
+    many = {"steps": [{"op": "line", "from": [0, n], "to": [9, n]} for n in range(301)]}
+    with pytest.raises(RecipeError, match="300"):
+        build_drawing(many)
+    assert len(build_drawing(many, max_steps=400).doc.modelspace()) == 301
+
+
+# ── parts lists ───────────────────────────────────────────────────────────────
+
+
+def balloons(*more, **leader):
+    d = draw(*PLATE, {"op": "leader", "at": [40, 0], "text": "2", **leader}, *more, {"op": "sheet", "size": "A4"})
+    return len(d.doc.modelspace().query("CIRCLE"))
+
+
+def test_item_numbers_get_balloons():
+    parts = {"op": "table", "columns": ["ITEM", "PART"], "rows": [["1", "PLATE"], ["2", "LID"]]}
+    assert balloons(balloon=True) == balloons(parts) == 1
+    assert balloons() == balloons(parts, balloon=False) == 0
+
+
+# ── sheets ────────────────────────────────────────────────────────────────────
+
+
+def test_a_view_title_with_its_number():
+    d = draw(*HOUSE, {"op": "view_title", "text": "SOUTH ELEVATION", "number": "12", "under": "house"}, {"op": "sheet", "size": "A3"})
+    one, title = where(d, "12"), where(d, "SOUTH ELEVATION")
+    assert one[0] < title[0] and title[1] < 0
+
+
+def test_views_with_titles_are_not_taken_for_one():
+    side = {"op": "rect", "corner": [9300, 0], "size": [6000, 6000], "id": "side"}
+    d = draw(*HOUSE, side, {"op": "view_title", "text": "SOUTH ELEVATION", "under": "house"},
+             {"op": "view_title", "text": "EAST ELEVATION", "under": "side"}, {"op": "sheet", "size": "A3"})
+    a, b = (next(box for t, box in texts(d) if t == f"{w} ELEVATION") for w in ("SOUTH", "EAST"))
+    assert a[2] < b[0]
+    assert not [w for w in d.warnings if "printed over" in w]
+
+
+def test_the_title_block_of_an_architect():
+    fields = {"size": "A3", "title_block": "strip", "company": "NORTH SHORE BUILDING DESIGN", "project": "CABIN",
+              "address": "12 SHORE ROAD\nLAKESIDE", "title": "GROUND FLOOR PLAN", "number": "A-101", "page": "3 of 9"}
+    d = draw(*HOUSE, {"op": "sheet", **fields})
+    words = " ".join(t for t, _ in texts(d))
+    assert all(w in words for w in ("A-101", "CABIN", "12 SHORE ROAD", "3 OF 9"))
+    x1 = d.sheet_box[2]
+    strip = [b for t, b in texts(d) if t == "A-101"][0]
+    assert strip[0] > x1 - (x1 - d.sheet_box[0]) * .16
+    with pytest.raises(RecipeError, match="title_block"):
+        draw(*HOUSE, {"op": "sheet", "title_block": "left"})
+
+
+def test_a_sheet_of_tables_only_runs_in_columns():
+    table = {"op": "table", "columns": ["MARK", "WHERE"], "rows": [[f"D{n}", "HALL"] for n in range(1, 31)]}
+    d = draw({**table, "title": "DOORS"}, {**table, "title": "WINDOWS"}, {"op": "sheet", "size": "A3"})
+    doors, windows = (next(b for t, b in texts(d) if t == w) for w in ("DOORS", "WINDOWS"))
+    assert doors[3] == pytest.approx(windows[3], rel=1e-3) and windows[0] > doors[2]
+    assert d.fits and d.warnings == []
+
+
+def test_scales_written_the_american_way():
+    house = {"op": "rect", "size": [40, 24]}
+    for written in ('1/4" = 1\'-0"', "1:48"):
+        assert draw(house, {"op": "sheet", "size": "ARCH D", "scale": written}, units="ft").scale == '1/4" = 1\'-0"'
