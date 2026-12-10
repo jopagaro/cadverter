@@ -11,6 +11,8 @@ from pathlib import Path
 
 
 def main():
+    from .utils import use_utf8_output
+    use_utf8_output()
     parser = argparse.ArgumentParser(
         description="Convert a CAD file to a Hierarchical Spatial Document (HSD)."
     )

@@ -50,7 +50,9 @@ full = [
 # Development
 dev = [
     "pytest",
+    "pytest-asyncio",   # the streaming tests are async (asyncio_mode below)
     "pytest-cov",
+    "httpx",            # FastAPI's test client
 ]
 
 [project.scripts]

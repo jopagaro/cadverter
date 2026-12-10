@@ -1,0 +1,5 @@
+# CAD samples are compared byte for byte and hashed; scripts must keep their line endings.
+# Git on Windows would otherwise rewrite both to CRLF on checkout.
+*.step binary
+*.stp  binary
+*.sh   text eol=lf

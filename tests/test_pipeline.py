@@ -33,7 +33,7 @@ def test_version():
     pyproject = Path(__file__).parent.parent / "pyproject.toml"
     if not pyproject.exists():
         pytest.skip("installed package, not the source tree")
-    declared = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(), re.M).group(1)
+    declared = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.M).group(1)
     assert cadvert.__version__ == declared
 
 

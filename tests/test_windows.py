@@ -1,0 +1,162 @@
+"""What broke, or could break, on Windows. These run everywhere, so a change made on a Mac that
+would break Windows fails there too."""
+
+import io
+import json
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import time
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("OCP")
+
+SAMPLE = Path(__file__).parent.parent / "samples" / "test_block_with_holes.step"
+
+
+@pytest.fixture
+def sample():
+    if not SAMPLE.exists():
+        pytest.skip("sample STEP missing")
+    return SAMPLE
+
+
+# ── paths ────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("folder", ["With Spaces", "José Müller", "部品"])
+def test_files_open_from_any_folder(sample, tmp_path, folder):
+    """A Windows account name is part of every path the app uses, and needn't be ASCII."""
+    from cadvert.build import build_part, write_step
+    from cadvert.export import export_part
+    from cadvert.ingest import load_step
+
+    here = tmp_path / folder
+    here.mkdir()
+    shape, bodies, _ = load_step(shutil.copy(sample, here / "part ø.step"))
+    assert bodies == 1
+    (here / "part ø.stl").write_bytes(export_part("stl", shape))
+    assert not load_step(here / "part ø.stl")[0].IsNull()
+
+    from OCP.BRepTools import BRepTools
+    BRepTools.Write_s(shape, str(here / "part ø.brep"))
+    assert load_step(here / "part ø.brep")[1] == 1
+
+    built = build_part({"name": "Plate", "steps": [{"op": "box", "size": [40, 30, 5]}]})
+    write_step(built.shape, here / "plaque é.step", built.name)
+    assert load_step(here / "plaque é.step")[1] == 1
+
+
+@pytest.mark.parametrize("name, stem", [
+    ("Motor mount", "Motor mount"),
+    ("Aux", "Aux_"), ("com1", "com1_"), ("NUL.v2", "NUL.v2_"),
+    ("a/b\\c:d*e?", "abcde"), ("Plate.", "Plate"), ("ø ", "Part"), ("", "Part"),
+    ("x" * 300, "x" * 80),
+])
+def test_part_names_make_valid_file_names(name, stem):
+    from cadvert.utils import file_stem
+    assert file_stem(name, "Part") == stem
+
+
+# ── text encodings ───────────────────────────────────────────────────────────
+
+def test_cli_output_survives_a_windows_code_page(sample, tmp_path):
+    """`cadvert part.step > out.txt` failed on the document's → and ∅."""
+    part = shutil.copy(sample, tmp_path / "part.step")
+    run = subprocess.run([sys.executable, "-m", "cadvert.cli", str(part), "--no-render"],
+                         capture_output=True, env=_env(PYTHONIOENCODING="cp1252", PYTHONUTF8="0"))
+    assert run.returncode == 0, run.stderr.decode("utf-8", "replace")
+    assert "∅" in run.stdout.decode("utf-8")
+
+
+def test_utf8_output_leaves_a_callers_stream_alone(monkeypatch):
+    from cadvert.utils import use_utf8_output
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+    use_utf8_output()
+
+
+def test_scripts_are_served_as_scripts(monkeypatch):
+    """The Windows registry may call .js text/plain, and browsers won't run that."""
+    pytest.importorskip("fastapi")
+    import importlib
+    import mimetypes
+
+    from cadvert import server
+    real_init = mimetypes.init
+
+    def init_with_registry(files=None):
+        real_init(files)
+        mimetypes.add_type("text/plain", ".js")
+
+    monkeypatch.setattr(mimetypes, "init", init_with_registry)
+    importlib.reload(server)
+    assert mimetypes.guess_type("app.js")[0] == "text/javascript"
+
+
+# ── the engine as a desktop app runs it ──────────────────────────────────────
+
+# Stands in for the app: starts the engine, passes on its output, and waits to be killed.
+PARENT = """
+import os, subprocess, sys
+engine = subprocess.Popen([sys.executable, "-u", "-m", "cadvert.desktop", "--port", "0",
+                           "--parent-pid", str(os.getpid()), "--data-dir", sys.argv[1]],
+                          stdin=subprocess.DEVNULL)
+engine.wait()
+"""
+
+
+def test_desktop_engine(tmp_path):
+    pytest.importorskip("uvicorn")
+    app = subprocess.Popen([sys.executable, "-u", "-c", PARENT, str(tmp_path / "données")],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+                           env=_env(PYTHONUTF8="1"))
+    try:
+        line = next(line for line in app.stdout if line.startswith("CADVERT_ENGINE_READY "))
+        url = json.loads(line.split(" ", 1)[1])["url"]
+        assert url.startswith("http://127.0.0.1:")
+        assert _get(url + "/config")[0] == 200
+        status, headers = _get(url + "/app/")
+        assert status == 200 and headers["Cache-Control"] == "no-cache"
+        # Its own page may call it; a web site may not, even through a name that points here.
+        assert _get(url + "/config", Origin=url)[0] == 200
+        assert _get(url + "/config", Origin="https://example.com")[0] == 403
+        assert _get(url + "/config", Host="example.com")[0] == 403
+    finally:
+        app.kill()
+        app.wait()
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        try:
+            _get(url + "/config")
+        except (urllib.error.URLError, ConnectionError):
+            return
+        time.sleep(0.25)
+    pytest.fail("the engine outlived the app")
+
+
+def test_desktop_engine_moves_to_a_free_port():
+    from cadvert.desktop import _listen
+    first = _listen(0)
+    first.listen()
+    second = _listen(first.getsockname()[1])
+    try:
+        assert second.getsockname()[1] != first.getsockname()[1]
+    finally:
+        first.close()
+        second.close()
+
+
+def _get(url, **headers):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as r:
+            return r.status, r.headers
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers
+
+
+def _env(**extra):
+    import os
+    return {**os.environ, **extra}

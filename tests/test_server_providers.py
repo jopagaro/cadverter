@@ -297,14 +297,14 @@ def test_clear_cache_endpoint_empties_it(client, tmp_path, monkeypatch):
     assert client.get("/cache").json()["sessions"] == 0
 
 
-def test_data_dir_is_configurable():
+def test_data_dir_is_configurable(tmp_path):
     """The desktop app points this at its sandbox Caches directory."""
     import importlib, os
     saved = os.environ.get("CADVERT_DATA_DIR")
     try:
-        os.environ["CADVERT_DATA_DIR"] = "/tmp/cadvert-dir-test"
+        os.environ["CADVERT_DATA_DIR"] = str(tmp_path / "parts")
         mod = importlib.reload(server)
-        assert str(mod.UPLOAD_DIR) == "/tmp/cadvert-dir-test"
+        assert mod.UPLOAD_DIR == tmp_path / "parts"
     finally:
         if saved is None:
             os.environ.pop("CADVERT_DATA_DIR", None)

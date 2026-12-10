@@ -2,6 +2,7 @@
 
 Endpoints:
   GET  /                        → UI (index.html)
+  GET  /app/                    → the desktop client: 3D view, part design, 2D drawings (static/app)
   POST /convert                 → upload CAD file, run full pipeline, return Tier 0 + images
   POST /design                  → start a design session: the model builds a part (or, with
                                   {"kind": "drawing"}, draws a 2D drawing) from a recipe
@@ -26,7 +27,7 @@ import uuid
 # Load .env file from project root if it exists (stdlib only, no dotenv needed)
 _env_path = os.path.join(os.path.dirname(__file__), "..", "..", ".env")
 if os.path.exists(_env_path):
-    with open(_env_path) as _f:
+    with open(_env_path, encoding="utf-8") as _f:
         for _line in _f:
             _line = _line.strip()
             if _line and not _line.startswith("#") and "=" in _line:
@@ -43,11 +44,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from .utils import file_stem
+
 # Type files by Python's built-in table only. By default mimetypes also reads system tables
 # such as /etc/apache2/mime.types; the Mac App Sandbox denies that read, and the PermissionError
 # turned every rendered view served from /sessions into a 500.
 mimetypes.knownfiles = []
 mimetypes.init()
+# On Windows init() also reads the registry, where another program may have registered .js as
+# text/plain; a browser then refuses to run the page's scripts. Say what our own files are.
+for _type, _ext in (("text/javascript", ".js"), ("text/css", ".css"), ("text/html", ".html"),
+                    ("image/svg+xml", ".svg"), ("image/png", ".png")):
+    mimetypes.add_type(_type, _ext)
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 
@@ -95,6 +103,11 @@ ALLOWED_ANTHROPIC_MODELS = {m for m, _ in SUGGESTED_ANTHROPIC_MODELS}
 # header. They are the user's own; nothing is billed centrally.
 SERVER_OPENAI_KEY: Optional[str] = os.environ.get("OPENAI_API_KEY")
 
+# Whether an opened file gets its seven standard views drawn as images. A client with its own
+# 3D view can turn them off (CADVERT_RENDER_VIEWS=0): they take a few seconds, and they need
+# OpenGL 3.2, which a Windows PC on a remote desktop or a basic graphics driver doesn't have.
+RENDER_VIEWS = os.environ.get("CADVERT_RENDER_VIEWS", "1").strip().lower() not in ("0", "false", "no")
+
 # ── App ───────────────────────────────────────────────────────────────────────
 
 _ALLOWED_ORIGINS = [o.strip() for o in os.environ.get("ALLOWED_ORIGINS", "*").split(",")]
@@ -108,6 +121,19 @@ app.add_middleware(
 )
 
 app.mount("/sessions", StaticFiles(directory=str(UPLOAD_DIR)), name="sessions")
+
+
+class _ClientFiles(StaticFiles):
+    """The desktop client's files, checked for changes on every load: without this a web view
+    may keep running the old scripts after an update."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/app", _ClientFiles(directory=str(STATIC_DIR / "app"), html=True), name="app")
 
 _executor = ThreadPoolExecutor(max_workers=2)
 
@@ -937,7 +963,7 @@ async def convert(
     loop = asyncio.get_event_loop()
     try:
         result = await asyncio.wait_for(
-            loop.run_in_executor(_executor, _run_pipeline, input_path, session_dir),
+            loop.run_in_executor(_executor, _run_pipeline, input_path, session_dir, RENDER_VIEWS),
             timeout=600,
         )
     except asyncio.TimeoutError:
@@ -1707,7 +1733,7 @@ def _tool_draw(args: dict, session: dict) -> dict:
 
     session_dir = UPLOAD_DIR / session_id
     session_dir.mkdir(parents=True, exist_ok=True)
-    stem = re.sub(r"[^A-Za-z0-9 _.-]+", "", drawn.name).strip(" .") or "Drawing"
+    stem = file_stem(drawn.name, "Drawing")
     path = session_dir / f"{stem}.dxf"
     write_dxf(drawn.doc, path)
     try:
@@ -1768,7 +1794,7 @@ def _tool_build(args: dict, session: dict) -> dict:
 
     session_dir = UPLOAD_DIR / session_id
     session_dir.mkdir(parents=True, exist_ok=True)
-    stem = re.sub(r"[^A-Za-z0-9 _.-]+", "", built.name).strip(" .") or "Part"
+    stem = file_stem(built.name, "Part")
     path = session_dir / f"{stem}.step"
     write_step(built.shape, path, built.name)
     try:
@@ -2437,9 +2463,12 @@ paths = render_shape(shape, {repr(str(output_dir))}, image_size={image_size!r}, 
 for p in paths:
     print(p)
 """
+        # UTF-8 both ways, whatever the system code page: the paths printed back can hold any
+        # user name. On Windows, CREATE_NO_WINDOW keeps a console from flashing up.
         result = subprocess.run(
-            [sys.executable, "-c", script],
-            capture_output=True, text=True, timeout=120,
+            [sys.executable, "-X", "utf8", "-c", script],
+            capture_output=True, encoding="utf-8", timeout=120, stdin=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if result.returncode == 0:
             return [p for p in result.stdout.strip().splitlines() if p]

@@ -2,6 +2,8 @@
 
 import hashlib
 import math
+import re
+import sys
 from pathlib import Path
 
 
@@ -14,6 +16,30 @@ def file_sha256(path: str | Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# Names Windows keeps for devices: a file called "con.step" can't be created there.
+_DEVICE_NAMES = {"con", "prn", "aux", "nul"} | {f"{d}{n}" for d in ("com", "lpt") for n in range(1, 10)}
+
+
+def file_stem(name: str, fallback: str) -> str:
+    """*name* as a file name (without extension) that every system accepts."""
+    stem = re.sub(r"[^A-Za-z0-9 _.-]+", "", name)[:80].strip(" .") or fallback
+    return f"{stem}_" if stem.split(".")[0].strip().lower() in _DEVICE_NAMES else stem
+
+
+def use_utf8_output() -> None:
+    """Print in UTF-8 when the output's own encoding can't hold our text.
+
+    On Windows, output sent to a file or another program is encoded in the system code page,
+    and the document's "→" and "∅" made ``cadvert part.step > out.txt`` fail.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if (getattr(stream, "encoding", None) or "").lower().replace("-", "") != "utf8":
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except (AttributeError, ValueError):
+                pass                      # replaced by the caller; leave it as it is
 
 
 def fmt(value: float, prec: int = DISPLAY_PRECISION) -> str:

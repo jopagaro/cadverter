@@ -1,0 +1,55 @@
+name: Test
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    name: pytest (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        python: ['3.12', '3.13']
+        include:
+          - { os: ubuntu-latest, python: '3.12' }
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      # Not an editable install: this is what `pip install cadvert` gives a user, built wheel
+      # and all, so a file missing from the package fails here.
+      - name: Install the package
+        run: python -m pip install ".[full,dev]"
+
+      # OpenCascade's Linux build links against the system's OpenGL and X11 libraries.
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgl1 libglu1-mesa libxrender1 libxext6
+
+      - name: Test
+        run: python -m pytest -ra
+
+      - name: Command line, redirected to a file
+        shell: bash
+        run: |
+          cadvert samples/test_block_with_holes.step --no-render -o part.hsd.txt > out.txt
+          grep -c 'HOLE' out.txt
