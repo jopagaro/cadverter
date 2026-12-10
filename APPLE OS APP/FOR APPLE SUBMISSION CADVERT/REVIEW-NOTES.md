@@ -37,7 +37,7 @@ Contact: admin@conviviumllc.com — happy to walk through the engine architectur
 1. *Unexpected executable content.* Guideline 2.5.2 covers downloading and executing code.
    We do neither — the interpreter ships inside the bundle and nothing is fetched. The notes
    above say so explicitly, which is the point of including them.
-2. *Size.* A universal build is around 1.6 GB because OpenCASCADE and VTK are large and the
+2. *Size.* A universal build is around 1.1 GB because OpenCASCADE and VTK are large and the
    App Store cannot thin a Resources folder. Nothing to fix; just expect it.
 3. *"Where's the sign-in?"* There isn't one, which is unusual enough to confuse a reviewer
    looking for an account wall. The notes state it plainly.

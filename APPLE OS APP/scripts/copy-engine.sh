@@ -46,8 +46,17 @@ for arch in $WANTED; do
   #  - Tcl/Tk and everything that loads it: CADVERT never opens a Tk window, and Tk's macOS
   #    backend uses private AppKit notifications (NSWindowDid/WillOrderOnScreenNotification),
   #    which App Review rejects.
+  #  - whatever scripts/unused-in-engine.py finds the engine never loads, above all most of VTK.
   # --delete-excluded clears anything an older build copied in before these rules existed.
+
+  # Any engine can run these scripts on another, so use the one native to this Mac.
+  # -B: write no bytecode, or the next build would copy this run's into the app.
+  HOSTPY="${SRCROOT}/Engine/engine-$(uname -m)/bin/python3"
+  [ -x "$HOSTPY" ] || HOSTPY="$SRC/bin/python3"
+  UNUSED="$(mktemp -t cadvert-unused)"
+  "$HOSTPY" -I -B "${SRCROOT}/scripts/unused-in-engine.py" "$SRC" > "$UNUSED"
   rsync -a --delete --delete-excluded \
+    --exclude-from "$UNUSED" \
     --exclude '/lib/python3*/site-packages/pip/' \
     --exclude '/lib/python3*/site-packages/pip-*.dist-info/' \
     --exclude '/bin/python*-config' \
@@ -63,6 +72,7 @@ for arch in $WANTED; do
     --exclude '/lib/python3*/site-packages/PIL/_imagingtk*' \
     --exclude '/lib/python3*/site-packages/matplotlib/backends/_tkagg*' \
     "$SRC/" "$DST/"
+  rm -f "$UNUSED"
 
   # App Review scans every file for text, not just code that runs:
   #  - urllib.parse lists 'itms-services' among URL schemes; the scanner reads that as
@@ -76,10 +86,6 @@ for arch in $WANTED; do
   find "$DST" -path '*/__pycache__/*' \( -name 'parse.cpython-*' -o -name 'product.cpython-*' \) -delete
   # Beyond those two: drop citations and links from every library's documentation text
   # (docstrings, comments, package descriptions). Licence and copyright notices stay.
-  # Any engine can run it — it only edits text — so use the one native to this Mac.
-  HOSTPY="${SRCROOT}/Engine/engine-$(uname -m)/bin/python3"
-  [ -x "$HOSTPY" ] || HOSTPY="$SRC/bin/python3"
-  # -B: write no bytecode, or the next build would copy this run's into the app.
   "$HOSTPY" -I -B "${SRCROOT}/scripts/strip-citations.py" "$PY"
 
   # Release builds are what App Review sees: refuse to ship if either kind of text is back,
@@ -96,6 +102,11 @@ for arch in $WANTED; do
       echo "error: copy-engine: $arch engine contains this Mac's home folder path:"; echo "$hits" | head -20
       exit 1
     fi
+  fi
+  # Nothing the app needs may be among what was left out. (An engine for the other architecture
+  # has the same parts left out; running it here could mean half an hour of translation first.)
+  if [ "$arch" = "$(uname -m)" ]; then
+    "$DST/bin/python3" -I -B "${SRCROOT}/scripts/unused-in-engine.py" --check
   fi
   echo "copy-engine: $arch engine copied ($(du -sh "$DST" | cut -f1))"
   copied=$((copied+1))

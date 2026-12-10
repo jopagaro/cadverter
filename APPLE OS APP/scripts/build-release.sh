@@ -5,7 +5,7 @@
 #   ./scripts/build-release.sh --arch x86_64     # Intel
 #   ./scripts/build-release.sh --arch arm64 --identity "Developer ID Application: Name (TEAMID)"
 #
-# One architecture per build keeps each download ~800 MB instead of ~1.6 GB.
+# One architecture per build keeps each app ~540 MB instead of ~1.1 GB.
 # Without --identity the app is ad-hoc signed: fine for local testing, NOT distributable
 # (Gatekeeper blocks it on other Macs — you need a Developer ID Application certificate).
 set -euo pipefail

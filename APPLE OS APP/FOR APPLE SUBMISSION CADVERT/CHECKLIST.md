@@ -40,7 +40,7 @@ review.
 
 - [ ] `make engine-all` — both architecture engines present (slow, downloads ~800 MB each).
 - [ ] **`./scripts/refresh-engine.sh`** — reinstall the current cadvert into them.
-- [ ] `make archive-universal` — produces the universal archive (~1.6 GB). It also rebuilds
+- [ ] `make archive-universal` — produces the universal archive (~1.1 GB). It also rebuilds
       the in-app Acknowledgements from the engines (`make licenses`); if that changes
       `CADVERT/Resources/Acknowledgements.json`, commit it.
 - [ ] In Xcode Organizer: **Validate App** first. It runs Apple's upload checks (signing,
@@ -114,7 +114,7 @@ standard exemption for apps that use only HTTPS.
 
 ## Known before you start
 
-**Size.** Roughly 1.6 GB universal. Unavoidable: OpenCASCADE and VTK are large, and the App
+**Size.** Roughly 1.1 GB universal (1.0.0 was 1.6 GB). OpenCASCADE and VTK are large, and the App
 Store cannot thin a Resources folder.
 
 **Three-year rule.** Apple removes apps not updated in three years, and requires builds made

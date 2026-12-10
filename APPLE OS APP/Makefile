@@ -45,12 +45,12 @@ archive-mac: generate licenses ## Release archive for this Mac's architecture on
 	  -destination 'generic/platform=macOS' -configuration Release ARCHS=$(shell uname -m) ONLY_ACTIVE_ARCH=NO \
 	  -archivePath $(BUILD)/CADVERT.xcarchive archive | tail -5
 
-archive-universal: generate licenses ## Universal archive carrying BOTH engines (~1.6 GB — for the App Store)
+archive-universal: generate licenses ## Universal archive carrying BOTH engines (~1.1 GB — for the App Store)
 	CADVERT_ENGINE_ARCHS="arm64 x86_64" xcodebuild -project $(XCODEPROJ) -scheme $(SCHEME) \
 	  -destination 'generic/platform=macOS' -configuration Release ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
 	  -archivePath $(BUILD)/CADVERT-universal.xcarchive archive | tail -5
 
-# ── Direct-sale builds: one DMG per architecture keeps each download ~800 MB ──
+# ── Direct-sale builds: one DMG per architecture keeps each app ~540 MB ──
 release-arm64: generate  ## Apple silicon .app + .dmg
 	./scripts/build-release.sh --arch arm64
 

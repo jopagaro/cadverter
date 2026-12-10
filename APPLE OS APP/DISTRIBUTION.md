@@ -36,9 +36,9 @@ Release it when a customer asks, and verify rendering on their Mac or a rented I
    as `Contents/Resources/engine-<arch>`, and the app picks the one matching the slice it
    is running — including the Intel engine under Rosetta. Choose a shape:
 
-   - `make release-arm64` — the shipping build for 1.0: one Apple silicon DMG, about 800 MB.
+   - `make release-arm64` — the shipping build for 1.0: one Apple silicon app of about 540 MB, in a DMG.
    - `make release-both` — adds the Intel DMG alongside it, once Intel is verified.
-   - `make archive-universal` — one universal app carrying both engines, about 1.6 GB.
+   - `make archive-universal` — one universal app carrying both engines, about 1.1 GB.
      Required for the App Store, which cannot thin a `Resources` folder.
 
    If a buyer somehow runs the wrong build, the app says which download they need rather

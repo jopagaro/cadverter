@@ -7,6 +7,9 @@ Pipeline:
   4. Render 8 standard views (front/back/top/bottom/left/right/iso + optional section)
   5. Write PNG files to output directory
 
+VTK is imported by the module, never as ``import vtk``: that loads all 160 of its modules, which
+takes seconds, and would keep the Mac app from leaving out the ones nothing here uses.
+
 View conventions (engineering drawing standard):
   Front  → camera looking in +Y direction (from Y-)
   Back   → camera looking in -Y direction (from Y+)
@@ -232,26 +235,28 @@ def _build_vtk_polydata(
     tris: np.ndarray,
     colors: np.ndarray,
 ):
-    import vtk
-    from vtk.util.numpy_support import numpy_to_vtk
+    from vtkmodules.util.numpy_support import numpy_to_vtk
+    from vtkmodules.vtkCommonCore import vtkIdTypeArray, vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    from vtkmodules.vtkFiltersCore import vtkPolyDataNormals
 
-    pts = vtk.vtkPoints()
+    pts = vtkPoints()
     pts.SetData(numpy_to_vtk(verts.astype(np.float64), deep=True))
 
-    cells = vtk.vtkCellArray()
+    cells = vtkCellArray()
     # VTK cell array format: [3, v0, v1, v2, 3, v0, v1, v2, ...]
     flat = np.empty(len(tris) * 4, dtype=np.int64)
     flat[0::4] = 3
     flat[1::4] = tris[:, 0]
     flat[2::4] = tris[:, 1]
     flat[3::4] = tris[:, 2]
-    cell_arr = vtk.vtkIdTypeArray()
+    cell_arr = vtkIdTypeArray()
     cell_arr.SetNumberOfValues(len(flat))
     for i, v in enumerate(flat):
         cell_arr.SetValue(i, int(v))
     cells.SetCells(len(tris), cell_arr)
 
-    poly = vtk.vtkPolyData()
+    poly = vtkPolyData()
     poly.SetPoints(pts)
     poly.SetPolys(cells)
 
@@ -261,7 +266,7 @@ def _build_vtk_polydata(
     poly.GetCellData().SetScalars(color_arr)
 
     # Compute normals for shading
-    normals = vtk.vtkPolyDataNormals()
+    normals = vtkPolyDataNormals()
     normals.SetInputData(poly)
     normals.ComputePointNormalsOn()
     normals.ComputeCellNormalsOn()
@@ -284,17 +289,21 @@ def _render_view(
     out_path: Path,
     image_size: tuple[int, int],
 ) -> None:
-    import vtk
+    import vtkmodules.vtkRenderingOpenGL2  # noqa: F401 — what the classes below draw with
+    from vtkmodules.vtkIOImage import vtkPNGWriter
+    from vtkmodules.vtkRenderingCore import (
+        vtkActor, vtkLight, vtkPolyDataMapper, vtkRenderer, vtkRenderWindow, vtkWindowToImageFilter,
+    )
 
     # Mapper — explicitly select the Colors array so normals don't override it
-    mapper = vtk.vtkPolyDataMapper()
+    mapper = vtkPolyDataMapper()
     mapper.SetInputData(poly_data)
     mapper.ScalarVisibilityOn()
     mapper.SetColorModeToDirectScalars()
     mapper.SelectColorArray("Colors")
     mapper.SetScalarModeToUseCellFieldData()
 
-    actor = vtk.vtkActor()
+    actor = vtkActor()
     actor.SetMapper(mapper)
     prop = actor.GetProperty()
     prop.SetAmbient(0.3)
@@ -303,7 +312,7 @@ def _render_view(
     prop.SetSpecularPower(30)
 
     # Renderer with dark background for contrast
-    renderer = vtk.vtkRenderer()
+    renderer = vtkRenderer()
     renderer.SetBackground(0.12, 0.13, 0.17)
     renderer.AddActor(actor)
 
@@ -322,31 +331,31 @@ def _render_view(
     renderer.ResetCamera()  # auto-fit geometry within the view
 
     # Lighting
-    light1 = vtk.vtkLight()
+    light1 = vtkLight()
     light1.SetPosition(cx + cam_dist, cy - cam_dist, cz + cam_dist)
     light1.SetFocalPoint(cx, cy, cz)
     light1.SetIntensity(0.8)
     renderer.AddLight(light1)
 
-    light2 = vtk.vtkLight()
+    light2 = vtkLight()
     light2.SetPosition(cx - cam_dist * 0.5, cy + cam_dist * 0.3, cz + cam_dist * 0.5)
     light2.SetFocalPoint(cx, cy, cz)
     light2.SetIntensity(0.4)
     renderer.AddLight(light2)
 
     # Render window (offscreen)
-    renwin = vtk.vtkRenderWindow()
+    renwin = vtkRenderWindow()
     renwin.SetOffScreenRendering(1)
     renwin.SetSize(*image_size)
     renwin.AddRenderer(renderer)
     renwin.Render()
 
     # Write PNG
-    w2i = vtk.vtkWindowToImageFilter()
+    w2i = vtkWindowToImageFilter()
     w2i.SetInput(renwin)
     w2i.Update()
 
-    writer = vtk.vtkPNGWriter()
+    writer = vtkPNGWriter()
     writer.SetFileName(str(out_path))
     writer.SetInputConnection(w2i.GetOutputPort())
     writer.Write()

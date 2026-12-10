@@ -115,7 +115,9 @@ make engine-all        # both, for a universal build
 `bundle-engine.sh` downloads a relocatable CPython 3.12 (python-build-standalone),
 installs `cadvert[server,llm,mesh,graph,dxf]` into it with `cadquery-ocp` pinned to the
 release cadvert is tested against, prunes caches, and writes `Engine/engine-<arch>/`
-(about 800 MB each — OpenCASCADE and VTK are large).
+(about 800 MB each — OpenCASCADE and VTK are large). The app ships about 540 MB of it: the
+build leaves out what `scripts/unused-in-engine.py` finds the engine never loads, mostly parts
+of VTK, and then draws, opens and exports a part with what is left.
 
 **One engine per architecture.** Engines live at `Engine/engine-arm64` and
 `Engine/engine-x86_64`, and are copied to `CADVERT.app/Contents/Resources/engine-<arch>`.
@@ -142,11 +144,11 @@ Intelligence is also unavailable on every Intel Mac, so those users would need a
 Anthropic key (the app detects this and does not offer the on-device option).
 
 ```bash
-make release-both      # two ~800 MB DMGs, one per architecture
-make archive-universal # one ~1.6 GB universal archive carrying both engines
+make release-both      # two ~540 MB apps in DMGs, one per architecture
+make archive-universal # one ~1.1 GB universal archive carrying both engines
 ```
 
-Per-architecture DMGs keep each download to roughly 800 MB and are the better option for
+Per-architecture DMGs keep the app to roughly 540 MB and are the better option for
 direct sale. The App Store cannot thin a `Resources` folder, so an App Store build must be
 universal and carries both engines. `scripts/build-release.sh` takes
 `--identity "Developer ID Application: …"` to produce a distributable, signed app;
