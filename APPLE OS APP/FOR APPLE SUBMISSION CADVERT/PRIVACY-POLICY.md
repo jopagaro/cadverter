@@ -12,7 +12,7 @@ The published version is `website/cadvert/privacy/` — keep the two in step.
 
 # CADVERT Privacy Policy
 
-_Last updated: 20 September 2026_
+_Last updated: 10 December 2026_
 
 ## The short version
 
@@ -36,15 +36,17 @@ Nothing in it leaves your Mac.
 
 ## Artificial intelligence features
 
-Asking questions about a part is optional. Which provider answers is your choice:
+Asking questions about a part, and designing one, is optional. Which provider answers is your choice:
 
 **Apple Intelligence** (the default where supported) runs on your Mac. Your question and
 the part summary are processed on device and are not sent to us, to Apple's servers, or to
 anyone else.
 
-**OpenAI or Anthropic**, only if you enter your own API key. In that case your question and
+**OpenAI or Anthropic**, only if you enter your own API key. In that case your messages and
 a summary of the part's geometry are sent directly from your Mac to that provider so they
-can answer. That data goes to them, not to us — we never see it and have no key of our
+can answer. If you ask them to design a part or a drawing, the design itself and pictures of
+it are sent too, so they can check their work. Files you open are never sent, and no
+pictures of them are. That data goes to them, not to us — we never see it and have no key of our
 own. Their handling of it is governed by their privacy policy and the terms of your account
 with them:
 

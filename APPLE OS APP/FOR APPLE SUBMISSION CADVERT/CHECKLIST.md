@@ -1,5 +1,42 @@
 # Submission checklist
 
+## Releasing an update
+
+Everything below this section is for a first submission. An update is shorter.
+
+**Here, before uploading**
+
+- [ ] `project.yml`: raise `MARKETING_VERSION` (1.0.0 → 1.0.1) and `CURRENT_PROJECT_VERSION`
+      (the build number, which App Store Connect never accepts twice), then `make generate`.
+- [ ] `./scripts/refresh-engine.sh`, then `make test`, then `make archive-universal`. 1.0.0 went
+      out for Apple silicon **and** Intel, so every update must carry both engines.
+- [ ] Open the archive under another bundle ID and try it: Release builds are sandboxed, Debug
+      builds aren't. Design something in it, since builds run in a process of their own.
+- [ ] What's New, description and review notes in this folder match the new features.
+
+**[you] In a browser: App Store Connect**
+
+- [ ] Publish the changed pages of `website/` first, if the privacy or support text changed.
+- [ ] Apps → CADVERT → the blue **+** next to "macOS App" → the new version number.
+- [ ] Paste "What's New in This Version", and the description, keywords and promotional text if
+      they changed, from `APP-STORE-LISTING.md`; and the notes from `REVIEW-NOTES.md`.
+
+**[you] In Xcode: Window → Organizer → Archives**
+
+- [ ] Pick the new archive → **Validate App**. Nothing is submitted.
+- [ ] **Distribute App** → App Store Connect → Upload. Untick "Upload your app's symbols".
+- [ ] Wait for Apple's email that the build has finished processing (usually under an hour).
+
+**[you] Back in App Store Connect**
+
+- [ ] Version page → Build → **Add Build** → the new build → Save.
+- [ ] Choose whether it goes live by itself or when you say → **Add for Review** → **Submit**.
+
+The price, privacy answers, age rating, screenshots and countries carry over from the last
+version. China mainland stays unticked.
+
+---
+
 Ordered so nothing blocks on something later. Items marked **[you]** need your developer
 account and can't be done from the code side.
 

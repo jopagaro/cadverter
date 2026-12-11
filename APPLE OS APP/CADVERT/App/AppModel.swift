@@ -200,6 +200,13 @@ final class AppModel {
         if let path {
             await importFile(url: URL(fileURLWithPath: (path as NSString).expandingTildeInPath))
         }
+        // `--design recipe.json`: start with this design made, ready to be changed in the chat.
+        if let i = args.firstIndex(of: "--design"), i + 1 < args.count,
+           let recipe = try? Data(contentsOf: URL(fileURLWithPath: (args[i + 1] as NSString).expandingTildeInPath)) {
+            await resumeDesign(.part, recipe: recipe, transcript: [
+                .system(id: UUID(), text: DesignKind.part.introduction(serverConfig)),
+            ])
+        }
         // QA / automation helpers: `--ask "question"` sends a message once the part is loaded,
         // `--show hsd|about|developers|settings` opens that sheet.
         if let i = args.firstIndex(of: "--ask"), i + 1 < args.count, session != nil {
@@ -926,10 +933,15 @@ final class AppModel {
 
     /// Save a provider key. The local engine reads keys from its environment, so it is restarted
     /// (and the last part re-processed) — then any pending message is sent.
-    func saveAPIKey(_ key: String, for provider: AIProvider) async {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("sk-") else { showToast("Enter a valid \(provider.keyVendor) key (starts with sk-)"); return }
-        settings.setKey(trimmed, for: provider)
+    /// False, with the reason told, if it isn't a key.
+    @discardableResult
+    func saveAPIKey(_ key: String, for provider: AIProvider) async -> Bool {
+        let found: String
+        switch PastedKey.read(key, for: provider) {
+        case .key(let k): found = k
+        case .problem(let what): showToast(what); return false
+        }
+        settings.setKey(found, for: provider)
         if settings.provider != provider, provider.needsKey { settings.provider = provider }
         sheet = nil
         if settings.engineMode == .local {
@@ -951,6 +963,7 @@ final class AppModel {
             if let pending = pendingMessage { pendingMessage = nil; send(pending) }
         }
         await refreshModels(for: provider)
+        return true
     }
 
     // MARK: - HSD / images / misc

@@ -39,8 +39,8 @@ struct CadvertClient {
         var req = request("/design", method: "POST")
         var body: [String: Any] = [:]
         if kind == .drawing { body["kind"] = "drawing" }
-        if let recipe, let object = try? JSONSerialization.jsonObject(with: recipe) {
-            body["recipe"] = object
+        if let recipe, let text = String(data: recipe, encoding: .utf8) {
+            body["recipe"] = text
             req.timeoutInterval = 120
         }
         if !body.isEmpty {

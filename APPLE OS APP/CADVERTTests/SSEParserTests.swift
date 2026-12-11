@@ -34,6 +34,15 @@ final class SSEParserTests: XCTestCase {
         XCTAssertTrue(PartExport.step.isAvailable(for: session))
     }
 
+    /// The recipe is kept as it was written: its names are worked out, and its counters nest, in order.
+    func testARecipeKeepsItsOrder() throws {
+        let recipe = #"{"name": "Ring", "params": {"w": 80, "a": "=w/2", "z": 3, "b": "=a+z"}, "steps": []}"#
+        let text = String(data: try JSONEncoder().encode(recipe), encoding: .utf8)!
+        let line = #"data: {"part": {"session_id": "s1", "hsd": "", "tier0": "", "images": [], "format": "Generated", "is_mesh": false, "filename": "Ring.step", "units": "mm", "summary": {}, "design": true, "version": 1, "recipe": \#(recipe), "recipe_json": \#(text)}}"#
+        guard case .part(_, let kept)? = SSEParser.parse(line: line) else { return XCTFail("not a part event") }
+        XCTAssertEqual(kept.map { String(decoding: $0, as: UTF8.self) }, recipe)
+    }
+
     func testEmptyDesignHasNoPart() throws {
         let json = #"{"session_id": "s2", "hsd": "", "tier0": "", "images": [], "format": "Generated", "is_mesh": false, "filename": "New part.step", "units": "mm", "summary": {}, "design": true, "version": 0}"#
         let session = PartSession(try JSONDecoder().decode(ConvertResponse.self, from: Data(json.utf8)))

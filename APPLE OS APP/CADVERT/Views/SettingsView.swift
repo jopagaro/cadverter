@@ -121,7 +121,7 @@ struct SettingsView: View {
                                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                                     #endif
                                 Button(keySaved ? "Saved" : "Save") {
-                                    Task { await model.saveAPIKey(keyDraft, for: pr); keySaved = true }
+                                    Task { keySaved = await model.saveAPIKey(keyDraft, for: pr) }
                                 }
                                 .buttonStyle(PrimaryButtonStyle(compact: true))
                                 .disabled(keyDraft.trimmingCharacters(in: .whitespaces).isEmpty)

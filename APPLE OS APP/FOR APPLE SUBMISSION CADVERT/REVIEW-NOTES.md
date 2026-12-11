@@ -9,6 +9,8 @@ App Review Information → Notes. The rest is background for you.
 
 CADVERT analyses CAD files (STEP, IGES, BREP, STL, OBJ) and reports exact engineering geometry — dimensions, holes, fillets, wall thicknesses — read directly from the file's analytical definitions rather than measured from a rendering.
 
+New in 1.0.1: with the user's own OpenAI or Anthropic key, the app can also design a part, an assembly or a 2D drawing from a description, and it opens DXF drawings. The AI's answer is data, not code: a list of shapes and sizes (JSON) from a fixed vocabulary, such as "box", "hole" or "fillet". The geometry engine inside the app checks each entry and builds the solid. Nothing the AI sends is executed, and no code is downloaded.
+
 No account, no sign-in, no subscription. The app is a one-time purchase and has no server of ours behind it. Nothing is uploaded to us and we operate no backend.
 
 About the bundled interpreter — please read before testing.
@@ -22,9 +24,9 @@ How to test it in under two minutes.
 3. Analysis takes a few seconds. An interactive 3D view of the part appears above the chat (drag to rotate, click a face to identify it), and the sidebar shows exact values: 8 faces, 18 edges, 2 through holes, 1 pattern.
 4. Export (top left of the 3D view, or File > Export Part) saves the part as STL, 3MF, OBJ or GLB, or a feature table as CSV, through the standard save panel.
 
-Steps 1–4 need no AI, no API key and no network connection.
+Steps 1–4 need no AI, no API key and no network connection. To try designing (optional, needs your own OpenAI or Anthropic key in Settings): click "New part or assembly" in the sidebar and type "a 60 x 40 x 5 mm plate with four M4 holes".
 
-About the optional AI. Asking questions is optional. Apple Intelligence (default where supported) runs on device and sends nothing anywhere. OpenAI or Anthropic are used only if the user enters their own API key, which is stored in the macOS Keychain; questions and text about the part's geometry go only to that provider. We have no API keys in the app and receive no data. There is no telemetry and no analytics.
+About the optional AI. Asking questions is optional. Apple Intelligence (default where supported) runs on device and sends nothing anywhere. OpenAI or Anthropic are used only if the user enters their own API key, which is stored in the macOS Keychain; questions and text about the part's geometry go only to that provider. For a design the AI makes, pictures of that design go too, so it can check its work. Files the user opens are never uploaded. We have no API keys in the app and receive no data. There is no telemetry and no analytics.
 
 Contact: admin@conviviumllc.com — happy to walk through the engine architecture if useful.
 
@@ -36,7 +38,9 @@ Contact: admin@conviviumllc.com — happy to walk through the engine architectur
 
 1. *Unexpected executable content.* Guideline 2.5.2 covers downloading and executing code.
    We do neither — the interpreter ships inside the bundle and nothing is fetched. The notes
-   above say so explicitly, which is the point of including them.
+   above say so explicitly, which is the point of including them. The design features are the
+   new place this could come up: what the AI returns is a JSON recipe that `cadvert.build`
+   checks against a fixed vocabulary. There is no `exec` or `eval` of it anywhere.
 2. *Size.* A universal build is around 1.1 GB because OpenCASCADE and VTK are large and the
    App Store cannot thin a Resources folder. Nothing to fix; just expect it.
 3. *"Where's the sign-in?"* There isn't one, which is unusual enough to confuse a reviewer

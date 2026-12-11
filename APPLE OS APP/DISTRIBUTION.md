@@ -24,11 +24,11 @@ $19.99 is exactly the "desktop app" tier. Apple keeps 15% (Small Business Progra
 
 Steps
 
-**Decision: version 1.0 ships Apple silicon only.** The Intel build works and is kept in the
-repo, but it has never run on real Intel hardware — only under Rosetta, which cannot exercise
-Intel/AMD graphics drivers (see "Intel" below). Apple silicon is the large majority of active
-Macs and Apple stopped selling Intel ones in 2023, so holding the Intel build costs very little.
-Release it when a customer asks, and verify rendering on their Mac or a rented Intel host first.
+**Both architectures ship.** 1.0.0 (build 7) went out universal, with both engines, and the
+listing says Intel is supported, so every update has to be built with `make archive-universal`.
+The Intel build has only ever run under Rosetta, which cannot exercise Intel/AMD graphics
+drivers (see "Intel" below): the first Intel customer with a blank 3D view is the thing to
+watch for.
 
 1. Build the engine for the architecture you sell to: `make engine` (this Mac). For Intel,
    `make engine-intel` cross-builds through Rosetta, or `make engine-all` builds both.

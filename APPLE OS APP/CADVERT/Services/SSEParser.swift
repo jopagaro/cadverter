@@ -28,7 +28,9 @@ enum SSEParser {
         if let part = obj["part"] as? [String: Any],
            let json = try? JSONSerialization.data(withJSONObject: part),
            let r = try? JSONDecoder().decode(ConvertResponse.self, from: json) {
-            let recipe = (part["recipe"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
+            // As text: a Swift dictionary would lose the order its names and counters were written in.
+            let recipe = (part["recipe_json"] as? String).map { Data($0.utf8) }
+                ?? (part["recipe"] as? [String: Any]).flatMap { try? JSONSerialization.data(withJSONObject: $0) }
             return .part(r, recipe: recipe)
         }
         if let content = obj["content"] as? String { return .content(content) }
