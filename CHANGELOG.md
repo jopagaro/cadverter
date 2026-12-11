@@ -18,6 +18,8 @@
 - **Saving a key in the middle of a design lost the design.** The Mac app restarts the engine and builds the
   design again, but passed its named sizes on in another order, and they were only worked out in the order
   written. They now work in any order, and the app passes a design on exactly as written.
+- **The Mac app could start without a window** after a forced quit or a restart, if the name macOS had kept
+  its window under no longer matched (another chip, or a system update). It now always opens a fresh one.
 - **A key pasted with something around it was refused.** Quotes, `OPENAI_API_KEY=`, spaces and characters that
   can't be seen are left out, a key of the other company or a shortened one is told as such, and Settings no
   longer says "Saved" when it wasn't.

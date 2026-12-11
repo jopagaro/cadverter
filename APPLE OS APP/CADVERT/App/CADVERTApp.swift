@@ -7,6 +7,16 @@ struct CADVERTApp: App {
     #endif
     private let model = AppModel.shared
 
+    #if os(macOS)
+    init() {
+        // Always open a fresh window. macOS restores windows by a name SwiftUI makes up, which
+        // is different on Intel and can be after a system update; when the saved name matches
+        // nothing, the app starts with no window at all. There is nothing to restore anyway:
+        // CADVERT starts empty, and the window's size and place are kept separately.
+        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
+    }
+    #endif
+
     private var mainContent: some View {
         RootView()
             .environment(model)
