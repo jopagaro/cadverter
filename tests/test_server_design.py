@@ -2,6 +2,8 @@
 changed, and from then on the part answers to every tool, the 3D view and export."""
 import json
 import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -42,9 +44,9 @@ def test_design_session_starts_empty(client, design):
     assert body["format"] == server.DESIGN_FORMAT and body["is_mesh"] is False
     assert client.get("/config").json()["design"] is True
     # Only build_part until there is a part; lookups say why they can't run.
-    assert [t["function"]["name"] for t in server._session_tools(server._sessions[sid])] == ["build_part"]
+    assert [t["function"]["name"] for t in server._session_tools(server._sessions[sid])] == ["build_part", "build_assembly"]
     out = server._execute_tool(server._sessions[sid], "get_feature", {"feature_id": "hole_1"})
-    assert "build_part first" in out["error"]
+    assert "Nothing has been built yet" in out["error"]
     assert client.get(f"/export/{sid}/step").status_code == 422
 
 
@@ -69,12 +71,16 @@ def test_build_makes_the_session_part(client, design):
     assert step.status_code == 200
     assert b"PRODUCT('Mounting plate'" in step.content and b"'CADVERT'" in step.content
 
+    # The model is shown a picture of it, which the client isn't sent.
+    assert out["_images"][0].startswith(b"\x89PNG") and "_images" not in part
+
     # Rebuilding replaces the part, and the 3D view's cached mesh with it.
+    first_mesh = (server.UPLOAD_DIR / sid / "view.mesh").read_bytes()
     bigger = json.loads(json.dumps(PLATE))
     bigger["steps"][1]["diameter"] = 6.6
     again = server._execute_tool(session, "build_part", bigger)
     assert again["version"] == 2 and "d=6.600mm" in again["analysis"]
-    assert not (server.UPLOAD_DIR / sid / "view.mesh").exists()
+    assert (server.UPLOAD_DIR / sid / "view.mesh").read_bytes() != first_mesh
     assert server._design_prompt(session).count('"diameter": 6.6') == 1
 
 
@@ -116,7 +122,7 @@ def test_design_chat_uses_the_design_prompt(client, design, monkeypatch):
     r = client.post(f"/chat/{sid}", json={"messages": [{"role": "user", "content": "a plate"}]},
                     headers={"X-Provider": "anthropic", "X-Anthropic-Key": "sk-ant-x"})
     assert r.status_code == 200
-    assert "build_part" in seen["system"] and "No part has been built yet" in seen["system"]
+    assert "build_part" in seen["system"] and "Nothing has been built yet" in seen["system"]
 
 
 # ── The tool loop streams a part event (fake Anthropic SDK, no network) ──────────
@@ -168,8 +174,43 @@ async def test_stream_sends_part_event_and_adds_lookup_tools(design, monkeypatch
     payloads = [json.loads(c[6:]) for c in out if c.startswith("data: {")]
     parts = [p["part"] for p in payloads if "part" in p]
     assert len(parts) == 1 and parts[0]["version"] == 1 and parts[0]["filename"] == "Mounting plate.step"
-    assert [t["name"] for t in calls[0]["tools"]] == ["build_part"]
+    assert [t["name"] for t in calls[0]["tools"]] == ["build_part", "build_assembly"]
     assert "get_feature" in {t["name"] for t in calls[1]["tools"]}
     result = calls[1]["messages"][-1]["content"][0]
-    assert result["is_error"] is False and "_part" not in json.loads(result["content"])
+    words, picture = result["content"]
+    assert result["is_error"] is False and "_part" not in json.loads(words["text"])
+    assert picture["type"] == "image" and "_images" not in words["text"]
     assert out[-1] == "data: [DONE]\n\n"
+
+
+def test_looking_again_without_building():
+    session = {"id": "look-test", "design": True}
+    assert "nothing to look at" in server._execute_tool(session, "build_part", {"look": {"from": "+y"}})["error"]
+    server._execute_tool(session, "build_part", PLATE)
+    version = session["version"]
+    for look in ({"from": "+y"}, {"from": [1, 1, 0.5], "at": [10, 0, 5], "size": 12}, {"size": 20}):
+        out = server._execute_tool(session, "build_part", {"look": look, "cut": {"x": 10}})
+        assert len(out["_images"]) == 1 and out["look"] == look and session["version"] == version
+    for look, why in (({"from": "left"}, "the side the eye is on"), ({"at": [1, 2]}, "is a point"), ({"size": 0}, "how many"),
+                      ({}, "takes"), ({"at": "Lid"}, "no part named")):
+        assert why in server._execute_tool(session, "build_part", {"look": look})["error"]
+
+
+def test_openai_takes_every_tool():
+    sys.path.insert(0, str(Path(__file__).parents[1] / "windows" / "tests"))
+    from stub_model import refused_by_openai
+    tools = [server.BUILD_TOOL, server.ASSEMBLE_TOOL, server.DRAW_TOOL, server.SET_TOOL, *server._openai_tools(viewer=True)]
+    assert "string too long" in refused_by_openai(tools)
+    short, guides = server._for_openai(tools)
+    assert refused_by_openai(short) is None
+    assert [t["function"]["name"] for t in short] == [t["function"]["name"] for t in tools]
+    assert server._RECIPE_GUIDE in guides and "HOW TO USE build_part" in short[0]["function"]["description"]
+    assert tools[0]["function"]["description"] == server._RECIPE_GUIDE       # Claude gets them as they are
+
+
+def test_the_car_in_the_instructions_comes_out_well():
+    from cadvert.build import build_part
+    guide = server._RECIPE_GUIDE
+    steps, _ = json.JSONDecoder().raw_decode(guide[guide.index('[{"op": "freeform"'):])
+    car = build_part({"name": "Car", "steps": steps})
+    assert car.solids == 1 and not car.warnings and 60_000 < car.volume < 130_000

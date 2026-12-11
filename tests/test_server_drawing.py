@@ -45,7 +45,7 @@ def test_drawing_session_starts_empty(client, drawing):
     assert body["format"] == server.DRAWING_FORMAT and body["filename"] == "New drawing.dxf"
     assert client.get("/config").json()["drawing"] is True
     session = server._sessions[sid]
-    assert [t["function"]["name"] for t in server._session_tools(session)] == ["make_drawing"]
+    assert [t["function"]["name"] for t in server._session_tools(session)] == ["make_drawing", "make_drawing_set"]
     assert "part tools don't apply" in server._execute_tool(session, "get_feature", {})["error"]
     assert "part tools don't apply" in server._execute_tool(session, "build_part", {})["error"]
     assert client.get(f"/drawing/{sid}").status_code == 404
@@ -127,7 +127,7 @@ def obj(**fields):
     return type("Obj", (), fields)()
 
 
-def fake_openai(monkeypatch, refuses_pictures=False):
+def fake_openai(monkeypatch, refuses_pictures=False, cut_off=False, most_tokens=10**6):
     """An OpenAI client that draws the gasket and then answers. Returns the requests it got."""
     pytest.importorskip("openai")
     import openai as real
@@ -135,8 +135,9 @@ def fake_openai(monkeypatch, refuses_pictures=False):
     def chunk(content=None, tool_calls=None, finish=None):
         return obj(choices=[obj(delta=obj(content=content, tool_calls=tool_calls), finish_reason=finish)])
 
-    call = obj(index=0, id="call_1", function=obj(name="make_drawing", arguments=json.dumps(GASKET)))
-    rounds = [[chunk(tool_calls=[call], finish="tool_calls")], [chunk(content="Drew it.", finish="stop")]]
+    call = obj(index=0, id="call_1", function=obj(name="make_drawing", arguments=json.dumps(GASKET)[:40 if cut_off else None]))
+    rounds = [[chunk(tool_calls=[call], finish="length" if cut_off else "tool_calls")],
+              [chunk(content="Drew it.", finish="stop")]]
     calls = []
 
     class Completions:
@@ -144,6 +145,8 @@ def fake_openai(monkeypatch, refuses_pictures=False):
             calls.append({**kw, "messages": list(kw["messages"])})
             if refuses_pictures and "image_url" in json.dumps(kw["messages"]):
                 raise RuntimeError("Error code: 400 - Invalid content type. image_url is not supported by this model")
+            if kw["max_completion_tokens"] > most_tokens:
+                raise RuntimeError(f"Error code: 400 - max_completion_tokens is too large: this model supports at most {most_tokens}")
             items = rounds.pop(0)
 
             async def stream():
@@ -168,8 +171,12 @@ async def test_openai_stream_sends_the_drawing(drawing, monkeypatch):
         server._sessions[sid], True, viewer=True))
     parts = [p["part"] for p in sent if "part" in p]
     assert len(parts) == 1 and parts[0]["drawing"] is True and parts[0]["version"] == 1
-    assert [t["function"]["name"] for t in calls[0]["tools"]] == ["make_drawing"]
-    assert calls[0]["max_completion_tokens"] == 16000
+    assert [t["function"]["name"] for t in calls[0]["tools"]] == ["make_drawing", "make_drawing_set"]
+    # OpenAI refuses a description over 1,024 characters, so the instructions are in the system message.
+    assert all(len(t["function"]["description"]) <= 1024 for c in calls for t in c["tools"])
+    assert calls[0]["messages"][0]["content"].startswith("SYS\n") and all(
+        guide in calls[0]["messages"][0]["content"] for guide in (server._DRAWING_GUIDE, server._SET_GUIDE))
+    assert calls[0]["max_completion_tokens"] == 64000
 
     # The model is shown its drawing, after the tool's answer in words; the client isn't.
     answer, picture = calls[1]["messages"][-2:]
@@ -190,19 +197,47 @@ async def test_a_model_that_cannot_see_pictures_still_answers(drawing, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_claude_is_shown_the_drawing(drawing, monkeypatch):
+async def test_a_recipe_too_long_for_one_answer_is_asked_for_in_pieces(drawing, monkeypatch):
+    sid, _ = drawing
+    calls = fake_openai(monkeypatch, cut_off=True)
+    sent = await payloads(server._stream_openai(
+        "k", "gpt-5.5", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
+    assert {"content": "Drew it."} in sent and not any("part" in p or "error" in p for p in sent)
+    call, answer = calls[1]["messages"][-2:]
+    assert call["tool_calls"][0]["function"]["arguments"] == "{}"       # half a recipe isn't valid JSON
+    assert "cut off" in json.loads(answer["content"])["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_cannot_write_as_much_is_asked_for_less(drawing, monkeypatch):
+    sid, _ = drawing
+    calls = fake_openai(monkeypatch, most_tokens=16384)
+    sent = await payloads(server._stream_openai(
+        "k", "gpt-4o", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
+    assert any("part" in p for p in sent) and not any("error" in p for p in sent)
+    assert [c["max_completion_tokens"] for c in calls] == [64000, 16000, 16000]
+
+
+def fake_claude(monkeypatch, first_stop="tool_use", most_tokens=10**6):
+    """A Claude client that draws the gasket and then answers. Returns the requests it got."""
     pytest.importorskip("anthropic")
     import anthropic as real
 
-    sid, _ = drawing
-    use = obj(type="tool_use", id="tu_1", name="make_drawing", input=GASKET)
-    rounds = [obj(stop_reason="tool_use", content=[use]),
+    use = obj(type="tool_use", id="tu_1", name="make_drawing", input=GASKET if first_stop == "tool_use" else {})
+    rounds = [obj(stop_reason=first_stop, content=[use]),
               obj(stop_reason="end_turn", content=[obj(type="text", text="Drew it.")])]
     calls = []
 
+    class Refused(real.BadRequestError):
+        def __init__(self, text): Exception.__init__(self, text)
+
     class Stream:
         def __init__(self, final): self.final = final
-        async def __aenter__(self): return self
+        async def __aenter__(self):
+            if calls[-1]["max_tokens"] > most_tokens:
+                rounds.insert(0, self.final)
+                raise Refused(f"max_tokens: {calls[-1]['max_tokens']} > {most_tokens}, which is the maximum")
+            return self
         async def __aexit__(self, *exc): return False
         def __aiter__(self):
             async def none():
@@ -217,12 +252,31 @@ async def test_claude_is_shown_the_drawing(drawing, monkeypatch):
             return Stream(rounds.pop(0))
 
     monkeypatch.setattr(real, "AsyncAnthropic", lambda api_key=None: obj(messages=Messages()))
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_claude_is_shown_the_drawing(drawing, monkeypatch):
+    sid, _ = drawing
+    calls = fake_claude(monkeypatch)
     sent = await payloads(server._stream_anthropic(
         "k", "claude-opus-5", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
     assert any("part" in p for p in sent) and not any("error" in p for p in sent)
     words, picture = calls[1]["messages"][-1]["content"][0]["content"]
-    assert json.loads(words["text"])["drawn"] is True and "_image" not in words["text"]
+    assert json.loads(words["text"])["drawn"] is True and "_images" not in words["text"]
     assert picture["source"]["media_type"] == "image/png" and picture["source"]["data"].startswith("iVBOR")
+
+
+@pytest.mark.asyncio
+async def test_claude_recovers_from_a_cut_off_recipe_and_a_smaller_budget(drawing, monkeypatch):
+    sid, _ = drawing
+    calls = fake_claude(monkeypatch, first_stop="max_tokens", most_tokens=32000)
+    sent = await payloads(server._stream_anthropic(
+        "k", "claude-opus-4-1", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
+    assert not any("part" in p or "error" in p for p in sent)
+    assert [c["max_tokens"] for c in calls] == [64000, 16000, 16000]
+    answer = calls[2]["messages"][-1]["content"][0]
+    assert answer["is_error"] is True and "cut off" in json.dumps(answer["content"])
 
 
 def test_a_sheet_is_sent_as_the_paper_to_show(client, drawing):
@@ -241,7 +295,7 @@ def test_the_instructions_name_every_step_there_is():
     from cadvert.draw import _FIELDS, build_drawing
 
     ops = server.DRAW_TOOL["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["op"]["enum"]
-    assert set(ops) == set(_FIELDS)
+    assert set(ops) == set(_FIELDS) - {"lines", "cover"}          # made by planset, not by the model
     for op in ops:
         assert op in server._DRAWING_GUIDE
     assert build_drawing(GASKET).sheet is None          # a sheet is asked for, never added

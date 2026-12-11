@@ -3,7 +3,8 @@ a bill. It speaks both streaming APIs on one local port: point OPENAI_BASE_URL a
 ANTHROPIC_BASE_URL at ``/``.
 
 It follows a script rather than thinking: offered build_part it builds a plate with four
-holes (a thicker one if asked), offered make_drawing it draws a gasket, and once it has the
+holes (a thicker one if asked), or an assembly if the question has that word in it; offered
+make_drawing it draws a gasket, or the plans of a cabin if asked for plans; and once it has the
 tool's result, or on any other question, it answers in text.
 
     python windows/tests/stub_model.py 8900      # to try the app by hand
@@ -38,6 +39,36 @@ GASKET = {"name": "Gasket", "units": "mm", "steps": [
     {"op": "sheet", "size": "A4", "title": "Gasket", "material": "EPDM 2 mm"},
 ]}
 
+BOX = {"name": "Project box", "parts": {
+    "base": {"color": "#8aa0b4", "steps": [
+        {"op": "box", "size": [80, 50, 20]},
+        {"op": "shell", "thickness": 3, "open": ["+z"]},
+        {"op": "cylinder", "diameter": 10, "height": 18, "base": [-32, 0, 1]},
+        {"op": "cylinder", "diameter": 10, "height": 18, "base": [32, 0, 1]},
+        {"op": "hole", "id": "bolts", "diameter": 3.3, "depth": 12, "at": [[-32, 0, 19], [32, 0, 19]]}]},
+    "lid": {"color": "#d08030", "steps": [
+        {"op": "box", "size": [80, 50, 3]},
+        {"op": "hole", "id": "bolts", "diameter": 4.5, "at": [[-32, 0, 3], [32, 0, 3]]}]},
+    "screw": {"standard": "socket_head_screw", "size": "M4", "length": 10},
+}, "place": [
+    {"part": "base"},
+    {"part": "lid", "at": [0, 0, 20]},
+    {"part": "screw", "to": "lid.bolts"},
+]}
+
+CABIN = {"name": "Lakeside cabin", "units": "mm", "size": "A3",
+         "project": {"project": "Lakeside cabin", "revision": "A"},
+         "building": {
+             "levels": [{"name": "Ground", "height": 2400,
+                         "walls": [{"type": "exterior", "points": [[0, 0], [8000, 0], [8000, 6000], [0, 6000]]},
+                                   {"type": "interior", "points": [[5000, 0], [5000, 6000]]}],
+                         "openings": [{"type": "door", "at": [2500, 0]}, {"type": "window", "at": [0, 3000]},
+                                      {"type": "window", "at": [8000, 3000]}, {"type": "door", "at": [5000, 1500]}],
+                         "rooms": [{"name": "Living", "at": [2500, 3000]}, {"name": "Bedroom", "at": [6500, 3000]}]}],
+             "roof": {"type": "gable", "pitch": 35}},
+         "sheets": [{"view": "floor_plan", "level": "Ground"}, {"view": "elevation", "side": "south"},
+                    {"view": "section", "axis": "x", "at": 2500}]}
+
 ANSWER = ("### Done\n\nA **mounting plate** with four clearance holes.\n\n"
           "| Feature | Size |\n|---|---|\n| Plate | 80 × 50 mm |\n| Holes | 4 × ∅5.5 mm |\n\n"
           "- Corners rounded to 6 mm\n- `hole_1` is the first hole\n")
@@ -46,8 +77,12 @@ ANSWER = ("### Done\n\nA **mounting plate** with four clearance holes.\n\n"
 def decide(offered: set[str], question: str, has_result: bool) -> tuple[str, dict] | str:
     if has_result:
         return ANSWER
+    if "make_drawing_set" in offered and "plans" in question.lower():
+        return "make_drawing_set", CABIN
     if "make_drawing" in offered:
         return "make_drawing", GASKET
+    if "build_assembly" in offered and "assembly" in question.lower():
+        return "build_assembly", BOX
     if "build_part" in offered:
         return "build_part", plate(10 if "thick" in question.lower() else 6)
     if "show_in_viewer" in offered and "which" in question.lower():
@@ -61,6 +96,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         anthropic = self.path.split("?")[0].endswith("/messages")
+        if wrong := not anthropic and refused_by_openai(body.get("tools") or []):
+            data = json.dumps({"error": {"message": wrong, "type": "invalid_request_error", "code": None}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -132,6 +175,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+def refused_by_openai(tools: list[dict]) -> str | None:
+    """What OpenAI's chat completions answer to tools they don't take."""
+    def arrays(schema, at=()):
+        if isinstance(schema, dict):
+            if schema.get("type") == "array" and "items" not in schema:
+                yield at
+            for key, value in schema.items():
+                yield from arrays(value, at + (key,))
+
+    for i, tool in enumerate(tools):
+        f = tool["function"]
+        if len(f["description"]) > 1024:
+            return (f"Invalid 'tools[{i}].function.description': string too long. Expected a string with maximum length "
+                    f"1024, but got a string with length {len(f['description'])} instead.")
+        for at in arrays(f["parameters"]):
+            return f"Invalid schema for function '{f['name']}': In context={at}, array schema missing items."
+    return None
 
 
 def pieces(text: str, size: int = 24):
