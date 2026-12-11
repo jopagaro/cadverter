@@ -3,7 +3,7 @@ face the others are measured from, where it is welded, where it is broken off, a
 views are laid out.
 
 They are drawn to their standards (ISO 21920 and 1302 for surfaces, ISO 1101 and 5459 for
-geometric tolerances and datums, ISO 2553 B and AWS A2.4 for welds, ISO 5456-2 for the projection),
+geometric tolerances and datums, ISO 2553 A and AWS A2.4 for welds, ISO 5456-2 for the projection),
 at the size of the drawing's text. A recipe gives the point each is about; like a leader's text
 they find their own place near it.
 """
@@ -13,11 +13,13 @@ from __future__ import annotations
 import math
 import re
 
-from .build import RecipeError
-from .drafting import CROSSED, _grown, _inside, _overlap
+from .build import RecipeError, _count, _label
+from .drafting import CROSSED, SIDES, Spot, _crosses, _grown, _inside, _Obstacles, _overlap
 
-SYMBOL_OPS = ("surface_finish", "datum", "geometric_tolerance", "weld")
-_SHAPES = ("rect", "polyline", "circle", "slot", "polygon", "ellipse", "bolt_circle")
+SYMBOL_OPS = ("surface_finish", "datum", "geometric_tolerance", "weld", "centre_hole")
+KEPT = ("required", "allowed", "none")
+_SHAPES = ("rect", "polyline", "circle", "slot", "polygon", "ellipse", "bolt_circle", "line", "arc", "break_line", "detail")
+_TOWARD = {"right": (1, 1e-4), "left": (-1, 1e-4), "top": (1e-4, 1), "bottom": (1e-4, -1)}          # a hair off square, past the ends of lines
 MACHINING = ("required", "any", "none")
 WELDS = ("fillet", "v", "bevel", "square", "plug")
 
@@ -48,10 +50,25 @@ class Symbols:
 
     # ── reading them ──────────────────────────────────────────────────────────
 
-    def _op_surface_finish(self, s: dict) -> list:
-        from .draw import _xy
+    @staticmethod
+    def _aimed(s: dict, sides: bool = True) -> dict:
+        """A mark's step, once what it is about is clear: a point, or a dimension by its "id"."""
+        from .draw import _text, _xy
 
-        _xy(s, "at")
+        if isinstance(s.get("at"), str):
+            s = {**{k: v for k, v in s.items() if k != "at"}, "dimension": s["at"]}
+        if "dimension" not in s:
+            _xy(s, "at")
+        elif "at" in s:
+            raise RecipeError("give \"at\", a point, or \"dimension\", the \"id\" of one, not both")
+        else:
+            _text(s, "dimension")
+        if sides and "side" in s and str(s["side"]).lower() not in SIDES:
+            raise RecipeError("\"side\" must be \"left\", \"right\", \"top\" or \"bottom\"")
+        return s
+
+    def _op_surface_finish(self, s: dict) -> list:
+        s = self._aimed(s)
         _finish_words(s.get("value"))
         if s.get("machining", "required") not in MACHINING:
             raise RecipeError(f"\"machining\" must be one of {', '.join(MACHINING)}: whether the surface has to be cut")
@@ -59,18 +76,18 @@ class Symbols:
         return []
 
     def _op_datum(self, s: dict) -> list:
-        from .draw import _text, _xy
+        from .draw import _text
 
-        _xy(s, "at")
+        s = self._aimed(s)
         if not re.fullmatch(r"[A-Z]{1,2}", _text(s, "label")):
             raise RecipeError("a datum's \"label\" is one capital letter, such as \"A\"")
         self.late.append((self.step, "datum", s))
         return []
 
     def _op_geometric_tolerance(self, s: dict) -> list:
-        from .draw import _bool, _text, _xy
+        from .draw import _bool, _text
 
-        _xy(s, "at")
+        s = self._aimed(s)
         if s.get("property") not in PROPERTIES:
             raise RecipeError(f"\"property\" must be one of {', '.join(PROPERTIES)}")
         value = s.get("value")
@@ -91,8 +108,7 @@ class Symbols:
         _xy(s, "at")
         if s.get("type", "fillet") not in WELDS:
             raise RecipeError(f"a weld's \"type\" must be one of {', '.join(WELDS)}")
-        if s.get("side", "arrow") not in ("arrow", "other", "both"):
-            raise RecipeError("a weld's \"side\" is \"arrow\" (where the arrow points), \"other\" or \"both\"")
+        _weld_sides(s)
         for key in ("size", "length", "pitch"):
             if key in s and not isinstance(s[key], str):
                 _positive_number(s, key)
@@ -104,6 +120,36 @@ class Symbols:
             _text(s, "tail")
         self.late.append((self.step, "weld", s))
         return []
+
+    def _op_centre_hole(self, s: dict) -> list:
+        from .draw import _text, _xy
+
+        size = " ".join(_text(s, "size").split())
+        if not re.fullmatch(r"[ABR]\s?\d+(\.\d+)?(\s?/\s?\d+(\.\d+)?)?", size):
+            raise RecipeError("\"size\" is the form, the pilot hole and the countersink to ISO 6411: \"A2.5/5.3\"")
+        if s.get("keep", "required") not in KEPT:
+            raise RecipeError(f"\"keep\" must be one of {', '.join(KEPT)}: whether the centre hole stays on the finished part")
+        _xy(s, "at")
+        n = _count(s, "count") if "count" in s else 1
+        self.late.append((self.step, "centre_hole", {**s, "size": (f"{n}x " if n > 1 else "") + f"ISO 6411-{size}"}))
+        return []
+
+    def _late_centre_hole(self, s: dict, th: float) -> list:
+        """The arrowhead on the end of a shaft that says it has, or must not keep, the hole it was turned on."""
+        x, y = map(float, s["at"])
+        keep, view = s.get("keep", "required"), self._view_of([(x, y)], self.view_boxes)
+        side = min(("right", view[2] - x), ("left", x - view[0]), ("top", view[3] - y), ("bottom", y - view[1]), key=lambda v: abs(v[1]))[0]
+        self.callouts.append((self._step_of(s), (x, y), 0.0, s["size"], False, side))
+        if keep == "allowed":                    # no sign then, only the size
+            return []
+        Q = _placed((x, y), {"right": 0, "top": 90, "left": 180, "bottom": -90}[side], th)
+        line = {"layer": self._layer("DIMENSIONS"), "lineweight": 25}
+        made = [self.msp.add_lwpolyline([Q(1.2, .7), Q(0, 0), Q(1.2, -.7)], dxfattribs=line)]
+        if keep == "none":
+            made.append(self.msp.add_line(Q(0, .9), Q(0, -.9), dxfattribs=line))
+        self._look_round()
+        self.obstacles.add(made, CROSSED)
+        return made
 
     def _op_break_line(self, s: dict) -> list:
         """Where something goes on but the drawing doesn't: a thin line, with a zigzag once it is
@@ -139,47 +185,153 @@ class Symbols:
         return [self.msp.add_lwpolyline(points, dxfattribs=self._break_look(s))]
 
     def place_symbols(self, th: float) -> None:
-        """Draw the marks that point at a surface, each where there is room."""
-        for i, op, s in self.late:
-            if op in SYMBOL_OPS:
-                self.made[i] = self.made.get(i, []) + self._guarded(i, s, lambda op=op, s=s: getattr(self, f"_late_{op}")(s, th))
+        """Draw the marks that point at a surface, each where there is room. A datum can hang under
+        the frame of a tolerance, so the frames go first."""
+        for i, op, s in sorted((job for job in self.late if job[1] in SYMBOL_OPS), key=lambda job: job[1] != "geometric_tolerance"):
+            self.label = _label(int(i), self.ops[i])
+            self.made[i] = self.made.get(i, []) + self._guarded(i, s, lambda op=op, s=s: getattr(self, f"_late_{op}")(s, th))
 
-    def _pointing(self, at, size: tuple[float, float], th: float, tip: bool = True, inside: float = 1.5) -> tuple[list, object]:
-        """A leader to something of a size that finds its own place."""
+    def _pointing(self, at, size: tuple[float, float], th: float, side: str | None = None, inside: float = 1.5, rise: float = 0.0) -> tuple[list, Spot]:
+        """A leader to something of a size that finds its own place, outside the part; to one that
+        stands ``rise`` high on the end of it."""
+        spot = self.find_room(at, 0.0, "", th, size=size, inside=inside, side=side, solid=4.0, rise=rise)
+        long = max(math.dist(spot.tip, spot.elbow), 1e-12)
+        if inside > 1 and self._in_material(tuple(a + (b - a) * min(.4 * th / long, 1.0) for a, b in zip(spot.tip, spot.elbow))):
+            self.warnings.append(f"{self.label}: its leader runs across the part, as there is no room outside it there: point at another place on "
+                                 "the same surface, or leave something else out.")
+        return self._led(spot, at, th, rise)
+
+    def _led(self, spot: Spot, at, th: float, rise: float = 0.0) -> tuple[list, Spot]:
         from .draw import _union
 
-        spot = self.find_room(at, 0.0, "", th, size=size, inside=inside)
         line = {"layer": self._layer("DIMENSIONS")}
-        made = self._arrow_line(spot.tip, spot.elbow, th * 0.95, line) if tip else [self.msp.add_line(spot.tip, spot.elbow, dxfattribs=line)]
+        made = self._arrow_line(spot.tip, spot.elbow, th * 0.95, line)
         near = spot.box[0] if spot.right else spot.box[2]
         made.append(self.msp.add_line(spot.elbow, (near, spot.elbow[1]), dxfattribs=line))
         self.obstacles.add([e for e in made if e.dxftype() == "LINE"], CROSSED)
-        self.beside.append((at, _union([spot.box, (*spot.elbow, *spot.elbow)])))
+        self.beside.append((at, _union([(*spot.box[:3], spot.box[3] + rise), (*spot.elbow, *spot.elbow)])))
         return made, spot
 
-    def _late_surface_finish(self, s: dict, th: float) -> list:
-        words = _finish_words(s.get("value"))
-        wide, tall = self._finish_size(words, th)
-        at = tuple(map(float, s["at"]))
+    # ── on a dimension ────────────────────────────────────────────────────────
+
+    def _held_by(self, s: dict) -> tuple[int, dict, object]:
+        """The dimension a mark stands on: its step, its fields and itself as drawn."""
+        name = s["dimension"]
+        i, step = next(((i, step) for i, step in self.dimensions if self.ops[i].get("id") == name), (None, None))
+        if i is None:
+            known = sorted({str(self.ops[n]["id"]) for n, _ in self.dimensions if self.ops[n].get("id")})
+            raise RecipeError(f"no dimension has the \"id\" {name!r}" + (f"; there is {', '.join(known[:8])}" if known else
+                                                                           ": give the dimension an \"id\" and name that"))
+        drawn = [e for e in self.made.get(i, []) if e.dxftype() == "DIMENSION"]
+        if len(drawn) != 1 or step.get("type") == "angular":
+            raise RecipeError(f"{name!r} must be one size, of a length or a diameter, not a chain or an angle")
+        return i, step, drawn[0]
+
+    @staticmethod
+    def _round(s: dict) -> bool:
+        return s.get("type") in ("radius", "diameter")
+
+    def hanging(self, i: int, th: float) -> tuple[float, float]:
+        """The room that what hangs under a diameter's number takes there: across, and down from it."""
+        name, wide, deep = self.ops[i].get("id"), 0.0, 0.0
+        for _, op, s in self.late if name else ():
+            if op == "geometric_tolerance" and s.get("dimension") == name:
+                wide, deep = max(wide, sum(self._frame_widths(s, th))), deep + 2.3 * th
+            elif op == "datum" and s.get("dimension") == name:
+                wide, deep = max(wide, 2 * th), deep + 4.8 * th
+        return wide, deep
+
+    def _under(self, i: int, dimension, th: float) -> tuple[float, float, float, float]:
+        """The box under which the next thing goes that hangs from a round dimension: its number, or
+        the last thing hung there."""
+        return self.hung.get(i) or self._number_box(dimension)
+
+    def _number_box(self, dimension) -> tuple[float, float, float, float]:
+        from .draw import _dimension_texts, _text_box, _union
+
+        return _union([_text_box(t) for t in _dimension_texts(self.doc, dimension)])
+
+    def _ends(self, dimension) -> list[tuple]:
+        """The two ends of a dimension line, each with the point it measures from and the way on
+        out, past the end."""
+        d = dimension.dxf
+        a = math.radians(d.get("angle", 0.0))
+        u, base = (math.cos(a), math.sin(a)), d.defpoint
+        ends = []
+        for p in (d.defpoint2, d.defpoint3):
+            along = (p.x - base.x) * u[0] + (p.y - base.y) * u[1]
+            ends.append(((base.x + u[0] * along, base.y + u[1] * along), (p.x, p.y), along))
+        ends.sort(key=lambda end: end[2])
+        return [(ends[0][0], ends[0][1], (-u[0], -u[1])), (ends[1][0], ends[1][1], u)]
+
+    def _ends_toward(self, dimension, side: str | None) -> list[tuple]:
+        """Those ends, only the one on a ``side`` if the recipe names one."""
+        ends = self._ends(dimension)
+        if side is None:
+            return ends
+        x, y = _TOWARD[side]
+        facing = [end for end in ends if end[2][0] * x + end[2][1] * y > .5]
+        return facing or ends
+
+    def _line_on(self, dimension, size: tuple[float, float], th: float, side: str | None) -> Spot:
+        """Where something of a size goes whose leader runs on in line with a dimension line: that
+        says it is about the axis or the middle plane, and not about the surface."""
         self._look_round()
-        lines = self.obstacles.through(at, th * .3)
-        # It stands on a level edge, or against the left of an upright one, if that side is open air.
-        for turned, level in ((0, lambda a: abs((a + 90) % 180 - 90) < 3), (90, lambda a: abs(a % 180 - 90) < 3)):
-            off = (at[0], at[1] + th * .2) if not turned else (at[0] - th * .2, at[1])
-            if not any(level(a) for a in lines) or self._in_material(off):
-                continue
-            x0, x1 = -0.81 * th, wide - 0.81 * th
-            box = (at[0] + x0, at[1] + th * .1, at[0] + x1, at[1] + tall) if not turned else (at[0] - tall, at[1] + x0, at[0] - th * .1, at[1] + x1)
-            if self.obstacles.in_box(box) == 0 and not any(_overlap(_grown(box, th * .3), b) for b in self.taken):
-                made = self._finish_mark(words, at, turned, th, s.get("machining", "required"))
-                self.taken.append(box)
-                self.obstacles.add(made[:1], CROSSED)
-                self.beside.append((at, box))
-                return made
-        made, spot = self._pointing(at, (wide + .3 * th, tall * 2), th)
+        w, h = size
+        best = None
+        for end, _, (ux, uy) in self._ends_toward(dimension, side):
+            for reach in (2.5, 4, 6, 9, 13):
+                elbow = (end[0] + ux * reach * th, end[1] + uy * reach * th)
+                for right in ((ux > 0,) if abs(uy) < .3 else (True, False)):
+                    x0 = elbow[0] + th if right else elbow[0] - th - w
+                    box = (x0, elbow[1] - h / 2, x0 + w, elbow[1] + h / 2)
+                    grown = _grown(box, th * .45)
+                    cost = (.25 * reach + 12 * sum(1 for b in self.taken if _overlap(grown, b)) + 5 * min(self.obstacles.weight_in(grown), 4)
+                            + 8 * sum(1 for b in self.taken if _crosses(end, elbow, b)) + 1.2 * self.obstacles.crossing((end[0] + ux * th * .5, end[1] + uy * th * .5), elbow)
+                            + 4 * self._in_material(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)))
+                    if best is None or cost < best.cost - 1e-9:
+                        best = Spot(end, elbow, elbow, box, right, cost)
+        self.taken.append(best.box)
+        return best
+
+    def _late_surface_finish(self, s: dict, th: float) -> list:
+        words, machining = _finish_words(s.get("value")), s.get("machining", "required")
+        wide, tall = self._finish_size(words, th)
+        side = SIDES.get(str(s.get("side", "")).lower())
+        self._look_round()
+        if "dimension" in s:
+            _, op, dimension = self._held_by(s)
+            if self._round(op):                  # at the end of its number, as if that were the surface
+                box = self._number_box(dimension)
+                right = (box[0] + box[2]) / 2 > op["center"][0]
+                at = (box[2] + 1.1 * th if right else box[0] - wide + .5 * th, box[1])
+                self.taken.append((at[0] - .81 * th, at[1], at[0] - .81 * th + wide, at[1] + tall))
+                self.beside.append((op["center"], self.taken[-1]))
+                return self._finish_mark(words, at, 0, th, machining)
+            stands = []                          # on one of its extension lines
+            for end, start, _ in self._ends(dimension):
+                stands += [(start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t) for t in (.5, .65, .35)]
+        else:
+            stands = [tuple(map(float, s["at"]))]
+        for at in stands:
+            lines = self.obstacles.through(at, th * .3)
+            # It stands on a level edge, or against the left of an upright one, if that side is open air.
+            for turned, way, level in ((0, "top", lambda a: abs((a + 90) % 180 - 90) < 3), (90, "left", lambda a: abs(a % 180 - 90) < 3)):
+                off = (at[0], at[1] + th * .2) if not turned else (at[0] - th * .2, at[1])
+                if side not in (None, way) or not any(level(a) for a in lines) or self._in_material(off):
+                    continue
+                x0, x1 = -0.81 * th, wide - 0.81 * th
+                box = (at[0] + x0, at[1] + th * .1, at[0] + x1, at[1] + tall) if not turned else (at[0] - tall, at[1] + x0, at[0] - th * .1, at[1] + x1)
+                if self.obstacles.in_box(box) == 0 and not any(_overlap(_grown(box, th * .3), b) for b in self.taken):
+                    made = self._finish_mark(words, at, turned, th, machining)
+                    self.taken.append(box)
+                    self.obstacles.add(made[:1], CROSSED)
+                    self.beside.append((at, box))
+                    return made
+        made, spot = self._pointing(stands[0], (wide + .3 * th, .4 * th), th, side, rise=tall)
         x = spot.box[0] + 1.1 * th
         made.append(self.msp.add_line((spot.box[0], spot.elbow[1]), (spot.box[2], spot.elbow[1]), dxfattribs={"layer": self._layer("DIMENSIONS")}))
-        return made + self._finish_mark(words, (x, spot.elbow[1]), 0, th, s.get("machining", "required"))
+        return made + self._finish_mark(words, (x, spot.elbow[1]), 0, th, machining)
 
     def _finish_size(self, words: str, th: float) -> tuple[float, float]:
         return (0.81 + 1.73 + .5) * th + (self._text_width(words, th * .9) if words else 0.0), 3.0 * th
@@ -201,41 +353,82 @@ class Symbols:
         return made
 
     def _late_datum(self, s: dict, th: float) -> list:
-        at = tuple(map(float, s["at"]))
         self._look_round()
-        lines = self.obstacles.through(at, th * .3)
-        ways = [a + d for a in lines for d in (90, -90)] or [90, -90, 0, 180]
+        side, under = SIDES.get(str(s.get("side", "")).lower()), None
+        if "dimension" in s:
+            i, op, dimension = self._held_by(s)
+            if self._round(op):                  # it hangs under the number, or the frame under that
+                under = self._under(i, dimension, th)
+                belongs, places = op["center"], [((under[0] + 1.2 * th, under[1] - th * .15), [-90])]
+            else:                                # in line with the dimension line: the axis, not the surface
+                points = self._measured(op)
+                belongs = tuple(sum(p[k] for p in points) / len(points) for k in (0, 1))
+                places = [(end, [math.degrees(math.atan2(u[1], u[0]))]) for end, _, u in self._ends_toward(dimension, side)]
+        else:
+            belongs = at = tuple(map(float, s["at"]))
+            ways = [a + d for a in self.obstacles.through(at, th * .3) for d in (90, -90)] or [90, -90, 0, 180]
+            if side:
+                x, y = _TOWARD[side]
+                ways = [w for w in ways if math.cos(math.radians(w)) * x + math.sin(math.radians(w)) * y > .5] or [math.degrees(math.atan2(y, x))]
+            places = [(at, ways)]
         half, best = th, None
-        for stem in (1.8, 3.2, 5.0, 8.0, 12.0):
-            for way in ways:
-                u = (math.cos(math.radians(way)), math.sin(math.radians(way)))
-                end = (at[0] + u[0] * (stem + .9) * th, at[1] + u[1] * (stem + .9) * th)
-                reach = half * max(abs(u[0]), abs(u[1]))
-                c = (end[0] + u[0] * reach, end[1] + u[1] * reach)
-                box = (c[0] - half, c[1] - half, c[0] + half, c[1] + half)
-                start = (at[0] + u[0] * th * .3, at[1] + u[1] * th * .3)
-                cost = stem * .3 + 12 * sum(1 for b in self.taken if _overlap(_grown(box, th * .3), b)) + 5 * min(self.obstacles.in_box(_grown(box, th * .2)), 4) + (
-                    1.2 * self.obstacles.crossing(start, end)) + 4 * self._in_material(start)
-                if best is None or cost < best[0] - 1e-9:
-                    best = (cost, u, end, c, box)
-        _, u, end, c, box = best
+        for stem in (1.8, 3.2, 5.0, 8.0, 12.0) if under is None else (.9,):
+            for at, ways in places:
+                for way in ways:
+                    u = (math.cos(math.radians(way)), math.sin(math.radians(way)))
+                    end = (at[0] + u[0] * (stem + .9) * th, at[1] + u[1] * (stem + .9) * th)
+                    reach = half * max(abs(u[0]), abs(u[1]))
+                    c = (end[0] + u[0] * reach, end[1] + u[1] * reach)
+                    box = (c[0] - half, c[1] - half, c[0] + half, c[1] + half)
+                    start = (at[0] + u[0] * th * .3, at[1] + u[1] * th * .3)
+                    cost = stem * .3 + 12 * sum(1 for b in self.taken if _overlap(_grown(box, th * .3), b)) + 5 * min(self.obstacles.in_box(_grown(box, th * .2)), 4) + (
+                        1.2 * self.obstacles.crossing(start, end)) + 4 * self._in_material(start) + 4 * self._in_material(c) + (
+                        8 * sum(1 for b in self.taken if _crosses(start, end, b)) if under is None else 0)
+                    if best is None or cost < best[0] - 1e-9:
+                        best = (cost, at, u, end, c, box)
+        _, at, u, end, c, box = best
+        self.frames.append((self._step_of(s), box))
         line, n = {"layer": self._layer("DIMENSIONS"), "lineweight": 25}, (-u[1], u[0])
         base = [(at[0] + n[0] * th * .55 * side, at[1] + n[1] * th * .55 * side) for side in (1, -1)]
         tip = (at[0] + u[0] * th * .9, at[1] + u[1] * th * .9)
         made = [self.msp.add_solid([*base, tip], dxfattribs=line), self.msp.add_line(tip, end, dxfattribs=line),
                 self._box(box, line), self._fitted(s["label"], c, th * 1.5, th, {"layer": self._layer("TEXT")})]
+        if under is not None and i not in self.hung:
+            made.append(self.msp.add_line((under[0], at[1]), (max(under[2], at[0] + th), at[1]), dxfattribs=line))
         self.taken.append(box)
         self.obstacles.add(made[1:3], CROSSED)
-        self.beside.append((at, box))
+        self.beside.append((belongs, box))
         return made
+
+    @staticmethod
+    def _frame_words(s: dict) -> str:
+        return ("Ø" if s.get("diameter") else "") + f"{s['value']:g}"
+
+    def _frame_widths(self, s: dict, th: float) -> list[float]:
+        return [2.1 * th, self._text_width(self._frame_words(s), th) + th * (.9 if not s.get("modifier") else 2.4),
+                *(max(2 * th, self._text_width(d, th) + th * .9) for d in s.get("datums", []))]
 
     def _late_geometric_tolerance(self, s: dict, th: float) -> list:
         """A frame of boxes: what is to be true, how true, and to which faces."""
-        words = ("Ø" if s.get("diameter") else "") + f"{s['value']:g}"
-        side = 2 * th
-        widths = [side * 1.05, self._text_width(words, th) + th * (.9 if not s.get("modifier") else 2.4)]
-        widths += [max(side, self._text_width(d, th) + th * .9) for d in s.get("datums", [])]
-        made, spot = self._pointing(tuple(map(float, s["at"])), (sum(widths), side), th)
+        words, widths, side = self._frame_words(s), self._frame_widths(s, th), 2 * th
+        size, place = (sum(widths), side), SIDES.get(str(s.get("side", "")).lower())
+        if "dimension" in s:
+            i, op, dimension = self._held_by(s)
+            if self._round(op):                  # right under its number
+                above = self._under(i, dimension, th)
+                right = (above[0] + above[2]) / 2 > op["center"][0]
+                x, y = above[0] if right else above[2] - size[0], above[1] - th * .3 - side
+                spot, made = Spot((x, y), (x, y), (x, y), (x, y, x + size[0], y + side), True), []
+                self.hung[i] = spot.box
+                self.taken.append(spot.box)
+                self.beside.append((op["center"], spot.box))
+            else:
+                points = self._measured(op)
+                middle = tuple(sum(p[k] for p in points) / len(points) for k in (0, 1))
+                made, spot = self._led(self._line_on(dimension, size, th, place), middle, th)
+        else:
+            made, spot = self._pointing(tuple(map(float, s["at"])), size, th, place)
+        self.frames.append((self._step_of(s), spot.box))
         x, y = spot.box[0], spot.box[1]
         line, text = {"layer": self._layer("DIMENSIONS"), "lineweight": 25}, {"layer": self._layer("TEXT")}
         middle = y + side / 2
@@ -254,14 +447,17 @@ class Symbols:
         return made
 
     def _late_weld(self, s: dict, th: float) -> list:
-        """A weld's reference line: what is below it is for the side the arrow points to."""
+        """A weld's reference line. To ISO 2553 A, for a drawing in metric units, what stands on it is
+        for the side the arrow points to, and what is on the dashed line beside it for the other; in
+        inches, to AWS A2.4, what is below it is for the arrow's side and what is above for the other."""
         def words(*keys) -> str:
             return "-".join(f"{s[k]:g}" if isinstance(s[k], (int, float)) else str(s[k]) for k in keys if k in s)
 
         before, after, tail = words("size"), words("length", "pitch"), str(s.get("tail", ""))
         w0, w1, w2 = (self._text_width(t, th) + th * .3 if t else 0.0 for t in (before, after, tail))
         wide = 1.6 * th + w0 + 1.4 * th + w1 + (1.4 * th + w2 if tail else .6 * th)
-        made, spot = self._pointing(tuple(map(float, s["at"])), (wide, 3.6 * th), th, inside=.2)               # a weld is often in a corner with room in it
+        welded, place = _weld_sides(s)
+        made, spot = self._pointing(tuple(map(float, s["at"])), (wide, 3.6 * th), th, place, .2)               # a weld is often in a corner with room in it
         line, text = {"layer": self._layer("DIMENSIONS"), "lineweight": 25}, {"layer": self._layer("TEXT")}
         y, way = spot.elbow[1], 1 if spot.right else -1
         near, far = (spot.box[0], spot.box[2]) if spot.right else (spot.box[2], spot.box[0])
@@ -274,13 +470,18 @@ class Symbols:
         # Sizes read from left to right, whichever way the line goes.
         left = min(near, end) + (1.0 * th if spot.right else .4 * th)
         c = left + w0 + .6 * th
-        for side in {"arrow": (-1,), "other": (1,), "both": (-1, 1)}[s.get("side", "arrow")]:
+        metric = self.units not in ("in", "ft")
+        beside = .45 * th if metric and welded != "both" else 0.0             # from the line to the dashed one, below it
+        if beside:
+            made.append(self.msp.add_line((near + way * .2 * th, y - beside), (end, y - beside), dxfattribs={**line, "linetype": "HIDDEN", "ltscale": .5}))
+        for side in (-1, 1) if welded == "both" else (1 if (welded == "arrow") == metric else -1,):
+            level = y - (beside if side < 0 else 0.0)
             for shape in _WELD_SHAPES[s.get("type", "fillet")]:
-                made.append(self.msp.add_lwpolyline([(c + px * th, y + side * py * th) for px, py in shape], dxfattribs=line))
+                made.append(self.msp.add_lwpolyline([(c + px * th, level + side * py * th) for px, py in shape], dxfattribs=line))
             if before:
-                made.append(self._sheet_text(before, (left, y + side * th * .75), th, "middle_left", text))
+                made.append(self._sheet_text(before, (left, level + side * th * .75), th, "middle_left", text))
             if after:
-                made.append(self._sheet_text(after, (c + .9 * th, y + side * th * .75), th, "middle_left", text))
+                made.append(self._sheet_text(after, (c + .9 * th, level + side * th * .75), th, "middle_left", text))
         if s.get("around"):
             made.append(self.msp.add_circle(spot.elbow, th * .45, dxfattribs=line))
         if s.get("site"):
@@ -290,21 +491,27 @@ class Symbols:
         return made
 
     def _in_material(self, p) -> bool:
-        """Whether a point lies in the part and not beside it or in a hole, as far as closed outlines tell."""
+        """Whether a point lies in the part and not beside it or in a hole, as far as its outlines
+        tell: closed ones, and those made of open lines that shut it in on every side."""
         from ezdxf.path import make_path
 
         if self.solids is None:
-            self.solids = []
+            self.solids, rest = [], []
             for i, op in self.ops.items():
                 for e in self.made.get(i, []) if op["op"] in _SHAPES else ():
                     if e.dxftype() == "CIRCLE" or e.dxftype() in ("LWPOLYLINE", "ELLIPSE") and e.closed:
                         path = make_path(e)
                         self.solids.append([(v.x, v.y) for v in path.flattening(max(self.text_height, 1e-9) / 10)])
+                    elif e.dxftype() != "HATCH" and not re.search(r"HIDDEN|CENT|AXIS|THREAD|PHANTOM|THIN", e.dxf.layer.upper()):
+                        rest.append(e)
+            self.open_lines = _Obstacles(rest)
         inside = sum(1 for loop in self.solids if _inside(p, [loop], 0.0))
-        if inside:
-            return inside % 2 == 1
-        view = self._view_of([p], self.view_boxes)
-        return not self.solids and view[0] < p[0] < view[2] and view[1] < p[1] < view[3]
+        if len(self.open_lines.lines):
+            view = self._view_of([p], self.view_boxes)
+            away = max(view[2] - view[0], view[3] - view[1])
+            if view[0] < p[0] < view[2] and view[1] < p[1] < view[3]:
+                inside += all(self.open_lines.crossing(p, (p[0] + x * away, p[1] + y * away)) for x, y in _TOWARD.values())
+        return inside % 2 == 1
 
     def _sign(self, parts: list[tuple], c, size: float, look: dict) -> list:
         made = []
@@ -351,21 +558,7 @@ class Symbols:
     def _as_laid_out(self) -> str | None:
         if self.laid_out:
             return self.laid_out
-        views = {}
-        for _, op, s in self.late:
-            if op == "view_title" and self.view_boxes:
-                for name, words in _VIEWS.items():
-                    if re.fullmatch(words, " ".join(str(s["text"]).upper().split())):
-                        views[name] = self._view_under(s)
-        front = views.get("front")
-        for name, axis, sign in (("top", 1, 1), ("bottom", 1, -1), ("right", 0, 1), ("left", 0, -1)):
-            if front is None or name not in views:
-                continue
-            v = views[name]
-            off = (v[axis] + v[axis + 2] - front[axis] - front[axis + 2]) / 2
-            if abs(off) > abs(v[1 - axis] + v[3 - axis] - front[1 - axis] - front[3 - axis]) / 2:
-                return "third" if off * sign > 0 else "first"
-        return None
+        return laid_out([(s["text"], self._view_under(s)) for _, op, s in self.late if op == "view_title" and self.view_boxes])
 
     def finish_width(self, value: str) -> float:
         """The room a surface finish takes in a title block, in paper millimetres."""
@@ -376,8 +569,8 @@ class Symbols:
         x0, y0, x1, y1 = box
         if cell.symbol == "SURFACE FINISH":
             words = _finish_words(cell.lines[0])
-            th = min((y1 - y0 + .5) / 3.0, (x1 - x0) / (3.1 + self._text_width(words, .9)))
-            return self._finish_mark(words, P(x0 + .85 * th, y0 - .2), 0, th * f)
+            th = min((y1 - y0) / 3.0, (x1 - x0) / (3.1 + self._text_width(words, .9)))
+            return self._finish_mark(words, P(x0 + .85 * th, y0), 0, th * f)
         r = (y1 - y0) / 2 - .5
         line = {"layer": self._layer("TITLE"), "lineweight": 25}
         axis = {"layer": self._layer("TITLE"), "lineweight": 13}
@@ -399,6 +592,34 @@ _VIEWS = {"front": r"FRONT( VIEW| ELEVATION)?", "top": r"(TOP|PLAN)( VIEW)?|VIEW
 _WELD_SHAPES = {"fillet": [[(-.5, 0), (-.5, 1.1), (.6, 0)]], "v": [[(-.6, 1.1), (0, 0), (.6, 1.1)]],
                 "bevel": [[(-.4, 1.1), (-.4, 0), (.6, 1.1)]], "square": [[(-.25, 0), (-.25, 1.1)], [(.25, 0), (.25, 1.1)]],
                 "plug": [[(-.6, 0), (-.6, .9), (.6, .9), (.6, 0)]]}
+
+
+def laid_out(views: list[tuple]) -> str | None:
+    """Whether views, each a title and a box, stand as in "first" or in "third" angle projection;
+    None where their titles and places don't tell."""
+    known = {name: box for title, box in views for name, words in _VIEWS.items()
+             if re.fullmatch(words, " ".join(str(title).upper().split()))}
+    front = known.get("front")
+    for name, axis, sign in (("top", 1, 1), ("bottom", 1, -1), ("right", 0, 1), ("left", 0, -1)):
+        if front is None or name not in known:
+            continue
+        v = known[name]
+        off = (v[axis] + v[axis + 2] - front[axis] - front[axis + 2]) / 2
+        if abs(off) > abs(v[1 - axis] + v[3 - axis] - front[1 - axis] - front[3 - axis]) / 2:
+            return "third" if off * sign > 0 else "first"
+    return None
+
+
+def _weld_sides(s: dict) -> tuple[str, str | None]:
+    """Which side of the joint is welded, "arrow", "other" or "both", and on which side of the part
+    the symbol is to stand, if the recipe says: its "side" can give either, or the two together."""
+    given = s.get("side", [])
+    words = [str(w).lower() for w in (given if isinstance(given, list) else str(given).replace(",", " ").split())]
+    welded, placed = [w for w in words if w in ("arrow", "other", "both")], [SIDES[w] for w in words if w in SIDES]
+    if len(welded) > 1 or len(placed) > 1 or len(welded) + len(placed) < len(words):
+        raise RecipeError("a weld's \"side\" is \"arrow\" (where the arrow points), \"other\" or \"both\"; or where the symbol stands, "
+                          "\"left\", \"right\", \"top\" or \"bottom\"; or one of each: [\"both\", \"left\"]")
+    return (welded or ["arrow"])[0], (placed or [None])[0]
 
 
 def _finish_words(value) -> str:

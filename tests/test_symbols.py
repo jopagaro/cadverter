@@ -80,17 +80,29 @@ def test_every_property_has_a_sign_that_fits_its_box(name):
 
 
 def test_a_weld_says_its_size_on_the_side_it_is_on():
-    def drawn(**weld):
-        made = added({"op": "weld", "at": [120, 30], **weld})
-        level = [e for e in made if e.dxftype() == "LINE" and abs(e.dxf.start.y - e.dxf.end.y) < 1e-9 and abs(e.dxf.start.x - e.dxf.end.x) > 8]
-        return made, max(level, key=lambda e: abs(e.dxf.start.x - e.dxf.end.x)).dxf.start.y
+    def drawn(units="mm", **weld):
+        at = [120, 30] if units == "mm" else [4.5, 1]
+        made = list(build_drawing({"text_height": 3 if units == "mm" else .12, "units": units, "steps": [
+            PLATE[0] if units == "mm" else {"op": "rect", "corner": [0, 0], "size": [4.5, 2]}, {"op": "weld", "at": at, **weld}]}).doc.modelspace())[1:]
+        long = 8 if units == "mm" else .3
+        level = [e for e in made if e.dxftype() == "LINE" and abs(e.dxf.start.y - e.dxf.end.y) < 1e-9 and abs(e.dxf.start.x - e.dxf.end.x) > long]
+        return made, max((e for e in level if e.dxf.linetype != "HIDDEN"), key=lambda e: abs(e.dxf.start.x - e.dxf.end.x)).dxf.start.y, [
+            e.dxf.start.y for e in level if e.dxf.linetype == "HIDDEN"]
 
+    def stands(made, line, size):
+        middles = [(b[1] + b[3]) / 2 for b in (_text_box(e) for e in made if e.dxftype() == "TEXT" and e.dxf.text == size)]
+        return sum(y < line for y in middles), sum(y > line for y in middles)
+
+    # ISO 2553 A: the side the arrow points at above the line, the other on the dashed one below it.
+    for side, below, above in (("arrow", 0, 1), ("other", 1, 0), ("both", 1, 1)):
+        made, line, dashed = drawn(size=5, length=50, pitch=100, side=side)
+        assert stands(made, line, "5") == (below, above) and "50-100" in words(made)
+        assert len(dashed) == (side != "both") and all(y < line for y in dashed)
+    # In inches as AWS has it: the arrow's side below the line, and no dashed one.
     for side, below, above in (("arrow", 1, 0), ("other", 0, 1), ("both", 1, 1)):
-        made, line = drawn(size=5, length=50, pitch=100, side=side)
-        sizes = [_text_box(e) for e in made if e.dxftype() == "TEXT" and e.dxf.text == "5"]
-        middles = [(b[1] + b[3]) / 2 for b in sizes]
-        assert (sum(y < line - 1 for y in middles), sum(y > line + 1 for y in middles)) == (below, above)
-        assert "50-100" in words(made)
+        made, line, dashed = drawn("in", size=0.25, side=side)
+        size = next(w for w in words(made) if "4" in w or "25" in w)
+        assert stands(made, line, size) == (below, above) and not dashed
     assert "CIRCLE" in [e.dxftype() for e in drawn(around=True)[0]] and "135" in words(drawn(tail="135")[0])
     with pytest.raises(RecipeError, match="fillet"):
         draw({"op": "weld", "at": [0, 0], "type": "glue"})
@@ -121,3 +133,107 @@ def test_a_weld_in_a_corner_stands_in_the_open():
                                                            {"op": "weld", "at": [8, 8], "size": 4}]}).doc.modelspace())[2:]
     x0, y0, _, _ = _extents(made)
     assert x0 >= 7.9 and y0 >= 7.9
+
+
+SHAFT = [{"op": "rect", "id": "shaft", "corner": [0, -12.5], "size": [100, 25]},
+         {"op": "dimension", "id": "seat", "from": [0, -12.5], "to": [0, 12.5], "side": "left", "prefix": "Ø"}]
+
+
+def on_a_shaft(*steps):
+    d = build_drawing({"text_height": 3, "steps": [*SHAFT, *steps]})
+    assert d.warnings == [] and d.doc.audit().errors == []
+    made = [e for e in d.doc.modelspace() if e.dxftype() != "DIMENSION"][1:]
+    line = next(e for e in d.doc.modelspace() if e.dxftype() == "DIMENSION").dxf.defpoint.x
+    return made, line
+
+
+@pytest.mark.parametrize("how", [{"dimension": "seat"}, {"at": "seat"}])
+def test_a_datum_stands_in_line_with_a_dimension(how):
+    """Which makes it the axis and not the surface."""
+    made, line = on_a_shaft({"op": "datum", "label": "A", **how})
+    foot = next(e for e in made if e.dxftype() == "SOLID")
+    box = _extents([foot])
+    assert (box[0] + box[2]) / 2 == pytest.approx(line, abs=1e-6)
+    assert min(abs(box[1] - 12.5), abs(box[3] + 12.5)) < 0.01          # on the end of the dimension line
+    assert words(made) == ["A"]
+
+
+def test_a_tolerance_hangs_on_a_dimension():
+    made, line = on_a_shaft({"op": "geometric_tolerance", "property": "runout", "value": 0.02, "datums": ["A"], "dimension": "seat"})
+    frame = _extents([e for e in made if e.dxftype() == "LWPOLYLINE" and e.closed])
+    assert frame[3] < -12.5 or frame[1] > 12.5
+    ends = [p for e in made if e.dxftype() == "LINE" for p in (e.dxf.start, e.dxf.end)]
+    assert any(abs(p.x - line) < 1e-6 for p in ends)                   # its leader runs on from the dimension line
+    d = build_drawing({"text_height": 3, "steps": [
+        {"op": "circle", "center": [0, 0], "diameter": 40}, {"op": "dimension", "id": "bore", "type": "diameter", "center": [0, 0], "diameter": 40},
+        {"op": "geometric_tolerance", "property": "position", "value": 0.1, "dimension": "bore"}, {"op": "datum", "label": "B", "dimension": "bore"}]})
+    assert d.warnings == [] and {"Ø40", "0.1", "B"} <= {t[0] for t in _words(d)}
+    size, value, label = (next(t for t in _words(d) if t[0] == w) for w in ("Ø40", "0.1", "B"))
+    assert size[2] > value[2] + value[4] and value[2] > label[2] + label[4]      # one under the other
+
+
+def _words(d):
+    from cadvert.draw import drawing_preview
+
+    return drawing_preview(d.doc)["texts"]
+
+
+def test_a_finish_can_stand_on_a_dimension():
+    made, _ = on_a_shaft({"op": "surface_finish", "value": 0.8, "dimension": "seat"})
+    box = _extents(made)
+    assert words(made) == ["Ra 0.8"] and box[0] < 0 and box[1] == pytest.approx(12.5)      # on the upper extension line
+
+
+def test_marks_go_to_the_side_they_are_told():
+    sides = {"left": lambda b: b[2] <= 0.01, "right": lambda b: b[0] >= 119.99, "top": lambda b: b[1] >= 59.99, "bottom": lambda b: b[3] <= 0.01}
+    for side, stands in sides.items():
+        for step in ({"op": "datum", "label": "A"}, {"op": "geometric_tolerance", "property": "flatness", "value": 0.1}, {"op": "weld", "size": 3},
+                     {"op": "surface_finish", "value": 1.6}):
+            at = {"left": [0, 20], "right": [120, 20], "top": [60, 60], "bottom": [60, 0]}[side]
+            # The words tell where it stands: a leader may start on the surface.
+            boxes = [_text_box(e) for e in added({**step, "at": at, "side": side}) if e.dxftype() == "TEXT"]
+            assert all(stands(b) for b in boxes), (step["op"], side)
+    with pytest.raises(RecipeError, match="\"bottom\""):
+        draw({"op": "datum", "at": [0, 0], "label": "A", "side": "near"})
+    made = added({"op": "weld", "at": [60, 0], "size": 3, "side": ["both", "bottom"]})
+    assert words(made).count("3") == 2 and _extents(made)[3] <= 0.01
+
+
+def test_a_dimension_that_is_not_there():
+    with pytest.raises(RecipeError, match="no dimension"):
+        draw({"op": "datum", "label": "A", "dimension": "seat"})
+    with pytest.raises(RecipeError, match="\"at\""):
+        draw({"op": "datum", "label": "A"})
+
+
+@pytest.mark.parametrize("outline", [
+    [{"op": "polyline", "points": [[0, 0], [80, 0], [80, 20], [0, 20]]}, {"op": "line", "from": [0, 20], "to": [0, 0]}],
+    [{"op": "polyline", "points": [[0, 10], [0, 20], [80, 20], [80, 10]], "mirror": {"y": 10}}],
+    [{"op": "line", "from": a, "to": b} for a, b in (([0, 0], [80, 0]), ([80, 0], [80, 20]), ([80, 20], [0, 20]), ([0, 20], [0, 0]))]])
+def test_marks_keep_out_of_a_part_drawn_with_open_lines(outline):
+    for at, out in (([40, 20], lambda b: b[1] >= 19.99), ([40, 0], lambda b: b[3] <= 0.01), ([80, 8], lambda b: b[0] >= 79.99)):
+        for step in ({"op": "datum", "label": "A"}, {"op": "surface_finish", "value": 1.6},
+                     {"op": "geometric_tolerance", "property": "flatness", "value": 0.1}):
+            d = build_drawing({"text_height": 3, "steps": [*outline, {**step, "at": at}]})
+            boxes = [_text_box(e) for e in d.doc.modelspace() if e.dxftype() == "TEXT"]
+            assert all(out(b) for b in boxes), (step["op"], at)
+
+
+def test_a_centre_hole_has_its_sign_at_the_end_of_the_shaft():
+    made = added({"op": "centre_hole", "at": [120, 30], "size": "A2.5/5.3", "count": 2})
+    sign = next(e for e in made if e.dxftype() == "LWPOLYLINE" and not e.closed)
+    assert words(made) == ["2x ISO 6411-A2.5/5.3"] and _extents([sign])[0] == pytest.approx(120) and _extents([sign])[2] > 121
+    assert len(added({"op": "centre_hole", "at": [120, 30], "size": "B3", "keep": "none"})) == len(added({"op": "centre_hole", "at": [120, 30], "size": "B3"})) + 1
+    for wrong, said in (({"size": "5 mm"}, "A2.5/5.3"), ({"size": "A2.5/5.3", "keep": "maybe"}, "required")):
+        with pytest.raises(RecipeError, match=said):
+            draw({"op": "centre_hole", "at": [120, 30], **wrong})
+
+
+def test_the_finish_of_the_whole_part_has_room_in_the_title_block():
+    d = build_drawing({"steps": [*PLATE, {"op": "sheet", "size": "A3", "surface_finish": 3.2}]})
+    label = next(t for t in _words(d) if t[0] == "SURFACE FINISH")
+    k = (d.sheet_box[2] - d.sheet_box[0]) / 420
+    lines = [_extents([e]) for e in d.doc.modelspace() if e.dxftype() in ("LINE", "LWPOLYLINE")]
+    under = [b for b in lines if b[2] - b[0] < 20 * k and label[1] - k < b[0] < label[1] + 25 * k and label[2] - 12 * k < b[3] < label[2] + label[4]
+             and b[3] - b[1] < 10 * k]
+    assert under and max(b[3] for b in under) < label[2] - .3 * k

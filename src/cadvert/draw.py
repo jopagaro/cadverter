@@ -43,7 +43,8 @@ from .parts2d import Parts
 from .sheet import TITLE_BLOCKS, Sheet
 from .symbols import Symbols
 
-MAX_ATTEMPTS = 30          # drawings tried to find a scale and room for everything
+MAX_ATTEMPTS = 30          # scales tried to fit everything on the sheet
+ROUNDS = 8                 # drawings tried at each to get its views clear of each other
 MAX_STEPS = 300
 MAX_DRAWN = 3000           # steps once every "repeat" is written out
 MAX_LINES = 20000          # points in one "lines" step
@@ -125,12 +126,13 @@ _FIELDS = {
     "center_mark": {"center", "size"} | _STYLE | _COPY,
     "dimension":   {"type", "from", "to", "points", "along", "side", "around", "offset", "center", "radius",
                     "diameter", "angle", "text", "tolerance", "prefix", "suffix", "quantity"} | {"layer", "color"},
-    "surface_finish": {"at", "value", "machining"},
-    "datum":       {"at", "label"},
-    "geometric_tolerance": {"at", "property", "value", "diameter", "modifier", "datums"},
+    "surface_finish": {"at", "value", "machining", "dimension", "side"},
+    "datum":       {"at", "label", "dimension", "side"},
+    "geometric_tolerance": {"at", "property", "value", "diameter", "modifier", "datums", "dimension", "side"},
     "weld":        {"at", "type", "size", "length", "pitch", "side", "around", "site", "tail"},
+    "centre_hole": {"at", "size", "count", "keep"},
     "break_line":  {"from", "to", "layer", "color"},
-    "view":        {"title", "number", "scale", "steps", "at"},
+    "view":        {"title", "number", "scale", "steps", "at", "align_with", "side", "detail_of"},
     "view_title":  {"text", "at", "under", "number"},
     "notes":       {"items", "title", "at"},
     "table":       {"columns", "rows", "title", "at"},
@@ -216,29 +218,25 @@ def build_drawing(recipe: dict, max_steps: int = MAX_STEPS, building: bool = Fal
         result = ViewSheet(recipe, numbered, name, units, building).build()
         result.warnings[:0] = remarks
         return result
-    first, room, closed = 0, ([], []), set()
-    attempts: list[_Drawing] = []
+
+    def attempt(room=([], []), first: int = 0, there: bool = False) -> _Drawing:
+        return _draw({**recipe, "steps": spread(numbered, room)}, name, units, text_height, first, building, there=there)
+
+    d, room, best, tight = attempt(), ([], []), None, None
     for _ in range(MAX_ATTEMPTS):
-        d = _draw({**recipe, "steps": spread(numbered, room)}, name, units, text_height, first, building)
-        # Dimensions, callouts and titles take room too: views that crowd each other move apart;
-        # what doesn't fit the sheet has its views moved closer, if there is more between them than
-        # they need, and else goes to the next scale.
-        more = d.more_room(room, d.paper_unit)
-        if more:
-            room = more
-            continue
-        attempts.append(d)
-        if not d.overflow:
+        # At every scale the views are given the room between them that they need there; what then
+        # doesn't fit the sheet, however little air is left round it, goes to the next scale.
+        d, room = settled(d, room, lambda room: attempt(room, d.option, True))
+        if best is None or not (d.overflow and d.scale_given) or d.fill < best[0].fill:
+            best = d, room
+        if d.overflow and d.fits and tight is None:
+            tight = d, room
+        if not d.overflow or d.next_option is None or tight and not d.next_alike:
+            best = tight if d.overflow and tight else best
             break
-        closer = d.less_room(room, d.paper_unit) if d.option not in closed else None
-        closed.add(d.option)
-        if closer:
-            room = closer
-        elif d.options_left:
-            first = d.option + 1
-        else:
-            d = min(attempts, key=lambda a: a.fill) if d.scale_given else d
-            break
+        room = room if d.next_alike else ([], [])
+        d = attempt(room, d.next_option, True)
+    d, room = best
     if any(room):
         d.moved = [f"everything {'right of x' if axis == 0 else 'above y'} = {where:.4g} by {much:.4g}"          # less than nothing is closer
                    for axis in (0, 1) for where, much in room[axis] if abs(much) > 1e-9]
@@ -344,18 +342,42 @@ def _new_document(name: str, units: str):
     return doc
 
 
+def settled(d: _Drawing, room: tuple[list, list], again) -> tuple[_Drawing, tuple[list, list]]:
+    """A drawing once its titled views are clear of each other, and no further apart than they need
+    if it is too large for its sheet; with the ``room`` opened up between them. Dimensions, callouts
+    and titles look for their places anew each time, so it takes a few rounds, drawing it ``again``
+    with other room, but never many: what doesn't settle is left as it is."""
+    tried = [room]
+    for _ in range(ROUNDS):
+        other = d.more_room(room, d.paper_unit) or (d.less_room(room, d.paper_unit) if d.overflow else None)
+        if other is None or other in tried:
+            break
+        try:
+            d = again(other)
+        except RecipeError:                  # as the recipe has it, it can be drawn
+            break
+        room = other
+        tried.append(room)
+    return d, room
+
+
 def _draw(recipe: dict, name: str, units: str, text_height: float | None, first_option: int,
-          building: bool = False, by_itself: tuple | None = None, doc=None, finish: bool = True) -> _Drawing:
-    """One attempt at a recipe, on a sheet at the first scale it could fit, from ``first_option``.
+          building: bool = False, by_itself: tuple | None = None, doc=None, finish: bool = True, there: bool = False,
+          before=None) -> _Drawing:
+    """One attempt at a recipe, on a sheet at the first scale it could fit, from ``first_option``, or
+    at just that one if it has to be ``there``.
     A view that goes on a sheet with others is drawn ``by_itself``: at a scale (ratio, name), for a
-    height of text on paper, and with a number for its own dimension styles (see viewports.py)."""
+    height of text on paper, with a number for its own dimension styles and with the item numbers on
+    the sheet (see viewports.py). ``before`` puts something in the drawing ahead of the steps."""
     d = _Drawing(doc or _new_document(name, units), units, _UNITS[units][1], text_height)
-    d.name, d.first_option = name, first_option
+    d.name, d.first_option, d.there = name, first_option, there
     if by_itself:
-        scale, d.on_paper, d.place = by_itself
+        scale, d.on_paper, d.place, d.items = by_itself
         d.ratio, d.scale_label = scale or (None, None)
     d.architectural |= building
     d.declare_layers(recipe.get("layers"))
+    if before:
+        before(d)
 
     for i, step in recipe["steps"]:
         label = _label(int(i), step)
@@ -443,8 +465,10 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
         self.laid_out = None                  # "first" or "third", for a sheet of views: as the main one is
         self.corner: tuple[float, float] | None = None       # where the paper's corner goes, if that is settled
         self.first_option = 0                 # where to start in the list of scales and places on the sheet
+        self.there = False                    # whether it has to be that one
         self.option: int | None = None        # the one used
-        self.options_left = 0                 # how many there are after it
+        self.next_option: int | None = None   # the next one it could fit
+        self.next_alike = False               # at the same scale, with the rest of the sheet laid out otherwise
         self.scale_given = False              # the recipe named the scale
         self.overflow = False                 # the sheet was too small for everything, with air round it
         self.over = [0.0, 0.0]                # by how much, across and up
@@ -481,9 +505,14 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
         self.tagged = False                   # doors or windows have tags
         self.beside: list[tuple] = []         # (point, box): annotation, and what it belongs to
         self.titled: set[tuple] = set()       # the views with a title
+        self.titles: list[tuple] = []         # the boxes of those titles
         self.moved: list[str] = []
         self.shapes = None                    # the drawing's lines and hatched areas, before anything is written on it
         self.solids = None                    # its closed outlines, to tell the part from the air
+        self.open_lines = None                # and the lines of the others
+        self.hung: dict[int, tuple] = {}      # round dimension step → the last thing that hangs under its number
+        self.frames: list[tuple] = []         # (step, box) of the frames of tolerances and datums
+        self.items: set[str] = set()          # item numbers that a parts list elsewhere on the sheet explains
         self.settled: set[int] = set()        # dimensions whose numbers stand beside them
         self.obstacles = None                 # what new labels keep clear of, once all else is drawn
         self.taken: list[tuple] = []
@@ -1101,7 +1130,7 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
         self.place_callouts(th, f)
         self.clear_numbers(th)
         self.place_titles(th, f)
-        self._late([job for job in self.late if job[1] in ("view_title", *_AFTER_FRAME) and "at" in job[2]], th, f)
+        self._late([job for job in self.late if "at" in job[2] and (job[1] == "view_title" or job[1] in _AFTER_FRAME and self.sheet is None)], th, f)
 
         if self.place is None:
             self.finish_sheet(f)
@@ -1123,7 +1152,7 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
         self.doc.header["$LTSCALE"] = _DASH_ON_PAPER * f / (dashed[0] if dashed else 1.27)
         self.doc.header["$TEXTSIZE"] = th
         self.doc.header["$DIMSTYLE"] = "CADVERT" if "CADVERT" in self.doc.dimstyles else "Standard"
-        after = [job for job in self.late if job[1] in _AFTER_FRAME and "at" not in job[2]]
+        after = [job for job in self.late if job[1] in _AFTER_FRAME and (self.sheet is not None or "at" not in job[2])]
         if self.sheet is not None:
             i, s = self.sheet
             self.made[i] = self._guarded(i, s, lambda: self._draw_sheet(s, f, th))
@@ -1257,7 +1286,7 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
             mark, size = ("R", r) if kind == "radius" else ("Ø", 2 * r)
             wide = self._words_width((text or "<>").replace("<>", mark + _trim(size)), th)
             tall = th * (1.5 if "\\S" in (text or "") else 1.0)
-            spot = self.find_room(c, r, "", th, _number(s, "angle") if "angle" in s else None, size=(wide, tall))
+            spot = self.find_room(c, r, "", th, _number(s, "angle") if "angle" in s else None, size=(wide, tall), hung=self.hanging(i, th))
             dim = add(center=c, radius=r, location=spot.elbow, dimstyle=self._style("CADVERT-ROUND"), dxfattribs=attribs,
                       **words(r))
             dim.render()
@@ -1373,7 +1402,7 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
                 lines.add(self.made.get(i, []), i)
         air = th * .18
         for i, words, box in labels:
-            if self.ops[i]["op"] not in ("text", "dimension", "leader") and i not in pointing:
+            if self.ops[i]["op"] not in ("text", "dimension", "leader", "view_title") and i not in pointing:
                 continue
             inner = (box[0] + air, box[1] + air, box[2] - air, box[3] - air)
             if inner[0] >= inner[2] or inner[1] >= inner[3]:
@@ -1382,6 +1411,13 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
             if j is not None:
                 what = "its own line" if i == j else f"{_label(int(j), self.ops[j])}"
                 found[f"{_label(int(i), self.ops[i])}: \"{words}\" has {what} running through it: move it, or give it more room."] = None
+        for i, box in self.frames:
+            j = next((j for j in lines.weights[lines.inside((box[0] + air, box[1] + air, box[2] - air, box[3] - air))] if j != i), None)
+            if j is not None:
+                found[f"{_label(int(i), self.ops[i])}: its box has {_label(int(j), self.ops[j])} running through it: give one of them a \"side\", "
+                      "or point it at another place."] = None
+        if self.sheet is not None and self.fits and not self.words_only and not self.layout.band:
+            self._off_the_sheet(labels, found)
         leaders = {i: lines.only(i) for i in sorted(pointing)}
         for (i, one), (j, other) in itertools.combinations(leaders.items(), 2):
             if one.meets(other):
@@ -1391,12 +1427,25 @@ class _Drawing(Drafting, Marks, Symbols, Parts, Sheet):
         if len(found) > 6:
             self.warnings.append(f"…and {len(found) - 6} more like these.")
 
+    def _off_the_sheet(self, labels: list, found: dict[str, None]) -> None:
+        """Note the words that run over the edge of the sheet, or over what else stands on it."""
+        x0, y0, x1, y1 = self.frame
+        others = [(what, (*self.on_sheet(*box[:2]), *self.on_sheet(*box[2:]))) for what, box in self.occupied(self.layout)]
+        for i, words, box in labels:
+            if self.ops[i]["op"] in _AFTER_FRAME:
+                continue
+            over = "the edge of the sheet" if box[0] < x0 or box[1] < y0 or box[2] > x1 or box[3] > y1 else next(
+                (what for what, b in others if box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3]), None)
+            if over:
+                found[f"{_label(int(i), self.ops[i])}: \"{words}\" runs over {over}: use a smaller scale or a larger \"size\", or bring "
+                      "the views closer together."] = None
+
     def step_summaries(self, only: set[int] | None = None) -> list[dict]:
         out = []
         for n in sorted({int(i) for i in self.ops if only is None or int(i) in only}):
             turns = [i for i in self.ops if int(i) == n]                  # of a step with a "repeat"
             boxes = [self.boxes[i] for i in turns if self.boxes.get(i) is not None]
-            entry = {"step": n, **self.ops[n], "entities": sum(len(self.made.get(i, [])) for i in turns)}
+            entry = {"step": n, **self.ops[turns[0]], "entities": sum(len(self.made.get(i, [])) for i in turns)}
             if boxes:
                 entry["extents"] = [_round(v) for v in _union(boxes)]
             out.append(entry)

@@ -292,7 +292,7 @@ class Marks:
         for i, c, radius, s in self.details:
             r = BUBBLE * th
             spot = self.find_room(c, radius, "", th, _number(s, "angle") if "angle" in s else None, size=(2 * r, 2 * r),
-                                  inside=0.5)
+                                  inside=0.5, solid=0.0 if self.architectural else 1.0)
             at = spot.middle
             away = math.dist(at, spot.tip)
             u = ((at[0] - spot.tip[0]) / away, (at[1] - spot.tip[1]) / away)

@@ -8,8 +8,9 @@ import pytest
 pytest.importorskip("ezdxf")
 
 from cadvert.build import RecipeError  # noqa: E402
-from cadvert.draw import _text_box, build_drawing, drawing_preview  # noqa: E402
+from cadvert.draw import _extents, _text_box, build_drawing, drawing_preview  # noqa: E402
 from cadvert.drafting import SYMBOLS, _before, feet_and_inches, spread  # noqa: E402
+from cadvert.sheet import clear_of  # noqa: E402
 
 PLATE = [{"op": "rect", "center": [0, 0], "size": [120, 80]}]
 
@@ -766,3 +767,86 @@ def test_a_title_block_takes_no_more_rows_than_it_needs():
 
     assert len(tall()[1]) == 1
     assert len(tall(project="A pump for the lower field and its pipes", surface_finish=3.2, finish="Painted in two coats, bores clean")[1]) == 2
+
+
+# ── views moving apart ────────────────────────────────────────────────────────
+
+BRACKET = [{"op": "rect", "id": "base", "corner": [-80, 0], "size": [160, 15]}, {"op": "rect", "id": "up", "corner": [-50, 15], "size": [100, 120]},
+           {"op": "view_title", "text": "FRONT VIEW", "under": "base"},
+           {"op": "dimension", "from": [-80, 0], "to": [-80, 15], "side": "left"},
+           {"op": "section_line", "from": [0, 150], "to": [0, -8], "label": "A", "looking": "right"},
+           {"op": "rect", "id": "side", "corner": [150, 0], "size": [100, 15]}, {"op": "rect", "corner": [215, 15], "size": [20, 120]},
+           {"op": "view_title", "text": "SECTION A-A", "under": "side"},
+           {"op": "dimension", "from": [150, 0], "to": [250, 0], "side": "bottom"},
+           {"op": "rect", "id": "top", "corner": [-80, -160], "size": [160, 100]}, {"op": "rect", "corner": [-50, -145], "size": [100, 20]},
+           {"op": "view_title", "text": "TOP VIEW", "under": "top"},
+           {"op": "dimension", "from": [-80, -160], "to": [80, -160], "side": "bottom"}]
+OVER = {"op": "dimension", "from": [-50, -125], "to": [50, -125], "side": "top"}
+
+
+def _texts(d):
+    return drawing_preview(d.doc)["texts"]
+
+
+def on_paper(d):
+    """The box in millimetres of each of the three views' base shapes: front, side and top."""
+    k = d.paper[0] / (d.sheet_box[2] - d.sheet_box[0])
+    return [[v * k for v in _extents([e])] for e in (d.doc.modelspace().query("LWPOLYLINE[layer=='OUTLINE']")[n] for n in (0, 2, 4))]
+
+
+@pytest.mark.parametrize("more", [{}, {"around": "TOP VIEW"}, {"around": "top"}])
+@pytest.mark.parametrize("sheet", [{}, {"scale": "1:2"}])
+def test_a_dimension_over_a_lower_view_belongs_to_that_view(more, sheet):
+    """It used to be put over the view above, which then moved away from it without end."""
+    d = build_drawing({"steps": [*BRACKET, {**OVER, **more}, {"op": "sheet", "size": "A3", **sheet}]})
+    front, side, top = on_paper(d)
+    words = [t for t in _texts(d) if t[0] == "100"]
+    k = d.paper[0] / (d.sheet_box[2] - d.sheet_box[0])
+    assert d.fits and d.warnings == [] and d.scale == "1:2"
+    over = next(t for t in words if abs(t[1] * k - (top[0] + top[2]) / 2) < 10)
+    assert top[3] < over[2] * k < front[1]                             # between the two
+    # Moved apart they are still exactly one under, and one beside, the other.
+    assert (front[0], front[2]) == (pytest.approx(top[0]), pytest.approx(top[2])) and front[1] == pytest.approx(side[1])
+    assert front[1] - top[3] < 80
+
+
+def test_moving_apart_ends_and_is_never_the_recipe_s_mistake():
+    """Whatever stands between two views, they are not moved further than a sheet is wide."""
+    many = [{"op": "dimension", "from": [-50 + k, -125], "to": [50, -125], "side": "top"} for k in range(8)]
+    d = build_drawing({"steps": [*BRACKET, *many, {"op": "sheet", "size": "A3"}]})
+    assert d.moved and all(float(move.split(" by ")[1].split()[0]) <= 150 * 5 for move in d.moved)      # 150 mm of paper, at 1:5
+    with pytest.raises(RecipeError, match="rows of dimensions"):
+        build_drawing({"steps": [*BRACKET, *({**m, "from": [m["from"][0] + k / 10, -125]} for m in many for k in range(6)), {"op": "sheet", "size": "A3"}]})
+
+
+def test_views_go_round_the_title_block_before_the_scale_drops():
+    """The top view stands beside the title block, and the notes go over that."""
+    notes = {"op": "notes", "items": ["WELD TO ISO 5817-C", "STRESS RELIEVE", "BREAK EDGES", "PRIME AND PAINT"]}
+    table = {"op": "table", "title": "CUTTING LIST", "columns": ["ITEM", "QTY", "DESCRIPTION", "MATERIAL"], "rows": [
+        ["1", "1", "BASE PLATE 160 x 100 x 15", "S355J2"], ["2", "1", "UPRIGHT PL 20 x 100 x 125", "S355J2"], ["3", "2", "GUSSET PL 8 x 50 x 50", "S355J2"]]}
+    d = build_drawing({"steps": [*BRACKET, OVER, notes, table, {"op": "sheet", "size": "A3"}]})
+    assert d.scale == "1:2" and d.fits and d.warnings == []
+    boxes = [(t[1], t[2], t[1] + t[3], t[2] + t[4]) for t in _texts(d) if not t[5]]
+    assert not [1 for k, a in enumerate(boxes) for b in boxes[k + 1:] if overlap(a, b)]
+
+
+def test_notes_and_tables_go_where_they_are_put():
+    d = build_drawing({"steps": [{"op": "rect", "corner": [0, 0], "size": [120, 60]}, {"op": "notes", "items": ["BREAK ALL EDGES"], "at": [300, 280]},
+                                 {"op": "table", "title": "PARTS", "columns": ["ITEM"], "rows": [["1"]], "at": [30, 280]}, {"op": "sheet", "size": "A3"}]})
+    k = d.paper[0] / (d.sheet_box[2] - d.sheet_box[0])
+    for text, (x, y) in (("NOTES", (300, 280)), ("PARTS", (30, 280))):
+        found = next(t for t in _texts(d) if t[0] == text)
+        assert abs((found[1] - d.sheet_box[0]) * k - x) < 1.5 and -0.01 <= y - (found[2] + found[4] - d.sheet_box[1]) * k < 3
+    assert d.fits and not any("doesn't fit" in w for w in d.warnings)
+    over = build_drawing({"steps": [{"op": "rect", "corner": [0, 0], "size": [120, 60]}, {"op": "notes", "items": ["BREAK ALL EDGES"], "at": [190, 180]},
+                                    {"op": "sheet", "size": "A3", "scale": "2:1"}]})
+    assert not over.fits and any("leave out the \"at\"" in w for w in over.warnings)
+
+
+def test_a_finding_place():
+    frame = (0, 0, 100, 100)
+    assert clear_of([(10, 10, 20, 20)], frame, [], 1, (0, 0)) == (0, 0)
+    assert clear_of([(0, 0, 60, 60)], frame, [(0, 0, 100, 30)], 1) == (20, pytest.approx(35))
+    assert clear_of([(0, 0, 60, 80)], frame, [(0, 0, 100, 30)], 1) is None
+    x, y = clear_of([(10, 10, 30, 30)], frame, [(15, 0, 25, 50)], 1, (0, 0))
+    assert (x, y) == (16, 0) or (x, y) == (0, 41)

@@ -25,6 +25,7 @@ SMALL_MM = 0.75            # the size of notes and tables, next to the drawing's
 _AIR = 5.0                 # kept clear inside the frame
 _GAP = 6.0                 # between tables
 TITLE_BLOCKS = ("corner", "strip")
+FINISH_MM = 11.5           # the height of a box with the symbol of a surface finish
 # Paper of one family, the smallest first.
 _SERIES = (["A4", "A3", "A2", "A1", "A0"], ["LETTER", "TABLOID", "ANSI_C", "ANSI_D", "ANSI_E"],
            ["ANSI_A", "ANSI_B", "ANSI_C", "ANSI_D", "ANSI_E"], ["ARCH_A", "ARCH_B", "ARCH_C", "ARCH_D", "ARCH_E"])
@@ -72,6 +73,9 @@ class _Layout:
     bar: tuple[float, float] = (0.0, 0.0)
     band: float = 0.0                                        # a cover's title, at the top
     short: bool = False                                      # the tables didn't fit
+    blocked: list[tuple] = field(default_factory=list)       # where nothing can be drawn, if views may stand all round these
+    all_round: bool = False                                  # they may: the area goes down to the frame beside the title block
+    around: _Layout | None = None                            # that way of using the sheet, for one with several views
 
 
 class Sheet:
@@ -180,7 +184,76 @@ class Sheet:
                     out.below = (left, low, right, foot)
                 right -= used + 6
         out.area = (left, low, right, high)
+        out.blocked = [box for _, box in self._placed(out, small)]
+        if not self.is_strip(s) and "north_arrow" not in wanted and w - 2 * MARGIN_MM - TITLE_W_MM >= 70:
+            out.around = self._plan_around(out, tables, notes, small, "scale_bar" in wanted)
         return out
+
+    def _plan_around(self, plain: _Layout, tables: list, notes, small: float, bar: bool) -> _Layout | None:
+        """The same sheet with the tables and the notes in one column above the title block, so that
+        views can stand beside the block too, down to the frame. None if they are too long for that."""
+        (w, h), block, m = plain.paper, plain.block, MARGIN_MM
+        out = _Layout(plain.paper, (m, m, w - m, h - m), block, all_round=True, blocked=[*plain.blocked, (w - m - TITLE_W_MM, m, w - m, m + block[1])])
+        top, foot, right = h - m - 4, m + block[1] + 4, w - m - 4
+        blocks = [(i, self.table_plan(step, small, (w - 2 * m) * .4)) for i, step in tables]
+        wide = max([table.extent[0] for _, table in blocks], default=0.0)
+        for i, table in blocks:
+            out.tables.append((i, table, right - wide, top))
+            top -= table.extent[1] + _GAP
+        if notes is not None:
+            wide = max(wide, 75.0)
+            out.notes = (right - wide, top, wide, small)
+            out.tables = [(i, table, right - wide, y) for i, table, _, y in out.tables]
+            top -= self._notes_height(notes, wide, small) + 2
+        if top < foot:
+            return None
+        if out.tables or out.notes:
+            out.blocked.append((right - wide - 3, top, w - m, h - m))
+        if bar:
+            out.bar = (m + 8, m + 5)
+            out.blocked.append((m, m, m + 64, m + 12))
+        return out
+
+    def _placed(self, page: _Layout, small: float) -> list[tuple[str, tuple]]:
+        """What the recipe has put in a place of its own on the sheet, its "at" being the upper left
+        corner in paper millimetres, and the box it takes up there."""
+        from .draw import _xy
+
+        out = []
+        for _, op, s in self.late:
+            if "at" not in s or op not in ("notes", "table", "north_arrow", "scale_bar"):
+                continue
+            x, y = _xy(s, "at")
+            if op == "notes":
+                wide = self._notes_width(page, x)
+                out.append(("the notes", (x, y - self._notes_height(s, wide, small), x + wide, y)))
+            elif op == "table":
+                w, h = self.table_plan(s, small, math.inf).extent
+                out.append(("a table", (x, y - h, x + w, y)))
+            else:
+                w, h = (16, 20) if op == "north_arrow" else (56, 7)
+                out.append((f"the {op.replace('_', ' ')}", (x, y - h, x + w, y)))
+        return out
+
+    @staticmethod
+    def _notes_width(page: _Layout, x: float) -> float:
+        """How wide notes are that start at a place of their own."""
+        return min(110.0, max(page.paper[0] - MARGIN_MM - page.block[0] - x - 3, 30.0))
+
+    def occupied(self, page: _Layout) -> list[tuple[str, tuple]]:
+        """What stands on a sheet besides the drawing, and where, in paper millimetres."""
+        (w, _), m = page.paper, MARGIN_MM
+        strip = page.block[0]
+        out = [("the title block", (w - m - (strip or TITLE_W_MM), m, w - m, page.paper[1] - m if strip else m + page.block[1]))]
+        out += [("a table", (x, top - table.extent[1], x + table.extent[0], top)) for _, table, x, top in page.tables]
+        if page.notes:
+            notes = next(s for _, op, s in self.late if op == "notes" and "at" not in s)
+            x, top, width, size = page.notes
+            wide = max(self._text_width(line, size) for line in self._note_lines(notes, width, size))
+            out.append(("the notes", (x, top - self._notes_height(notes, width, size), x + wide, top)))
+        if any(page.bar) and any(op == "scale_bar" for _, op, _ in self.late):
+            out.append(("the scale bar", (page.bar[0], page.bar[1], page.bar[0] + 56, page.bar[1] + 7)))
+        return out + self._placed(page, SMALL_MM * self.on_paper)
 
     def _plan_cover(self, out: _Layout, tables: list, notes, size: float) -> _Layout:
         """A cover: the project's name across the top; below it the picture, with the list of
@@ -243,7 +316,7 @@ class Sheet:
     def _sheet_scale(self, box) -> float:
         """Drawing units per paper millimetre, from the sheet's scale or the best one that fits."""
         from .drafting import FIRST_ROW_MM, IMPERIAL_SCALES, ROW_MM
-        from .draw import _SCALES, MIN_SIZE, _scale, _sheet_name
+        from .draw import _SCALES, MIN_SIZE, _scale, _sheet_name, _sheet_size
 
         _, s = self.sheet
         self.sheet_label = _sheet_name(s)
@@ -252,11 +325,8 @@ class Sheet:
             return 1 / self.mm_per_unit
         areas = [a for a in (self.layout.area, self.layout.below) if a]
         self.shape = [(box[k + 2] - box[k]) * self.mm_per_unit for k in (0, 1)]
-        span_w = max(box[2] - box[0], MIN_SIZE) * self.mm_per_unit
-        span_h = max(box[3] - box[1], MIN_SIZE) * self.mm_per_unit
         if self.layout.band:                    # a cover's picture fills its room, at no scale in particular
-            avail_w, avail_h = (areas[0][k + 2] - areas[0][k] - 2 * _AIR for k in (0, 1))
-            return max(span_w / (avail_w - 4), span_h / (avail_h - 4)) / self.mm_per_unit
+            return max(max(self.shape[k], MIN_SIZE) / (areas[0][k + 2] - areas[0][k] - 2 * _AIR - 4) for k in (0, 1)) / self.mm_per_unit
         feet = self.units == "ft" or (self.units == "in" and self.architectural)
         self.scale_given = "scale" in s
         if self.scale_given:
@@ -269,26 +339,72 @@ class Sheet:
         # checked once they are drawn.
         rows = {side: FIRST_ROW_MM + (n - 1) * ROW_MM + (0 if not self.tagged else 4 if side in ("top", "bottom") else 7)
                 for side, n in self.row_counts.items() if n}
-        options = [(scale, area) for scale in scales for area in areas]
-        for k, ((paper, real, label), area) in enumerate(options):
-            avail_w, avail_h = (area[k + 2] - area[k] - 2 * _AIR for k in (0, 1))
-            if k >= self.first_option and (self.scale_given or (
-                    span_w * paper / real + rows.get("left", 0) + rows.get("right", 0) <= avail_w
-                    and span_h * paper / real + rows.get("top", 0) + rows.get("bottom", 0) <= avail_h)):
-                self.option, self.options_left = k, len(options) - k - 1
-                self.scale_label, self.ratio, self.layout.area = label, real / paper, area
-                return real / paper / self.mm_per_unit
-        raise RecipeError(f"the drawing is too big for a {_sheet_name(s)} sheet at any "
+        around = self.layout.around if sum(op == "view_title" for _, op, _ in self.late) > 1 else None
+        options = [(scale, area) for scale in scales for area in [*areas, *([None] if around else [])]]
+        least = self._least(box)
+
+        def could_fit(k: int) -> bool:
+            (paper, real, _), area = options[k]
+            avail = [area[n + 2] - area[n] - 2 * _AIR if area else around.paper[n] - 2 * MARGIN_MM for n in (0, 1)]
+            return self.scale_given or all(least[n] * paper / real + rows.get(a, 0) + rows.get(b, 0) <= avail[n]
+                                           for n, a, b in ((0, "left", "right"), (1, "top", "bottom")))
+
+        k = self.first_option if self.there else next((k for k in range(self.first_option, len(options)) if could_fit(k)), None)
+        if k is not None:
+            (paper, real, label), area = options[k]
+            self.option, self.next_option = k, next((n for n in range(k + 1, len(options)) if could_fit(n)), None)
+            self.next_alike = self.next_option is not None and options[self.next_option][0] == options[k][0]
+            self.scale_label, self.ratio = label, real / paper
+            if area is None:
+                self.layout = around
+            else:
+                self.layout.area = area
+            return real / paper / self.mm_per_unit
+        if sum(rows.values()) > min(around.paper if around else _sheet_size(s)) / 2:
+            raise RecipeError(f"there is no room for so many rows of dimensions on {_a(_sheet_name(s))} sheet at any standard scale: use a "
+                              "larger \"size\", leave some out, or put dimensions end to end in a \"chain\"")
+        raise RecipeError(f"the drawing is too big for {_a(_sheet_name(s))} sheet at any "
                           "standard scale; give \"scale\" yourself")
+
+    def _least(self, box) -> list[float]:
+        """How small the drawing could be, in millimetres across and up: without the room between
+        its titled views, which can be brought closer together."""
+        from .draw import MIN_SIZE
+
+        out = []
+        for k in (0, 1):
+            size, reach = max(box[k + 2] - box[k], MIN_SIZE), None
+            for view in sorted(self.view_boxes, key=lambda v: v[k]) if sum(op == "view_title" for _, op, _ in self.late) > 1 else ():
+                if reach is not None and view[k] > reach:
+                    size -= view[k] - reach
+                reach = view[k + 2] if reach is None else max(reach, view[k + 2])
+            out.append(size * self.mm_per_unit)
+        return out
+
+    def _beside_the_block(self, f: float) -> tuple[float, float] | None:
+        """Where the paper's corner goes for the views to stand clear of everything on a sheet that
+        is used all round its title block; None if there is no such place."""
+        from .draw import _extents
+
+        views = self._full_views()
+        boxes = [tuple(v / f for v in b) for b in views]
+        for made in self.made.values():
+            box = _extents(made)
+            if box and not any(v[0] - 1e-6 <= box[0] and v[1] - 1e-6 <= box[1] and box[2] <= v[2] + 1e-6 and box[3] <= v[3] + 1e-6 for v in views):
+                boxes.append(tuple(v / f for v in box))
+        by = clear_of(boxes, self.layout.area, self.layout.blocked)
+        return (-by[0] * f, -by[1] * f) if by else None
 
     def _draw_sheet(self, s: dict, f: float, th: float) -> list:
         """The paper, its frame and the title block, in drawing units, around the drawing."""
         from .draw import _extents, _sheet_name
 
         if abs(th / f - self.on_paper) > 1e-9 * self.on_paper:         # the recipe named a text height
-            area = self.layout.area
+            area, all_round = self.layout.area, self.layout.all_round
             self.layout = self.plan_sheet(s, th / f)
-            if area != self.layout.area and self.layout.below and area[2] >= self.layout.below[2]:
+            if all_round and self.layout.around:
+                self.layout = self.layout.around
+            elif area != self.layout.area and self.layout.below and area[2] >= self.layout.below[2]:
                 self.layout.area = self.layout.below
         page = self.layout
         (w, h), (left, low, right, high) = page.paper, page.area
@@ -304,13 +420,20 @@ class Sheet:
             spare = 2 * (_AIR - 2) * f
             self.fill = max((box[k + 2] - box[k]) / room[k] for k in (0, 1))
             self.fits = box[2] - box[0] <= room[0] + spare and box[3] - box[1] <= room[1] + spare
-            if not self.fits and self.scale_given and not page.band:
-                self.warnings.append(f"At {self.scale_label} the drawing doesn't fit a {self.sheet_label} sheet: leave \"scale\" "
-                                     "out to have one chosen, or use a larger \"size\".")
             x0 = (box[0] + box[2]) / 2 - (left + right) / 2 * f
             y0 = (box[1] + box[3]) / 2 - (low + high) / 2 * f
+            if page.blocked:
+                corner = self._beside_the_block(f)
+                self.fits = corner is not None
+                self.overflow = corner is None
+                x0, y0 = corner or (x0, y0)
+            if not self.fits and self.scale_given and not page.band:
+                held = any(op in ("notes", "table") and "at" in step for _, op, step in self.late)
+                self.warnings.append(f"At {self.scale_label} the drawing doesn't fit {_a(self.sheet_label)} sheet: leave \"scale\" "
+                                     "out to have one chosen, or use a larger \"size\"" + (
+                                         ", or leave out the \"at\" of the notes and tables" if held else "") + ".")
         if page.short:
-            self.warnings.append(f"The tables don't fit a {self.sheet_label} sheet: use a larger \"size\", or share them out "
+            self.warnings.append(f"The tables don't fit {_a(self.sheet_label)} sheet: use a larger \"size\", or share them out "
                                  "over two sheets.")
 
         def P(u, v):     # paper millimetres from the paper's corner → drawing units
@@ -335,7 +458,7 @@ class Sheet:
         be drawn full size, a smaller one if most of this is empty."""
         from .draw import _sheet_size, _SHEETS
 
-        if self.sheet is None or self.words_only or self.layout.band or not self.ratio:
+        if self.sheet is None or self.words_only or self.layout.band or not self.ratio or not self.fits:
             return []
         _, s = self.sheet
         left, low, right, high = self.layout.area
@@ -358,7 +481,7 @@ class Sheet:
         used = self.drawn[0] * self.drawn[1] / (room[0] * room[1])
         if not self.architectural and self.ratio > 1 and larger and holds(_SHEETS[larger[0]], 1.0):
             return [f"Drawn at {self.scale_label} on {_paper_name(name)}; it would fit {_paper_name(larger[0])} full size (1:1)."]
-        if used >= 0.5:
+        if used >= 0.5 or self.layout.all_round:
             return []
         said = f"The drawing takes up {max(round(used * 100), 1)} % of the room on this {_paper_name(name)} sheet"
         if self.scale_given and self._larger_scale(room, beside):
@@ -480,6 +603,7 @@ class Sheet:
         for (label, value, _), high, wide in zip(cells, sizes, widths):
             if label in ("PROJECTION", "SURFACE FINISH"):
                 out.append(_Cell(label, wide, 2.5, [value], symbol=label))
+                height = max(height, FINISH_MM if label == "SURFACE FINISH" else 0.0)
                 continue
             bold, room = label in _BOLD_CELLS, wide - 3
             if self._text_width(value, high * .8, bold) <= room:
@@ -506,7 +630,8 @@ class Sheet:
                 made.append(self._title_text(cell.label, P(x + 1.5, y + height - 1.3), 1.6 * f, "top_left"))
                 top = y + height - (5.5 if row < len(rows) - 1 else 6.6)
                 if cell.symbol:
-                    made += self.title_symbol(cell, (x + 1.5, top - 3.9, x + cell.width - 1, top + 1.7), P, f)
+                    low, high = (y + 1.0, y + height - 4.5) if cell.symbol == "SURFACE FINISH" else (top - 3.9, top + 1.7)
+                    made += self.title_symbol(cell, (x + 1.5, low, x + cell.width - 1, high), P, f)
                 for j, line in enumerate(cell.lines if not cell.symbol else ()):
                     made.append(self._title_text(line, P(x + 1.5, top - cell.size * (1 + 1.5 * j)), cell.size * f, "left", cell.bold))
                 x += cell.width
@@ -544,7 +669,8 @@ class Sheet:
         for pair in pairs:
             pair = [(label, value) for label, value in pair if value]
             if all(self._text_width(value, 2.2 * k) <= STRIP_MM * k / len(pair) - 4.5 * k for _, value in pair):
-                bottom += [(10 * k, [(label, value, 1, 2.8 * k, 1, False) for label, value in pair])] if pair else []
+                tall_one = FINISH_MM if any(label == "SURFACE FINISH" for label, _ in pair) else 10
+                bottom += [(tall_one * k, [(label, value, 1, 2.8 * k, 1, False) for label, value in pair])] if pair else []
             else:                               # words too long to share a line get one or more each
                 for label, value in pair:
                     size, lines = self._fit(value, STRIP_MM * k - 4.5 * k, 2.8 * k, 4, 2.0 * k)
@@ -587,8 +713,8 @@ class Sheet:
                     made.append(self._title_text(page, P(x + cw / 2, y - height + 2.2 * k), 2.2 * k * f, "bottom_center"))
                 return
             if label in ("PROJECTION", "SURFACE FINISH"):
-                made.extend(self.title_symbol(_Cell(label, cw, 2.5 * k, [value], symbol=label),
-                                              (x + 1.8 * k, y - height + 1.2 * k, x + cw - k, y - 3.9 * k), P, f))
+                low, high = (y - height + 1.2 * k, y - 5.0 * k) if label == "SURFACE FINISH" else (y - 8.8 * k, y - 3.9 * k)
+                made.extend(self.title_symbol(_Cell(label, cw, 2.5 * k, [value], symbol=label), (x + 1.8 * k, low, x + cw - k, high), P, f))
                 return
             size, text = self._fit(value, cw - 4.5 * k, size, lines, 1.8 * k, bold)
             down = (6.3 if lines > 1 and label else 5.0 if label else 4.0) * k
@@ -685,7 +811,8 @@ class Sheet:
 
         size, page = SMALL_MM * th, self.layout
         if "at" in s:
-            (x, y), width = _xy(s, "at"), 110 * f
+            x, y = self._place_of(s)
+            width = self._notes_width(page, _xy(s, "at")[0]) * f if page is not None else 110 * f
         elif page is not None and page.notes:
             x, y = self.on_sheet(*page.notes[:2])
             width, size = page.notes[2] * f, page.notes[3] * f
@@ -730,15 +857,22 @@ class Sheet:
         heights = [size * (2.1 + 1.5 * (max(len(v) for v in r) - 1)) for r in wrapped]
         return _Table(title, wrapped, size, widths, heights)
 
-    def _late_table(self, s: dict, th: float, f: float) -> list:
+    def _place_of(self, s: dict, across: float = 0.0, down: float = 0.0) -> tuple[float, float]:
+        """Where something with an "at" goes: on a sheet that is a place on the paper, its upper left
+        corner in millimetres, from where it is drawn so far ``across`` and ``down``; without a sheet
+        it is a point of the drawing."""
         from .draw import _xy
 
+        x, y = _xy(s, "at")
+        return self.on_sheet(x + across, y - down) if self.on_sheet else (x, y)
+
+    def _late_table(self, s: dict, th: float, f: float) -> list:
         if "at" not in s and self.layout is not None:
             return [e for i, table, x, y in self.layout.tables if i == self._step_of(s)
                     for e in self._draw_table(table, *self.on_sheet(x, y), f)]
         table = self.table_plan(s, SMALL_MM * th / f, math.inf)
         if "at" in s:
-            x, y = _xy(s, "at")
+            x, y = self._place_of(s)
         else:
             box = self.so_far()
             x, y = box[2] + 4 * th, box[3]
@@ -782,11 +916,9 @@ class Sheet:
         return []
 
     def _late_north_arrow(self, s: dict, th: float, f: float) -> list:
-        from .draw import _xy
-
         r = 8 * f
         if "at" in s:
-            x, y = _xy(s, "at")
+            x, y = self._place_of(s, 8, 12)
         elif self.frame:
             x, y = self._free_corner(r, f)
         else:
@@ -824,7 +956,6 @@ class Sheet:
 
     def _late_scale_bar(self, s: dict, th: float, f: float) -> list:
         from .drafting import _trim
-        from .draw import _xy
 
         size = 12 * f                                # each of its four parts: a round number near 12 mm
         ten = 10 ** math.floor(math.log10(size))
@@ -835,7 +966,7 @@ class Sheet:
         if self.units == "mm" and step >= 250:                  # people read plans in metres
             shown, label = step / 1000, " m"
         if "at" in s:
-            x, y = _xy(s, "at")
+            x, y = self._place_of(s, 2, 7)
         elif self.frame:
             x, y = self.scale_bar_at
         else:
@@ -851,6 +982,10 @@ class Sheet:
             made.append(self._sheet_text(_trim(shown * k) + (label if k == 4 else ""), (x + k * step, y + height + th * .3),
                                          th * .65, "bottom_center", attribs))
         return made
+
+
+def _a(sheet: str) -> str:
+    return f"{'an' if sheet[0] in 'AE' else 'a'} {sheet}"
 
 
 def _paper_name(size: str) -> str:
@@ -885,3 +1020,33 @@ def _split(table: _Table, height: float) -> tuple[_Table, _Table | None]:
     title = table.title if not table.title or table.title[-1].endswith("(CONTINUED)") else [*table.title[:-1], f"{table.title[-1]} (CONTINUED)"]
     return (_Table(table.title, table.cells[:n], table.size, table.widths, table.heights[:n]),
             _Table(title, [table.cells[0], *table.cells[n:]], table.size, table.widths, [table.heights[0], *table.heights[n:]]))
+
+
+def clear_of(boxes: list[tuple], frame: tuple, blocked: list[tuple], air: float = 3.0,
+             want: tuple[float, float] | None = None) -> tuple[float, float] | None:
+    """How far to move some boxes, all together, so that they stand inside a frame and off what is
+    blocked in it: as near as can be to the move wanted, or to the middle of what is free. None if
+    there is no such place."""
+    lo = [frame[k] + air - min(b[k] for b in boxes) for k in (0, 1)]
+    hi = [frame[k + 2] - air - max(b[k + 2] for b in boxes) for k in (0, 1)]
+    if any(a > b + 1e-9 for a, b in zip(lo, hi)):
+        return None
+    # A box is on something blocked while the move lies in here.
+    shut = [(o[0] - b[2] - air, o[1] - b[3] - air, o[2] - b[0] + air, o[3] - b[1] + air) for b in boxes for o in blocked]
+    best, aim = None, want or ((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2)
+    for x in sorted({lo[0], min(max(aim[0], lo[0]), hi[0]), hi[0], *(v for s in shut for v in (s[0], s[2]) if lo[0] < v < hi[0])}):
+        # Up and down, what is left at this place across.
+        runs, at = [], lo[1]
+        for low, high in sorted((s[1], s[3]) for s in shut if s[0] + 1e-9 < x < s[2] - 1e-9):
+            if low > at - 1e-9:
+                runs.append((at, min(low, hi[1])))
+            at = max(at, high)
+        runs += [(at, hi[1])] if at <= hi[1] + 1e-9 else []
+        for a, b in runs:
+            if b < a - 1e-9 or a > hi[1] + 1e-9:
+                continue
+            y = min(max(want[1], a), b) if want else (a + b) / 2
+            off = abs(x - aim[0]) + abs(y - aim[1])
+            if best is None or off < best[0] - 1e-9:
+                best = off, x, y
+    return (best[1], best[2]) if best else None

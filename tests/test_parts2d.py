@@ -109,3 +109,15 @@ def test_what_a_thread_says():
                         ({"depth": 12, "drill_depth": 8}, "drill_depth"), ({"size": "M8.3"}, "pitch")):
         with pytest.raises(RecipeError, match=said):
             thread(**wrong)
+
+
+@pytest.mark.parametrize("standard, size", [("washer", "M8"), ("hex_nut", "M8"), ("circlip", 12)])
+@pytest.mark.parametrize("angle, side, k", [(-90, "above", 1), (90, "under", 1), (0, "to the left", 0), (180, "to the right", 0)])
+def test_what_lies_on_a_surface_is_on_the_side_of_the_screw_head(standard, size, angle, side, k):
+    """"angle" is the way a screw through it points: -90 is down, so the washer is on top."""
+    b = box(part(standard=standard, size=size, angle=angle))
+    assert (b[k], b[k + 2])[side in ("under", "to the left")] == pytest.approx(0, abs=0.2)      # the arcs of a nut are measured roundly
+    head = box(part(standard="hex_bolt", size="M8", length=30, angle=angle))
+    at = (b[k] + b[k + 2]) / 2
+    ends = (head[k], head[k + 2])
+    assert (at > 0) == (max(ends, key=lambda v: -abs(v)) > 0)          # the short way out from "at" is the head

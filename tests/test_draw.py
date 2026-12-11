@@ -222,7 +222,7 @@ def test_recipe_level_errors():
         build_drawing({"steps": [{"op": "rect", "size": [1, 1]}], "scale": "1:2"})
     with pytest.raises(RecipeError, match="Layer 1"):
         build_drawing({"layers": [{"name": "A", "color": 999}], "steps": [{"op": "rect", "size": [1, 1]}]})
-    with pytest.raises(RecipeError, match="too big for a A4"):
+    with pytest.raises(RecipeError, match="too big for an A4"):
         build_drawing({"steps": [{"op": "rect", "size": [9e6, 9e6]}, {"op": "sheet", "size": "A4"}]})
 
 

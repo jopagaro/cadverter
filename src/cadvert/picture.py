@@ -37,11 +37,15 @@ _CUTS = {"x": ((1, 0, 0), (0, 0, 1), "-X"), "y": ((0, -1, 0), (0, 0, 1), "+Y"), 
 _CUT_FACE = np.array([0.86, 0.36, 0.22])    # mixed into the part's colour where it is cut through
 
 
-def part_png(mesh: bytes, width: int = 1500, cut: tuple[str, float] | None = None) -> bytes:
+def part_png(mesh: bytes, width: int = 1500, cut: tuple[str, float] | None = None, look: dict | None = None) -> bytes:
     """The part in a packed view mesh as one picture of six views: two from a corner above; three
     square-on below, and one cut open. *cut* is the axis the cut is square to and where on it, in
     millimetres, and makes that view one of the large ones; left out, the cut goes through the
-    middle, along the part's longer side."""
+    middle, along the part's longer side.
+
+    *look* asks for a large view of its own: "from" a direction, the side the eye is on; "at" a point
+    or the name of a component, to come closer to; "size", how many millimetres it then shows. With a
+    cut and no "from", the cut is what is seen closer. ValueError if there is no such component."""
     from PIL import Image, ImageDraw
 
     part = _Mesh(mesh)
@@ -51,21 +55,35 @@ def part_png(mesh: bytes, width: int = 1500, cut: tuple[str, float] | None = Non
     pen = ImageDraw.Draw(sheet)
     axis, where = cut or part.middle()
     eye, up, way = _CUTS[axis]
-    views = [(*view, None) for view in _VIEWS]
-    views.append((f"CUT OPEN at {axis.upper()} = {where:.4g} (looking {way})", eye, up, where * sum(eye)))
-    if cut:
-        views[1], views[-1] = views[-1], views[1]
-    for k, (title, eye, up, keep) in enumerate(views):
+    views = [(*view, None, None) for view in _VIEWS]
+    near = part.near(look) if look else None
+    opened = (f"CUT OPEN at {axis.upper()} = {where:.4g} (looking {way})", eye, up, where * sum(eye), near if cut else None)
+    if look and (look.get("from") or not cut):
+        eye = np.array(look.get("from") or _VIEWS[0][1], dtype=float)
+        steep = abs(eye[2]) > 0.999 * np.linalg.norm(eye)
+        views[1] = ("FROM " + " ".join(f"{v:.3g}" for v in eye), eye, (0, 1, 0) if steep else (0, 0, 1), None, near)
+        views = [views[1], opened, views[0], *views[2:]] if cut else [*views, opened]
+    else:
+        views.append(opened)
+        if cut:
+            views[1], views[-1] = views[-1], views[1]
+    for k, (title, eye, up, keep, near) in enumerate(views):
         w, h = big if k < 2 else small
         x, y = (k * w, 0) if k < 2 else ((k - 2) * w, big[1])
-        sheet.paste(Image.fromarray(part.view(eye, up, w, h, keep)), (x, y))
+        sheet.paste(Image.fromarray(part.view(eye, up, w, h, keep, near)), (x, y))
         pen.rectangle([x, y, x + w - 1, y + h - 1], outline=(205, 208, 212))
-        pen.text((x + 8, y + 6), title, fill=(60, 64, 70))
+        _label(pen, x + 8, y + 6, title)
     sizes = " x ".join(f"{v:.4g}" for v in part.high - part.low)
-    pen.text((8, big[1] - 18), f"Overall X x Y x Z: {sizes} mm", fill=(60, 64, 70))
+    _label(pen, 8, big[1] - 18, f"Overall X x Y x Z: {sizes} mm")
     out = io.BytesIO()
     sheet.quantize(128).save(out, "PNG", optimize=True)
     return out.getvalue()
+
+
+def _label(pen, x: int, y: int, text: str) -> None:
+    left, top, right, bottom = pen.textbbox((x, y), text)
+    pen.rectangle([left - 3, top - 2, right + 3, bottom + 2], fill="white")
+    pen.text((x, y), text, fill=(60, 64, 70))
 
 
 class _Mesh:
@@ -91,6 +109,7 @@ class _Mesh:
         self.high = self.points.max(axis=0) if len(self.points) else np.ones(3)
         self.colors = np.tile(np.array(_PLAIN), (len(self.triangles), 1))
         self.piece = np.zeros(len(self.triangles), np.int64)        # which component each belongs to
+        self.names = [c.get("name", "") for c in header.get("components") or []]
         for n, c in enumerate(header.get("components") or [], start=1):
             mine = faces[c["first"]:c["first"] + c["count"]]
             if len(mine):
@@ -111,9 +130,29 @@ class _Mesh:
         axis = 0 if high[1] - low[1] > (high[0] - low[0]) * 1.001 else 1
         return "xy"[axis], float(low[axis] + high[axis]) / 2
 
-    def view(self, eye, up, width: int, height: int, keep: float | None = None) -> np.ndarray:
+    def near(self, look: dict) -> tuple[np.ndarray, float] | None:
+        """What *look* wants to see closer: its middle, and how much of it to show."""
+        at, size = look.get("at"), look.get("size")
+        whole = float(np.linalg.norm(self.high - self.low))
+        if at is None:
+            return ((self.low + self.high) / 2, float(size)) if size else None
+        if not isinstance(at, str):
+            return np.array(at, dtype=float), float(size or whole / 4)
+        wanted = at.strip().lower()
+        mine = [n for n, name in enumerate(self.names, start=1) if name.lower() == wanted] or \
+            [n for n, name in enumerate(self.names, start=1) if name.lower().startswith(wanted)]
+        points = self.points[self.triangles[self.piece == mine[0]]].reshape(-1, 3) if mine else ()
+        if not len(points):
+            raise ValueError(f"there is no part named {at!r} to look at" + (
+                f"; there is {', '.join(dict.fromkeys(self.names))}" if self.names else ": give a point [x, y, z]"))
+        low, high = points.min(axis=0), points.max(axis=0)
+        return (low + high) / 2, float(size or 1.15 * np.linalg.norm(high - low))
+
+    def view(self, eye, up, width: int, height: int, keep: float | None = None,
+             near: tuple[np.ndarray, float] | None = None) -> np.ndarray:
         """One view as an image array, in perspective-free projection, filling its frame. With
-        *keep*, everything nearer to the eye than that far along its direction is cut away."""
+        *keep*, everything nearer to the eye than that far along its direction is cut away; *near*
+        is a point to come closer to and how much to show round it."""
         from PIL import Image
 
         w, h = width * _OVERSAMPLE, height * _OVERSAMPLE
@@ -129,6 +168,9 @@ class _Mesh:
         span = np.maximum(high - low, 1e-9)
         scale = (1 - 2 * _MARGIN) * min(w / span[0], h / span[1])
         shift = np.array([w, h]) / 2 - scale * (low[:2] + high[:2]) / 2
+        if near is not None:
+            scale = min(w, h) / near[1]
+            shift = np.array([w, h]) / 2 - scale * (turn @ near[0])[:2]
 
         def place(points: np.ndarray) -> np.ndarray:
             xy = points[:, :2] * scale + shift

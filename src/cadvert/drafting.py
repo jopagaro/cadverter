@@ -14,6 +14,7 @@ from typing import NamedTuple
 
 from .build import RecipeError, _number
 
+ROOM_MM = 150.0            # between two views there is room for anything that goes with them
 SECTION_MM = 10.0          # the arrow and letter at the end of a section line
 FIRST_ROW_MM, ROW_MM = 11.0, 8.5          # dimension rows: from the shape, and between rows
 STAGGER_MM = 5.5           # more, past a row with numbers on both sides of its line
@@ -793,8 +794,9 @@ class Drafting:
                 continue
             a, b = _xy(s, "from"), _xy(s, "to")
             across = 0 if upright else 1
-            if abs(a[across] - b[across]) < abs(a[1 - across] - b[1 - across]) and box[across] <= a[across] <= box[across + 2]:
-                low, high = sorted((a[1 - across], b[1 - across]))
+            low, high = sorted((a[1 - across], b[1 - across]))
+            if high - low > abs(a[across] - b[across]) and box[across] <= a[across] <= box[across + 2] and (
+                    low < box[3 - across] and high > box[1 - across]):              # through this view, not one above or beside it
                 reach = {"top": high - box[3], "bottom": box[1] - low, "left": box[0] - low, "right": high - box[2]}[side]
                 return max(reach / f, 0.0) + SECTION_MM
         # The number stands between the line and the shape on two of the sides: keep it off the
@@ -820,12 +822,15 @@ class Drafting:
             self.taken = [box for _, _, box in self._labels()]
 
     def find_room(self, at, radius, text: str, th: float, angle: float | None = None, size=None,
-                  inside: float = 1.5, side: str | None = None) -> Spot:
+                  inside: float = 1.5, side: str | None = None, solid: float = 0.0, hung: tuple[float, float] = (0.0, 0.0),
+                  rise: float = 0.0) -> Spot:
         """Where a leader from a circle (or a point) and its text, or anything of a ``size``, fit
         best: near, clear of other labels, and crossing as little as possible. ``radius`` can be a
         function that gives how far the edge is in a direction, for what isn't round. ``angle`` is
-        the direction to prefer, ``side`` the one to keep to; ``inside`` is what it costs to stand on
-        the part."""
+        the direction to prefer, ``side`` the one to keep to; ``inside`` is what it costs to stand
+        within the view, and ``solid`` in the part itself or with a leader through that. ``hung`` is
+        the room to keep below it for what will hang there: how wide, and how far down; ``rise`` that
+        above it for what will stand there."""
         self._look_round()
         rows = text.split("\n")
         w, h = size or (max(self._text_width(r, th) for r in rows), th * (1.0 + 1.6 * (len(rows) - 1)))
@@ -857,16 +862,24 @@ class Drafting:
                 land = (elbow[0] + (1 if right else -1) * th, elbow[1])
                 x0 = land[0] + th * .4 if right else land[0] - th * .4 - w
                 box = (x0, land[1] - h / 2, x0 + w, land[1] + h / 2)
-                grown = (box[0] - th * .4, box[1] - th * .5, box[2] + th * .4, box[3] + th * .5)
+                all_of_it = (min(x0, x0 + w - hung[0]) if not right else x0, box[1] - hung[1],
+                             max(x0 + w, x0 + hung[0]) if right else x0 + w, box[3] + rise)
+                grown = (all_of_it[0] - th * .4, all_of_it[1] - th * .5, all_of_it[2] + th * .4, all_of_it[3] + th * .5)
                 # Sizes read best outside the part.
                 on_part = view[0] < (box[0] + box[2]) / 2 < view[2] and view[1] < land[1] < view[3]
                 struck = sum(1 for b in self.taken if _crosses(tip, elbow, b) or _crosses(elbow, land, b))
                 cost = (against + inside * on_part + 8 * struck + (reach - out) / th * 0.25 + 12 * sum(1 for b in self.taken if _overlap(grown, b))
                         + 5 * min(self.obstacles.weight_in(grown), 4)
                         + 1.2 * (self.obstacles.crossing(tip, elbow) + self.obstacles.crossing(elbow, (box[0] if right else box[2], land[1]))))
+                if solid and (best is None or cost < best[0] - 1e-9):
+                    middle = ((all_of_it[0] + all_of_it[2]) / 2, (all_of_it[1] + all_of_it[3]) / 2)
+                    ways = [(tip[0] + (elbow[0] - tip[0]) * t, tip[1] + (elbow[1] - tip[1]) * t) for t in (.4, .7, 1.0)]
+                    # It comes to the surface from outside: not through the metal.
+                    cost += solid * (1.5 * self._in_material(middle) + sum(self._in_material(p) for p in ways) / 2
+                                     + 2 * self._in_material((tip[0] + ux * th * .4, tip[1] + uy * th * .4)))
                 if best is None or cost < best[0] - 1e-9:
-                    best = (cost, Spot(tip, elbow, land, box, right, cost))
-        self.taken.append(best[1].box)
+                    best = (cost, Spot(tip, elbow, land, box, right, cost), all_of_it)
+        self.taken.append(best[2])
         return best[1]
 
     def _settle(self, dimension, spot: Spot, th: float) -> None:
@@ -890,13 +903,12 @@ class Drafting:
         from .draw import _union
 
         # A number that a parts list on the drawing explains is an item: it goes in a ring.
-        items = {str(row[0]).strip() for _, op, s in self.late if op == "table" for row in s.get("rows") or []
-                 if isinstance(row, list) and row and re.fullmatch(r"\d{1,3}[A-Za-z]?", str(row[0]).strip())}
+        items = self.items | item_numbers(s for _, op, s in self.late if op == "table")
         rings, words = [], []
         for i, at, radius, text, balloon, side in self.callouts:
             text = re.sub(r"\s*\n\s*", "\n", text.strip())
             if balloon or balloon is None and text in items:
-                rings.append((i, at, text))
+                rings.append((i, at, text, side))
             else:
                 words.append((i, at, radius, text, side))
         self._balloons(rings, th)
@@ -924,20 +936,22 @@ class Drafting:
     def _balloons(self, rings: list, th: float) -> None:
         """Item numbers in rings: in line with one another along the sides of their view, so that
         they can be found at a glance."""
-        for view in dict.fromkeys(self._view_of([at], self.view_boxes) for _, at, _ in rings):
+        for view in dict.fromkeys(self._view_of([at], self.view_boxes) for _, at, *_ in rings):
             mine = [ring for ring in rings if self._view_of([ring[1]], self.view_boxes) == view]
-            places = self._lined_up([at for _, at, _ in mine], view, th) if len(mine) > 1 else [None]
-            for (i, at, text), c in zip(mine, places):
-                self.made[i] = self.made.get(i, []) + self._balloon(at, text, th, c)
+            places = self._lined_up([(at, side) for _, at, _, side in mine], view, th) if len(mine) > 1 else [None]
+            for (i, at, text, side), c in zip(mine, places):
+                self.made[i] = self.made.get(i, []) + self._balloon(at, text, th, c, side)
                 self.beside.append((at, self.taken[-1]))
 
-    def _lined_up(self, points: list, view, th: float) -> list:
-        """The middles of the rings of some balloons, on whichever sides of the view their lines get
-        to them best, in the order of what they point at, so that no two lines cross."""
+    def _lined_up(self, rings: list, view, th: float) -> list:
+        """The middles of the rings of some balloons, each a point and perhaps a side to keep to: on
+        whichever sides of the view their lines get to them best, in the order of what they point at,
+        so that no two lines cross."""
         from .draw import _union
         from .marks import _apart
 
         self._look_round()
+        points, wanted = [at for at, _ in rings], [side for _, side in rings]
         r = BALLOON * th
         full = _union([view, *(box for at, box in self.beside if self._view_of([at], self.view_boxes) == view)])
         lines = {"left": full[0] - r - 1.2 * th, "right": full[2] + r + 1.2 * th, "top": full[3] + r + 1.2 * th, "bottom": full[1] - r - 1.2 * th}
@@ -946,8 +960,8 @@ class Drafting:
         best = None
         for sides in sharing:
             places: dict[int, tuple] = {}
-            near = [min(sides, key=lambda side: abs(p[1 if side in ("top", "bottom") else 0] - lines[side])) for p in points]
-            for side in sides:
+            near = [given or min(sides, key=lambda side: abs(p[1 if side in ("top", "bottom") else 0] - lines[side])) for p, given in zip(points, wanted)]
+            for side in dict.fromkeys(near):
                 along = 0 if side in ("top", "bottom") else 1
                 row = sorted((k for k, s in enumerate(near) if s == side), key=lambda k: (points[k][along], points[k][1 - along]))
                 for k, v in zip(row, _apart([points[k][along] for k in row], 2.8 * r)):
@@ -968,12 +982,12 @@ class Drafting:
                 best = (cost, places)
         return [best[1][k] for k in range(len(points))]
 
-    def _balloon(self, at, text: str, th: float, c=None) -> list:
-        """An item number in a ring, at ``c`` or outside the part, with a line to it that ends in a
+    def _balloon(self, at, text: str, th: float, c=None, side: str | None = None) -> list:
+        """An item number in a ring, at ``c`` or outside the part, on a ``side`` if one is given, with a line to it that ends in a
         dot, or in an arrow where it points at an edge."""
         r = BALLOON * th
         if c is None:
-            c = self.find_room(at, 0.0, "", th, size=(2 * r, 2 * r), inside=8.0).middle
+            c = self.find_room(at, 0.0, "", th, size=(2 * r, 2 * r), inside=8.0, side=side).middle
         else:
             self.taken.append((c[0] - r, c[1] - r, c[0] + r, c[1] + r))
         away = math.dist(c, at)
@@ -1207,7 +1221,7 @@ class Drafting:
         already. None if all is well."""
         if self.sheet is None and self.place is None or len(self.titled) < 2:
             return None
-        views, full = self.view_boxes, self._full_views()
+        views, full = self.view_boxes, self._full_views(near=45 * f)
         air = 5 * f
         wanted: tuple[dict, dict] = ({}, {})
         for i, a in enumerate(views):
@@ -1221,7 +1235,7 @@ class Drafting:
                     if a[other] >= b[other + 2] or b[other] >= a[other + 2]:
                         continue                     # on a slant: the views beside them decide
                     short = full[i][axis + 2] + air - full[j][axis]
-                    if short <= 1e-9 * f:
+                    if short <= 1e-9 * f or b[axis] - a[axis + 2] > ROOM_MM * f:
                         continue
                     gap = self._clear_gap(a[axis + 2], b[axis], axis)
                     if gap is not None:
@@ -1268,13 +1282,14 @@ class Drafting:
             return None
         return out[0], out[1]
 
-    def _full_views(self) -> list[tuple[float, float, float, float]]:
-        """The views, each with the dimensions, callouts and title that belong to it."""
+    def _full_views(self, near: float = math.inf) -> list[tuple[float, float, float, float]]:
+        """The views, each with the dimensions, callouts and title that belong to it; not the callouts
+        that stand further off than ``near``, having found no room any nearer."""
         full = []
         for view in self.view_boxes:
-            mine = [box for at, box in self.beside if self._view_of([at], self.view_boxes) == view]
-            full.append((min([view[0], *(b[0] for b in mine)]), min([view[1], *(b[1] for b in mine)]),
-                         max([view[2], *(b[2] for b in mine)]), max([view[3], *(b[3] for b in mine)])))
+            mine = [view, *(box for at, box in self.beside if self._view_of([at], self.view_boxes) == view
+                            and (box in self.titles or _overlap(box, _grown(view, near))))]
+            full.append((min(b[0] for b in mine), min(b[1] for b in mine), max(b[2] for b in mine), max(b[3] for b in mine)))
         return full
 
     def _clear_gap(self, lo: float, hi: float, axis: int):
@@ -1328,6 +1343,13 @@ class Drafting:
         labels = [box for _, _, box in self._labels()]
         lines = _Obstacles(self._everything())
         tall = 2.9 * TITLE * th
+        titled = {t[3] for t in waiting}
+
+        def free(title, top: float) -> bool:
+            """Whether it isn't past the next view down: room is made for it above that (see more_room)."""
+            _, _, _, view, x, wide, _ = title
+            return not any(top - tall <= v[3] <= view[1] and v[0] < x + wide / 2 and v[2] > x - wide / 2 for v in titled)
+
         for again in (True, False):
             for title in waiting:
                 _, _, _, _, x, wide, top = title
@@ -1337,17 +1359,19 @@ class Drafting:
                     if not hit and not lines.in_box(box):
                         break
                     top = min([b[1] for b in hit], default=top) - th * (.5 if hit else 1.2)
-                title[6] = top
+                title[6] = top if free(title, top) else title[6]
             if again:
                 for title in waiting:           # nearly level is level
-                    title[6] = min(o[6] for o in waiting if o is title or (o[3][2] <= title[3][0] or o[3][0] >= title[3][2]) and (
+                    title[6] = min(o[6] for o in waiting if o is title or free(title, o[6]) and (
+                        o[3][2] <= title[3][0] or o[3][0] >= title[3][2]) and (
                         abs(o[6] - title[6]) < 8 * th or abs(o[3][1] - title[3][1]) < 8 * th))
         for i, words, number, view, x, wide, top in waiting:
             made = self._view_title(words, number, x, top, th, view)
             self.made[i] = self.made.get(i, []) + made
             self.titled.add(view)
             box = _extents(made)
-            self.beside.append((((view[0] + view[2]) / 2, (view[1] + view[3]) / 2), (box[0] - th, box[1] - th, box[2] + th, box[3])))
+            self.titles.append((box[0] - th, box[1] - th, box[2] + th, box[3]))
+            self.beside.append((((view[0] + view[2]) / 2, (view[1] + view[3]) / 2), self.titles[-1]))
 
     def _view_title(self, text: str, number: str, x: float, y: float, th: float, view) -> list:
         attribs = {"layer": self._layer("TEXT")}
@@ -1380,6 +1404,12 @@ class Drafting:
         from .draw import _extents
 
         return _extents(self._everything()) or (0.0, 0.0, 0.0, 0.0)
+
+
+def item_numbers(tables) -> set[str]:
+    """The numbers that parts lists begin their rows with."""
+    return {str(row[0]).strip() for s in tables for row in s.get("rows") or []
+            if isinstance(row, list) and row and re.fullmatch(r"\d{1,3}[A-Za-z]?", str(row[0]).strip())}
 
 
 # ── geometry ──────────────────────────────────────────────────────────────────

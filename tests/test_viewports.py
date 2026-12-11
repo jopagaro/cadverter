@@ -8,7 +8,7 @@ ezdxf = pytest.importorskip("ezdxf")
 from cadvert.build import RecipeError  # noqa: E402
 from cadvert.draw import _extents, build_drawing, drawing_preview, dxf_bytes  # noqa: E402
 from cadvert.planset import build_set  # noqa: E402
-from cadvert.viewports import GAP_MM, packed  # noqa: E402
+from cadvert.viewports import GAP_MM, _inside_circle, packed  # noqa: E402
 
 MAIN = [{"op": "rect", "corner": [0, 0], "size": [200, 80]}, {"op": "dimension", "from": [0, 0], "to": [200, 0], "side": "bottom"}]
 DETAIL = {"op": "view", "title": "DETAIL A", "scale": "5:1", "steps": [
@@ -110,12 +110,126 @@ def test_warnings_name_the_view():
     assert not crowded.fits and any("don't fit" in w and "larger \"size\"" in w for w in crowded.warnings)
 
 
+def shapes(d):
+    """The box on paper, in millimetres from the lower left corner, of every rectangle drawn."""
+    k = d.paper[0] / (d.sheet_box[2] - d.sheet_box[0])
+    boxes = [_extents([e]) for e in d.doc.modelspace().query("LWPOLYLINE[layer=='OUTLINE']")]
+    return [tuple((v - d.sheet_box[n % 2]) * k for n, v in enumerate(b)) for b in boxes]
+
+
+def middle(box):
+    return pytest.approx(((box[0] + box[2]) / 2, (box[1] + box[3]) / 2), abs=0.01)
+
+
 def test_a_view_can_be_put_in_a_place():
+    """The middle of its shapes, whatever dimensions it has."""
     d = draw({**DETAIL, "at": [100, 220]}, {**SECTION, "at": [330, 160]}, SHEET)
-    k = 420 / (d.sheet_box[2] - d.sheet_box[0])
-    a, b = ([(v - d.sheet_box[n % 2]) * k for n, v in enumerate(_extents([e]))] for e in d.doc.modelspace().query("LWPOLYLINE[layer=='OUTLINE']"))
-    assert abs((a[0] + a[2]) / 2 - 100) < 10 and abs((a[1] + a[3]) / 2 - 220) < 20 and abs((b[0] + b[2]) / 2 - 330) < 12
+    a, b = shapes(d)
+    assert (100, 220) == middle(a) and (330, 160) == middle(b)
+    assert [s["at"] for s in d.steps if s["op"] == "view"] == [[100, 220], [330, 160]]
+    more = {**DETAIL, "steps": [*DETAIL["steps"], {"op": "dimension", "from": [0, 0], "to": [0, 3], "side": "left"}]}
+    assert (150, 220) == middle(shapes(draw({**more, "at": [150, 220]}, SHEET))[0])
     assert any("overlap" in w for w in draw({**DETAIL, "at": [200, 200]}, {**SECTION, "at": [220, 200]}, SHEET).warnings)
+
+
+def test_a_view_with_a_place_is_moved_off_what_is_there():
+    notes = {"op": "notes", "items": ["BREAK SHARP EDGES", "PAINT RAL 7016"]}
+    d = draw({**DETAIL, "at": [100, 45]}, notes, SHEET)
+    (_, y0, _, y1), = shapes(d)
+    assert d.fits and 45 < (y0 + y1) / 2 < 45 + 40 and d.warnings == []
+    wide = {"op": "view", "title": "BED", "scale": "1:1", "at": [210, 25], "steps": [{"op": "rect", "corner": [0, 0], "size": [380, 30]}]}
+    assert any("runs over the title block" in w for w in draw(wide, SHEET).warnings)
+
+
+FRONT = {"op": "view", "id": "front", "title": "FRONT VIEW", "steps": [{"op": "rect", "corner": [0, 0], "size": [80, 50]}]}
+TOP = {"op": "view", "title": "TOP VIEW", "align_with": "front", "steps": [
+    {"op": "rect", "corner": [300, 300], "size": [80, 20]}, {"op": "dimension", "from": [300, 300], "to": [300, 320], "side": "left"},
+    {"op": "dimension", "from": [300, 320], "to": [380, 320], "side": "top"}]}
+SIDE = {"op": "view", "title": "SECTION A-A", "align_with": "FRONT VIEW", "steps": [
+    {"op": "rect", "corner": [0, 0], "size": [20, 50]}, {"op": "dimension", "from": [0, 0], "to": [20, 0], "side": "bottom"}]}
+
+
+@pytest.mark.parametrize("projection, above", [("third", True), ("first", False)])
+def test_views_line_up_with_each_other(projection, above):
+    front, top, side = shapes(draw(FRONT, TOP, SIDE, {**SHEET, "projection": projection}))
+    assert middle(front).expected[0] == pytest.approx((top[0] + top[2]) / 2, abs=0.01) and (top[1] > front[3]) == above
+    assert middle(front).expected[1] == pytest.approx((side[1] + side[3]) / 2, abs=0.01) and side[0] > front[2]
+
+
+def test_a_view_lines_up_on_the_side_it_is_told():
+    for side, stands in (("left", lambda f, s: s[2] < f[0]), ("top", lambda f, s: s[1] > f[3]), ("bottom", lambda f, s: s[3] < f[1])):
+        front, other = shapes(draw(FRONT, {**SIDE, "side": side}, SHEET))
+        assert stands(front, other)
+    # With the main view too, by its title.
+    d = draw({"op": "rect", "id": "r", "corner": [0, 0], "size": [80, 50]}, {"op": "view_title", "text": "FRONT VIEW", "under": "r"}, SIDE, SHEET)
+    front, side = shapes(d)
+    assert (front[1] + front[3]) / 2 == pytest.approx((side[1] + side[3]) / 2, abs=0.01) and d.warnings == []
+
+
+def test_lining_up_with_nothing():
+    for wrong, said in (({**SIDE, "align_with": "BACK VIEW"}, "BACK VIEW"), ({**SIDE, "side": "near"}, "side"), ({**SIDE, "align_with": "SECTION A-A"}, "SECTION A-A")):
+        with pytest.raises(RecipeError, match=said):
+            draw(FRONT, wrong, SHEET)
+    with pytest.raises(RecipeError, match="align_with"):
+        draw({**FRONT, "align_with": "TOP VIEW"}, TOP, SHEET)
+
+
+def test_item_numbers_are_balloons_in_views_too():
+    parts = {"op": "table", "columns": ["ITEM", "PART"], "rows": [["1", "PLATE"], ["2", "PIN"]]}
+    view = {**FRONT, "steps": [*FRONT["steps"], {"op": "leader", "at": [10, 10], "text": "1", "side": "left"}, {"op": "leader", "at": [60, 10], "text": "2", "side": "right"}]}
+    d = draw(view, parts, SHEET)
+    k, (box,) = d.paper[0] / (d.sheet_box[2] - d.sheet_box[0]), shapes(d)
+    xs = sorted((e.dxf.center.x - d.sheet_box[0]) * k for e in d.doc.modelspace().query("CIRCLE") if e.dxf.layer != "FRAME" and e.dxf.radius * k > 3)
+    assert len(xs) >= 2 and xs[0] < box[0] and any(x > box[2] for x in xs) and d.warnings == []
+
+
+# ── details cut out of a view ─────────────────────────────────────────────────
+
+STEPPED = [{"op": "polyline", "id": "o", "points": [[0, 0], [60, 0], [60, 20], [40, 20], [40, 40], [0, 40]], "closed": True, "hatch": "ANSI31"},
+           {"op": "circle", "center": [20, 20], "diameter": 10}, {"op": "line", "from": [0, 5], "to": [60, 5], "layer": "HIDDEN"}]
+CUT = {"op": "view", "title": "DETAIL X", "scale": "5:1", "detail_of": {"center": [40, 20], "diameter": 12}}
+
+
+def test_a_detail_is_cut_out_of_the_main_view():
+    d = draw(*STEPPED, CUT, SHEET)
+    ring = min(d.doc.modelspace().query("CIRCLE[layer=='THIN']"), key=lambda e: e.dxf.radius)
+    c, r = ring.dxf.center, ring.dxf.radius
+    cut = [e for e in d.doc.modelspace().query("LINE[layer=='OUTLINE']")]
+    ends = [p for e in cut for p in (e.dxf.start, e.dxf.end)]
+    assert len(cut) == 2 and r * d.paper[0] / (d.sheet_box[2] - d.sheet_box[0]) == pytest.approx(30)
+    # Both edges run from the corner, in the middle, to the circle.
+    assert sorted(round(p.distance(c) / r, 6) for p in ends) == [0, 0, 1, 1]
+    assert len(d.doc.modelspace().query("HATCH")) == 2 and {"DETAIL X", "X", "SCALE 5:1"} <= set(words(d))
+    assert [s["step"] for s in d.steps] == [1, 2, 3, 4, 5]
+
+
+def test_a_detail_can_have_steps_and_come_from_another_view():
+    end = {"op": "view", "title": "END", "scale": "1:1", "steps": [{"op": "rect", "corner": [0, 0], "size": [30, 40], "corner_radius": 4}]}
+    detail = {**CUT, "title": "DETAIL Z", "detail_of": {"view": "END", "center": [2, 2], "diameter": 14}, "steps": [
+        {"op": "dimension", "type": "radius", "center": [4, 4], "radius": 4, "angle": 225}]}
+    d = draw(*STEPPED, end, detail, SHEET)
+    assert {"R4", "Z", "DETAIL Z"} <= set(words(d)) and len(d.doc.modelspace().query("ARC")) == 1
+    # A ring that the recipe has already is not drawn twice.
+    ringed = draw(*STEPPED, {"op": "detail_mark", "center": [40, 20], "diameter": 12, "label": "X"}, CUT, SHEET)
+    assert words(ringed).count("X") == 1
+
+
+def test_what_a_circle_holds():
+    assert _inside_circle(("line", (-10, 0), (10, 0)), (0, 0), 5) == [("line", (-5, 0), (5, 0))]
+    assert _inside_circle(("line", (-10, 6), (10, 6)), (0, 0), 5) == [] and _inside_circle(("circle", (0, 0), 3), (1, 0), 5) == [("circle", (0, 0), 3)]
+    (kind, _, _, start, end), = _inside_circle(("circle", (5, 0), 5), (0, 0), 5)
+    assert kind == "arc" and (start % 360, end % 360) == (pytest.approx(120), pytest.approx(240))
+    # An arc that leaves the circle and comes back is in two.
+    parts = _inside_circle(("arc", (5, 0), 5, 180, 170), (0, 0), 5)
+    assert sorted(round((p[4] - p[3]) % 360) for p in parts) == [50, 60]
+
+
+def test_details_that_make_no_sense():
+    for wrong, said in (({"detail_of": [40, 20]}, "center"), ({"detail_of": {"center": [40, 20]}}, "diameter"), ({"scale": None}, "scale"),
+                        ({"detail_of": {"center": [400, 20], "diameter": 12}}, "nothing inside"),
+                        ({"detail_of": {"center": [40, 20], "diameter": 12, "view": "END"}}, "END")):
+        with pytest.raises(RecipeError, match=said):
+            draw(*STEPPED, {k: v for k, v in {**CUT, **wrong}.items() if v is not None}, SHEET)
 
 
 def test_a_set_finds_the_details_on_its_sheets():
