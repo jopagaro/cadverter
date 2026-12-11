@@ -32,6 +32,10 @@ is the shortest there is, seen from the part being put to, so a lid follows a bo
 And a part whose end fits in the hole it is put to can't rest on the rim: it goes in until
 something stops it, as a pin or a post would (``_connect``, ``_slide``).
 
+A thread goes into its mate, and a gear's teeth into its neighbour's, at some turns only.
+``"spin": "fit"`` finds the one that fits (``_Layout._fitted``), from what threads.py and gears.py
+note about how they wound what they made; mating.py does the sums.
+
 The finished assembly is checked the way a fitter would: parts that run into each other, float
 free or lie on top of one another come back as warnings (``_Fitter``).
 """
@@ -51,21 +55,26 @@ from .build import (_PLANES, MAX_COPIES, UNIT_MM, RecipeError, _count, _directio
 
 MAX_PARTS = 100              # distinct parts
 MAX_PLACED = 500             # placed copies, counting what is inside sub-assemblies
-CHECK_SECONDS = 8.0          # how long the checks may take before they stop and say so
+CHECK_SECONDS = 20.0         # how long the checks may take before they stop and say so
 TOUCHING = 0.5               # mm; parts closer than this hold each other, as a pin in its clearance hole does
 PRESS_FIT = 0.05             # mm; an overlap no thicker than this is a fit, not a mistake
 _BITE = 0.65                  # how deep a thread is, as a share of its pitch
 _THREADED = {"thread", "threaded_rod"}                                  # steps that make a thread
+_NOTED = _THREADED | {"gear", "rack", "hole", "keyway", "circlip_groove"}     # steps that note what they make
+_PATTERNED = {"threaded_rod", "gear", "rack"}                           # … before their pattern copies it
 _BORES = {"cylinder": "height", "threaded_rod": "length"}               # what else makes a hole: its depth
-_THREAD_FIELDS = {"pitch", "form", "starts", "hand", "clearance", "length"}
 
 _PART_FIELDS = {"name", "color", "material", "points", "note"}
-_RECIPE_FIELDS = {"steps", "units", "params"}
+_RECIPE_FIELDS = {"steps", "units", "params", "shapes"}
 _PLACE_FIELDS = {"part", "id", "note", "repeat", "at", "axis", "x_axis", "spin", "rotate", "to", "from", "flip",
                  "offset", "pattern", "mirror"}
 _SIDES = {"top": (2, 1), "bottom": (2, -1), "right": (0, 1), "left": (0, -1), "back": (1, 1), "front": (1, -1)}
 _STANDARD_COLORS = {"socket_head_screw": "#5b6067", "hex_bolt": "#8f969d", "hex_nut": "#a3a9ae", "washer": "#b4b9bd",
-                    "ball_bearing": "#c6cbd0"}
+                    "ball_bearing": "#c6cbd0", "countersunk_screw": "#5b6067", "button_head_screw": "#5b6067",
+                    "pan_head_screw": "#8f969d",
+                    "set_screw": "#4a4f55", "threaded_rod": "#8f969d", "lock_nut": "#a3a9ae", "spring_washer": "#7d848b",
+                    "circlip": "#3f444a", "key": "#8f969d", "dowel_pin": "#c6cbd0", "heat_set_insert": "#c9a24b",
+                    "stepper_motor": "#3a3d42"}
 _STANDARD_COLOR = "#9aa0a6"
 _MM = {"mm": 1.0, "in": 25.4}
 _X, _Z = np.array([1.0, 0.0, 0.0]), np.array([0.0, 0.0, 1.0])
@@ -81,6 +90,7 @@ class _Spot:
     deep: float = 0.0            # … how far it is to the other end
     blind: bool = False          # … and whether that is a bottom
     frame: bool = False          # the part's origin or centre: no side of it, so it has no "out"
+    along: np.ndarray | None = None  # which way something long lies in it: a key in its keyway
 
 
 @dataclass
@@ -99,8 +109,8 @@ class _Part:
     size: float = 0.0             # a catalogue fastener's thread diameter
     pitch: float = 0.0
     plain: object = None          # the shape without modelled threads, for measuring and the checks
-    screws: list[tuple[float, float]] = field(default_factory=list)  # its outside threads: (radius, depth)
-    nuts: list[float] = field(default_factory=list)                  # radii of the bores a step threads
+    features: list = field(default_factory=list)   # its modelled threads and gear teeth, as they were noted
+    screw: tuple[float, float] | None = None        # a plain fastener's thread: (radius, depth)
     remake: object = None         # makes the shape with its threads the other hand
     cache: dict = field(default_factory=dict)
 
@@ -115,6 +125,33 @@ class _Copy:
     frame: np.ndarray
     id: str = ""
     on: str = ""
+    spin: "_Spin | None" = None
+    fitted: str = ""             # what its turn was worked out to fit, if it was
+    rank: tuple = ()             # how late it was placed: of two, the later is the one to turn
+    inside: tuple = ()           # the sub-assemblies it is in, placed, the outermost first
+
+
+@dataclass(frozen=True)
+class _Spin:
+    """How far a placement's "spin" turns its copy, in degrees, and the line it turns about."""
+
+    degrees: float
+    axis: np.ndarray
+    through: np.ndarray
+
+    def moved(self, m: np.ndarray) -> "_Spin | None":
+        if np.linalg.det(m[:3, :3]) < 0:
+            return None
+        return replace(self, axis=m[:3, :3] @ self.axis, through=m[:3, :3] @ self.through + m[:3, 3])
+
+    def to_turn(self, fit) -> float | None:
+        """The "spin" that does what a mating.Fit asks for; None if that is about another line."""
+        off = fit.at - self.through
+        if fit.slide is not None or np.linalg.norm(np.cross(self.axis, fit.axis)) > 1e-5 \
+                or np.linalg.norm(np.cross(off, self.axis)) > 0.02:
+            return None
+        angle = self.degrees + fit.turn * (1 if self.axis @ fit.axis > 0 else -1)
+        return angle - 360 * round(angle / 360)
 
 
 @dataclass
@@ -144,10 +181,10 @@ def build_assembly(recipe: dict) -> AssemblyResult:
     from .formula import FormulaError, read_params
     if not isinstance(recipe, dict):
         raise RecipeError("The recipe must be a JSON object with \"parts\" and \"place\"")
-    unknown = set(recipe) - {"name", "units", "params", "parts", "place", "note"}
+    unknown = set(recipe) - {"name", "units", "params", "shapes", "parts", "place", "note"}
     if unknown:
         raise RecipeError(f"unknown field(s) {', '.join(sorted(map(str, unknown)))}; an assembly has name, units, "
-                          "params, parts and place")
+                          "params, shapes, parts and place")
     raw = recipe.get("parts")
     if not isinstance(raw, dict) or not raw:
         raise RecipeError("\"parts\" must be an object naming each distinct part, e.g. {\"base\": {\"steps\": […]}}")
@@ -167,6 +204,7 @@ def build_assembly(recipe: dict) -> AssemblyResult:
 
 
 def _assemble(recipe: dict, raw: dict, units: str, names: dict) -> AssemblyResult:
+    from .named import read
     from .worker import doing
 
     warnings: list[str] = []
@@ -174,6 +212,7 @@ def _assemble(recipe: dict, raw: dict, units: str, names: dict) -> AssemblyResul
     if _is_placeholder_name(name):
         name = "New assembly"
     shop = _Shop(raw, units, names, name, warnings)
+    shop.shapes = read(recipe.get("shapes"))
     root = _Part("", name, children=shop.lay_out(recipe.get("place")))
     copies = list(_leaves(root))
     if len(copies) > MAX_PLACED:
@@ -220,18 +259,28 @@ def _entry(c: _Copy, units: str) -> dict:
     out = {"name": c.part.name, "id": c.id, "at": [round(float(v), 4) + 0.0 for v in c.matrix[:3, 3] / _MM[units]],
            "axis": ("+" if axis[k] > 0 else "-") + "xyz"[k] if abs(axis[k]) > 0.99999
            else [round(float(v), 4) + 0.0 for v in axis],
-           "on": c.on}
+           "on": c.on, "spin": round(float(c.spin.degrees), 2) if c.spin and c.fitted else None}
     return {k: v for k, v in out.items() if v}
 
 
-def _leaves(part: _Part, matrix=None):
+def _leaves(part: _Part, matrix=None, inside: tuple = ()):
     """Every placed part, with sub-assemblies opened up."""
     for c in part.children:
         m = c.matrix if matrix is None else matrix @ c.matrix
+        spin = c.spin if matrix is None or c.spin is None else c.spin.moved(matrix)
+        placed = _Copy(c.part, m, m, c.id, c.on, spin, c.fitted, c.rank, inside)
         if c.part.children:
-            yield from _leaves(c.part, m)
+            yield from _leaves(c.part, m, inside + (placed,))
         else:
-            yield _Copy(c.part, m, m, c.id, c.on)
+            yield placed
+
+
+def _to_turn(a: _Copy, b: _Copy) -> tuple[_Copy, _Copy]:
+    """Two parts of an assembly, the one to leave first and then the one to turn until they fit: the
+    one placed later, or the whole sub-assembly it is in if the other isn't in that too."""
+    pairs = zip(a.inside + (a,), b.inside + (b,))
+    a, b = next(((x, y) for x, y in pairs if x.rank != y.rank), (a, b))
+    return (a, b) if a.rank < b.rank else (b, a)
 
 
 # ── Parts ────────────────────────────────────────────────────────────────────
@@ -287,7 +336,7 @@ class _Shop:
                 _refuse_unknown(spec, _PART_FIELDS | {"place"}, "a sub-assembly")
                 part.name = self._name(key, spec)
                 part.children = self.lay_out(spec["place"])
-            part.points = _read_points(spec.get("points"), names, _MM[units])
+            part.points |= _read_points(spec.get("points"), names, _MM[units])
         except FormulaError as exc:
             raise RecipeError(str(exc)) from None
         return part
@@ -303,21 +352,30 @@ class _Shop:
 
     def _build(self, part: _Part, recipe: dict) -> None:
         from .build import build_part
-        recipe = {**recipe, "name": part.name}
-        built = build_part(recipe, names=self.names)
+        from .gears import Seat
+        from .named import read
+        from .threads import left_plain, noting
+        recipe = {**recipe, "name": part.name, "shapes": read(recipe.get("shapes"), self.shapes)}
+        with noting() as notes:
+            built = build_part(recipe, names=self.names)
         self.warnings += [f"{part.name}: {w}" for w in built.warnings]
         part.shape = part.plain = built.shape
         part.holes = _hole_steps(recipe, self.names)
         if any(s.get("op") in _THREADED or s.get("thread") is not None for s in recipe["steps"]):
-            part.plain = build_part(_without_threads(recipe), names=self.names).shape
-            part.screws, part.nuts = _threads_of(part, recipe, self.names)
+            with left_plain():
+                part.plain = build_part(recipe, names=self.names).shape
             part.remake = lambda: build_part(_other_hand(recipe), names=self.names).shape
+        for f in _noted(recipe, notes, self.names):
+            if not isinstance(f, Seat):
+                part.features.append(_as_left(part, f))
+            elif isinstance(name := f.step.get("id"), str) and "." not in name:
+                part.points.setdefault(name, []).append(_Spot(f.at, f.axis, along=f.along))
 
     def _fetch(self, part: _Part, spec: dict, raw: dict) -> None:
         """A catalogue part. Its sizes are millimetres whatever the assembly's units; a length is
         a number like any other, so in an inch assembly it is inches."""
         from .hardware import STANDARD, standard_name, standard_part
-        from .threads import thread_size
+        from .threads import noting, thread_size
         from .worker import doing
         if not isinstance(spec["standard"], str):
             raise RecipeError("\"standard\" must name a catalogue part, e.g. \"socket_head_screw\"")
@@ -331,7 +389,8 @@ class _Shop:
             spec = {**spec, "length": length * 25.4}
         unit = UNIT_MM.set(1.0)
         try:
-            part.shape = part.plain = standard_part(spec)
+            with noting() as part.features:
+                part.shape = part.plain = standard_part(spec)
             if spec.get("threads"):
                 part.plain = standard_part({**spec, "threads": False})
         finally:
@@ -339,7 +398,7 @@ class _Shop:
         if "threads" in STANDARD[spec["standard"]]:
             size, pitch = thread_size(spec["size"])
             if "length" in spec:
-                part.size, part.pitch, part.screws = size, pitch, [(size / 2, _BITE * pitch)]
+                part.size, part.pitch, part.screw = size, pitch, (size / 2, _BITE * pitch)
         part.color = part.color or _STANDARD_COLORS.get(spec["standard"], _STANDARD_COLOR)
         part.material = part.material or "Steel"
 
@@ -469,6 +528,8 @@ def _hole_steps(recipe: dict, names: dict) -> dict[str, list[dict]]:
 
 def _holes_of(s: dict, op: str, scale: float) -> list[dict]:
     if op == "hole":
+        from .hardware import screw_hole
+        s = screw_hole(s, scale)
         starts, way = _points(s.get("at"), "at"), _direction(s.get("direction", "-z"), "direction")
         depth = _length(s, "depth") if s.get("depth") is not None else None
         seat = s["counterbore"]["depth"] if s.get("counterbore") else 0.0
@@ -484,6 +545,8 @@ def _holes_of(s: dict, op: str, scale: float) -> list[dict]:
                         "mouth": max(radius, mouth),
                         "depth": None if depth is None else depth * scale, "seat": float(seat) * scale,
                         "cut": op in _BORES})
+    if (flip := s.get("mirror")) is not None:
+        _mirror_holes({"": out}, {"plane": flip} if isinstance(flip, str) else flip, scale)
     return out
 
 
@@ -496,52 +559,47 @@ def _hole_radius(s: dict, scale: float) -> float:
     return _radius(s) * scale
 
 
-def _threads_of(part: _Part, recipe: dict, names: dict) -> tuple[list[tuple[float, float]], list[float]]:
-    """The radius and depth, in millimetres, of every thread a part recipe puts on the outside, and
-    the radius of every bore it cuts one in."""
+def _noted(recipe: dict, notes: list, names: dict) -> list:
+    """Every thread, gear, rack and seat in a part, from what its steps noted as they made them:
+    copied by the step's own pattern, and by the mirror steps that came after it."""
     from .formula import instances, read_params
-    from .threads import _tubes, thread_size
     names = {**names, **read_params(recipe.get("params"), names)}
     scale = _MM[recipe["units"]]
-    out, inside = [], []
+    out, left = [], list(notes)
     for step in recipe["steps"]:
-        if step.get("op") not in _THREADED or step.get("mode", "add") != "add":
-            continue
-        for s in instances(step, names):
-            size, pitch = thread_size(s["size"]) if "size" in s else (None, _length(s, "pitch") * scale)
-            if s["op"] == "threaded_rod":
-                out.append((size / 2 if size else _radius(s) * scale, _BITE * pitch))
-                continue
-            near = _vec(s["near"], 3, "near") * scale if "near" in s else np.zeros(3)
-
-            def away(tube) -> float:
-                along = float((near - tube.origin) @ tube.axis)
-                out_by = float(np.linalg.norm(near - tube.origin - along * tube.axis)) - tube.radius
-                return math.hypot(out_by, max(0.0, -along, along - tube.length))
-
-            face = min(_tubes(part.plain), key=away, default=None)     # the round face it was cut on
-            if face is not None and face.inside:
-                inside.append(face.radius)
-            elif face is not None:
-                out.append((face.radius, _BITE * pitch))
-    return out, inside
+        op = step.get("op")
+        if op == "mirror" and out:
+            for s in instances(step, names):
+                plane, offset = _plane(s)
+                out += [f.moved(_reflection(np.array(_PLANES[plane][2]), offset * scale)) for f in out]
+        elif op in _NOTED and left:
+            for s in instances(step, names):
+                while left and left[0].step == s:
+                    f = left.pop(0)
+                    out += [f.moved(m) for m in _pattern(s.get("pattern") if op in _PATTERNED else None, scale)]
+    return out
 
 
-def _without_threads(recipe: dict) -> dict:
-    """The recipe with plain holes and cylinders for its threads: quick to measure and compare."""
-    steps = []
-    for s in recipe["steps"]:
-        if s.get("thread") is not None:
-            s = {**s, "threads": "cosmetic"}
-        elif s.get("op") == "threaded_rod":
-            rod = {k: v for k, v in s.items() if k not in _THREAD_FIELDS}
-            s = {**rod, "op": "cylinder", "diameter": s.get("diameter"), "height": s.get("length")}
-            if "size" in rod:
-                from .threads import thread_size
-                s["diameter"] = thread_size(s.pop("size"))[0] / _MM[recipe["units"]]
-        if s.get("op") != "thread":
-            steps.append(s)
-    return {**recipe, "steps": steps}
+def _as_left(part: _Part, f):
+    """A noted thread, cut short to what later steps have left of the round face it is on."""
+    if not _is_thread(f):
+        return f
+    inverse, found = np.linalg.inv(f.frame), []
+    for tube in _round_walls(part):
+        if tube.inside == f.internal and abs(tube.radius - f.bore) < 0.2 * f.thread.pitch and _on_axis(f, tube):
+            found.append(sorted(float((inverse @ [*(tube.origin + x * tube.axis), 1])[2]) for x in (0.0, tube.length)))
+    if not found:                               # something cuts into its side: as far as the part goes
+        corners = np.array(np.meshgrid(*zip(*_box(part)))).reshape(3, -1).T
+        heights = (corners - f.frame[:3, 3]) @ f.frame[:3, 2]
+        found = [(float(heights.min()), float(heights.max()))]
+    low, high = max(f.low, min(x for x, _ in found)), min(f.high, max(y for _, y in found))
+    return replace(f, low=low, high=max(low, high))
+
+
+def _on_axis(f, tube) -> bool:
+    axis = f.frame[:3, 2]
+    off = tube.origin - f.frame[:3, 3]
+    return abs(abs(axis @ tube.axis) - 1) < 1e-6 and np.linalg.norm(off - (off @ axis) * axis) < 1e-3
 
 
 def _other_hand(recipe: dict) -> dict:
@@ -650,14 +708,28 @@ def _crossings(part: _Part, start, way, depth: float | None) -> tuple[float, flo
 def _box(part: _Part) -> tuple[np.ndarray, np.ndarray]:
     """A part's true bounding box in its own coordinates."""
     if "box" not in part.cache:
-        from OCP.Bnd import Bnd_Box
-        from OCP.BRepBndLib import BRepBndLib
-        box = Bnd_Box()
-        for c in [_Copy(part, np.eye(4), np.eye(4))] if not part.children else _leaves(part):
-            BRepBndLib.AddOptimal_s(_placed(c.part.plain, c.matrix), box, False, False)
-        x0, y0, z0, x1, y1, z1 = (round(v, 6) + 0.0 for v in box.Get())
-        part.cache["box"] = np.array([x0, y0, z0]), np.array([x1, y1, z1])
+        ends = [_ends(_placed(c.part.plain, c.matrix), _is_plain(c.part))
+                for c in ([_Copy(part, np.eye(4), np.eye(4))] if not part.children else _leaves(part))]
+        low, high = np.min([e[0] for e in ends], axis=0), np.max([e[1] for e in ends], axis=0)
+        part.cache["box"] = np.round(low, 6) + 0.0, np.round(high, 6) + 0.0
     return part.cache["box"]
+
+
+def _ends(shape, plain: bool) -> tuple[np.ndarray, np.ndarray]:
+    """The lowest and highest corner of a shape, exactly."""
+    if not plain:
+        from .utils import extent
+        ends = extent(shape)                # only measures the freeform faces that may reach furthest
+        if ends:
+            return np.array([ends[k][0] for k in "XYZ"]), np.array([ends[k][1] for k in "XYZ"])
+    # For plain faces this is quick, and extent() makes a rounded edge of a cylinder too wide.
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape, box, False, False)
+    if box.IsVoid():
+        raise RecipeError("a part came out with no size at all: check its dimensions")
+    return np.array(box.Get()[:3]), np.array(box.Get()[3:])
 
 
 def _mesh(part: _Part) -> tuple[np.ndarray, np.ndarray]:
@@ -775,7 +847,7 @@ class _Layout:
         try:
             out: list[_Copy] = []
             for p in instances(self.place[i], self.shop.names):
-                out += self._place(i, p, part)
+                out += self._place(i, p, part, out)
                 if len(out) > MAX_PLACED:
                     raise RecipeError(f"this places {len(out)} copies; the limit is {MAX_PLACED}")
         except (FormulaError, RecipeError) as exc:
@@ -783,11 +855,19 @@ class _Layout:
                 raise
             raise RecipeError(f"{label}: {exc}") from None
         self.doing.pop()
+        for k, c in enumerate(out):
+            c.rank = len(self.done), k
         self.done[i] = out
         return out
 
-    def _place(self, i: int, p: dict, part: _Part) -> list[_Copy]:
+    def _place(self, i: int, p: dict, part: _Part, before: list[_Copy]) -> list[_Copy]:
         scale = _MM[self.shop.units]
+        asked = isinstance(p.get("spin"), str)
+        if asked:
+            if p["spin"].strip().lower() != "fit":
+                raise RecipeError("\"spin\" is a number of degrees, or \"fit\" to turn the part until its thread or "
+                                  "its teeth fit")
+            p = {k: v for k, v in p.items() if k != "spin"}
         if "to" in p:
             if "at" in p:
                 raise RecipeError("give \"at\" (a position) or \"to\" (a point of another part), not both; \"offset\" "
@@ -806,15 +886,69 @@ class _Layout:
             for at in _points(p.get("at", [0, 0, 0]), "at"):
                 m = turn.copy()
                 m[:3, 3] = at * scale - turn[:3, :3] @ start[0].at
-                placed.append((m, ""))
-        out = [_Copy(part, _exact(m @ t), _exact(m @ t), p.get("id") or "", on)
-               for m in _pattern(p.get("pattern"), scale) for t, on in placed]
+                placed.append((m, "", turn[:3, 2], at * scale))
+        free = not {"x_axis", "rotate"} & set(p)
+        out = [_Copy(part, _exact(m @ t), _exact(m @ t), p.get("id") or "", on,
+                     _Spin(_number(p, "spin", 0.0), axis, at).moved(m) if free and axis is not None else None)
+               for m in _pattern(p.get("pattern"), scale) for t, on, axis, at in placed]
         if "mirror" in p:
             out += [_mirrored_copy(c, _mirror_plane(p["mirror"], scale)) for c in out]
+        if asked and placed[0][2] is None:
+            raise RecipeError("with several points on several, the points decide how the part is turned; leave out "
+                              "\"spin\"")
+        # A catalogue screw with real threads goes in the way any screw does, without being told, and
+        # so does a stud or another part that looks the same however it is turned.
+        if asked or (part.features and not {"spin", "x_axis", "rotate"} & set(p)
+                     and (part.standard or _is_round(part))):
+            for k, c in enumerate(out):
+                out[k] = self._fitted(i, c, before + out[:k], asked)
         return out
 
-    def _put_to(self, i: int, p: dict, part: _Part, scale: float) -> list[tuple[np.ndarray, str]]:
+    def _fitted(self, i: int, c: _Copy, before: list[_Copy], asked: bool) -> _Copy:
+        """The copy turned about its own axis until its thread, or its gear's teeth, fit those of a part
+        placed already; a rack is moved along itself instead. If nothing fits it is an error when
+        it was *asked* for."""
+        from .mating import fit, miss
+        own = [(leaf, f) for leaf in _leaves(_Part("", "", children=[c])) for f in leaf.part.features]
+        if not own and asked:
+            raise RecipeError("\"spin\": \"fit\" turns a part until its thread or its gear teeth fit their mate, and "
+                              f"{c.part.name} has neither" +
+                              (": give it \"threads\": true" if c.part.size else ""))
+        mates = [(leaf, f) for other in self._placed_before(i) + before
+                 for leaf in _leaves(_Part("", "", children=[other])) for f in leaf.part.features]
+        own, mates = ([(leaf, f.moved(leaf.matrix)) for leaf, f in some] for some in (own, mates))
+        found = [(x, leaf) for leaf, a in mates for _, b in own if (x := fit(a, b)) is not None]
+        usable = [(x, leaf) for x, leaf in found if x.fits]
+        if usable:
+            # The one it is best placed for, where it meets several: a gear between two others.
+            best, leaf = min(usable, key=lambda u: bool(u[0].problem) and u[0].problem != "out of step")
+            return _turned_to(c, best, leaf.part.name)
+        if not asked:
+            return c
+        if found:
+            x, leaf = found[0]
+            raise RecipeError(f"\"spin\": \"fit\" can't make it fit {leaf.part.name}: " +
+                              ("the threads are too tight for each other; give one a \"clearance\", such as 0.15"
+                               if x.problem == "too tight" else x.problem))
+        near = min((m for leaf, a in mates for _, b in own if (m := miss(a, b, leaf.part.name)) is not None),
+                   key=lambda m: m[0], default=None)
+        raise RecipeError("\"spin\": \"fit\" found nothing to fit it to: no thread it sits in or on, and no gear or "
+                          "rack it meshes with" + (f". Nearest is {near[1]}" if near else
+                                              ", among the parts placed before it. Place it after its mate"))
+
+    def _placed_before(self, i: int) -> list[_Copy]:
+        """Every copy that doesn't depend on placement *i*: what it can be fitted to."""
+        out = []
+        for j in range(len(self.place)):
+            if j in self.done or (j < i and j not in self.doing and not self._needs(j) & set(self.doing)):
+                out += self.copies_of(j)
+        return out
+
+    def _put_to(self, i: int, p: dict, part: _Part, scale: float) -> list[tuple]:
+        """[(matrix, what it is on, the axis a "spin" is about, a point on that)]"""
         targets = [t for ref in (p["to"] if isinstance(p["to"], list) else [p["to"]]) for t in self._targets(i, ref)]
+        if not targets:
+            raise RecipeError("\"to\" names no point; give one like \"base.top\"")
         offset = p.get("offset", 0)
         offset = _vec(offset, 3, "offset") * scale if isinstance(offset, list) else _number(p, "offset", 0.0) * scale
         start = _best_end(self._from(part, p.get("from")), targets[0][0], targets[0][1], p)
@@ -822,9 +956,12 @@ class _Layout:
             if len(targets) != len(start) or len({id(t[0]) for t in targets}) > 1:
                 raise RecipeError(_which(p["from"], part, len(start)))
             copy, spot, on = targets[0]
-            return [(_shifted(_match(start, [s for _, s, _ in targets], copy, p), copy, spot, offset), on)]
-        return [(_shifted(_connect(part, start[0], copy, spot, p), copy, spot, offset), on)
-                for copy, spot, on in targets]
+            return [(_shifted(_match(start, [s for _, s, _ in targets], copy, p), copy, spot, offset), on, None, None)]
+        out = []
+        for copy, spot, on in targets:
+            m = _shifted(_connect(part, start[0], copy, spot, p), copy, spot, offset)
+            out.append((m, on, m[:3, 2] if _directed(p) else spot.axis, m[:3, :3] @ start[0].at + m[:3, 3]))
+        return out
 
     def _from(self, part: _Part, name) -> list[list[_Spot]]:
         """The points of the part being placed that meet the target. A hole has two ends that
@@ -906,7 +1043,8 @@ def _opened(whole: _Copy, pieces: list[str]) -> list[tuple[_Copy, list[str]]]:
 
 
 def _moved(spot: _Spot, frame: np.ndarray) -> _Spot:
-    return replace(spot, at=frame[:3, :3] @ spot.at + frame[:3, 3], axis=frame[:3, :3] @ spot.axis)
+    return replace(spot, at=frame[:3, :3] @ spot.at + frame[:3, 3], axis=frame[:3, :3] @ spot.axis,
+                   along=None if spot.along is None else frame[:3, :3] @ spot.along)
 
 
 def _split(ref: str) -> list[str]:
@@ -998,6 +1136,8 @@ def _connect(part: _Part, start: _Spot, copy: _Copy, spot: _Spot, p: dict) -> np
         raise RecipeError("\"flip\" must be true or false")
     facing = -_Z if start.frame else start.axis
     turn = _turn(facing, axis if p.get("flip") else -axis)
+    if spot.along is not None and "x_axis" not in p:        # a key lies along its keyway
+        turn = _twist({"x_axis": (home[:3, :3].T @ spot.along).tolist()}, axis, turn) @ turn
     down = _slide(part, start.at, -facing, spot) if spot.hole and not p.get("flip") else 0.0
     return _at(home @ _twist(p, axis, turn) @ turn, start.at, spot.at - spot.axis * down)
 
@@ -1059,6 +1199,18 @@ def _match(start: list[_Spot], targets: list[_Spot], copy: _Copy, p: dict) -> np
     return out
 
 
+def _turned_to(c: _Copy, fit, name: str) -> _Copy:
+    """A copy moved the way a mating.Fit says, and what it now fits."""
+    if fit.slide is not None:
+        move = _rigid(np.eye(3), fit.slide)
+        spin = c.spin and c.spin.moved(move)
+    else:
+        move = _at(_spin(fit.axis, fit.turn), fit.at, fit.at)
+        angle = c.spin and c.spin.to_turn(fit)
+        spin = None if angle is None else replace(c.spin, degrees=angle)
+    return replace(c, matrix=_exact(move @ c.matrix), frame=_exact(move @ c.frame), spin=spin, fitted=name)
+
+
 def _shifted(m: np.ndarray, copy: _Copy, spot: _Spot, offset) -> np.ndarray:
     """A connected part moved off its target: along the target's axis, or by [x, y, z] in the
     directions of the part it is put to."""
@@ -1075,7 +1227,7 @@ def _pattern(pattern, scale: float) -> list[np.ndarray]:
         return [np.eye(4)]
     kinds = {"linear": {"type", "direction", "count", "spacing", "direction2", "count2", "spacing2"},
              "polar": {"type", "count", "axis", "center", "angle"}}
-    if not isinstance(pattern, dict) or pattern.get("type") not in kinds:
+    if not isinstance(pattern, dict) or not isinstance(pattern.get("type"), str) or pattern["type"] not in kinds:
         raise RecipeError("\"pattern\" must be an object whose \"type\" is \"linear\" or \"polar\"")
     _refuse_unknown(pattern, kinds[pattern["type"]], f"a {pattern['type']} pattern")
     if pattern["type"] == "linear":
@@ -1136,6 +1288,9 @@ def _handed(part: _Part) -> tuple[_Part, np.ndarray]:
         else:
             flip = _reflection(_X, 0.0)
             twin = _twin(part)
+            # Its threads were made the other hand first, so that the mirror puts them right again.
+            twin.features = [f.moved(flip) if not _is_thread(f) else replace(f, frame=flip @ f.frame @ np.diag(
+                [1.0, -1.0, 1.0, 1.0])) for f in part.features]
             twin.plain = _reflected(part.plain)
             twin.shape = _reflected(part.remake()) if part.remake else twin.plain
             out = twin, flip
@@ -1149,7 +1304,12 @@ def _twin(part: _Part) -> _Part:
     """A part for the mirror image of another. Its points are looked up on the original and
     mirrored with the copy."""
     return _Part(part.key, f"{part.name[:69]} (mirrored)", part.color, part.material, points=part.points,
-                 holes=part.holes, screws=part.screws)
+                 holes=part.holes, screw=part.screw)
+
+
+def _is_thread(f) -> bool:
+    from .threads import Wound
+    return isinstance(f, Wound)
 
 
 def _symmetry(part: _Part) -> np.ndarray | None:
@@ -1317,7 +1477,8 @@ class _Fitter:
     """What a fitter would say about the finished assembly.
 
     Looks at every pair of parts near each other: how much they overlap, and whether they
-    touch. A pair seen before, in the same relative position, isn't worked out again."""
+    touch (clash.py has the sums). A pair seen before, in the same relative position, isn't worked
+    out again."""
 
     def __init__(self, copies: list[_Copy], units: str = "mm"):
         self.copies, self.units = copies, units
@@ -1350,8 +1511,18 @@ class _Fitter:
         effort = [len(_faces(c.part)) for c in self.copies]
         pairs = sorted(self._pairs(), key=lambda p: effort[p[0]] * effort[p[1]])
         clashes: dict[tuple[int, int], list] = {}
+        misfits: dict[tuple, list] = {}
         for i, j in pairs:
-            volume, where, size = self._overlap(i, j)
+            mates = self._mates(i, j)
+            if mates:
+                self._join(i, j)
+            for first, second, x in mates:
+                if x.problem:
+                    misfits.setdefault((id(self.copies[first].part), id(self.copies[second].part), x.problem), []) \
+                        .append((x.volume, first, second, x))
+            if any(x.problem and not x.volume or not x.fits for *_, x in mates):
+                continue                        # said already, and better than by how much they overlap
+            volume, where, size = self._overlap(i, j, _core if not any(x.teeth for *_, x in mates) else _toothless)
             if not volume:
                 volume, where, size = self._tight(i, j)
             if volume:
@@ -1361,11 +1532,14 @@ class _Fitter:
         for i, j in pairs:
             if self._root(i) != self._root(j) and self._touch(i, j):
                 self._join(i, j)
-        out = [self._clash_text(found) for found in clashes.values()]
+        out = [self._misfit_text(found) for found in misfits.values()]
+        out += [self._clash_text(found) for found in clashes.values()]
         out += self._loose()
         if self.skipped:
+            names = list(dict.fromkeys(f"{self._called(i)} with {self._called(j)}" for i, j in sorted(self.skipped)))
             out.append(f"The assembly is large, so not every part was checked against its neighbours: "
-                       f"{len(self.skipped)} of {len(pairs)} pairs were left out.")
+                       f"{len(self.skipped)} of {len(pairs)} pairs were left out ({'; '.join(names[:8])}"
+                       + (f"; and {len(names) - 8} more" if len(names) > 8 else "") + ").")
         return out
 
     def _known(self, what: str, i: int, j: int, work, unseen):
@@ -1385,28 +1559,67 @@ class _Fitter:
 
     # ── one pair ──
 
-    def _overlap(self, i: int, j: int) -> tuple[float, np.ndarray | None, np.ndarray | None]:
-        """(volume shared, where its middle is, its size), or zero."""
+    def _mates(self, i: int, j: int) -> list[tuple]:
+        """(the one to leave, the one to turn, how that fits) for each thread of one part that is in or
+        on a thread of the other, and each gear that meshes with one; see mating.py."""
+        from .mating import fit
+        if not self.copies[i].part.features or not self.copies[j].part.features:
+            return []
+        a, b = self.copies[i], self.copies[j]
+        turned = _to_turn(a, b)[1]
+        if a is turned or turned in a.inside:
+            i, j, a, b = j, i, b, a
+        between = _exact(np.linalg.inv(a.matrix) @ b.matrix)
+        key = ("mate", id(a.part), id(b.part), (np.round(between, 4) + 0.0).tobytes())
+        if key not in self.known:
+            self.known[key] = [x for f in a.part.features for g in b.part.features
+                               if (x := fit(f, g.moved(between))) is not None]
+        return [(i, j, x.moved(a.matrix)) for x in self.known[key]]
+
+    def _overlap(self, i: int, j: int, seen) -> tuple[float, np.ndarray | None, np.ndarray | None]:
+        """(volume shared, where its middle is, its size), or zero. *seen* gives what of a part counts."""
         if np.any(self.lo[i] > self.hi[j] - 1e-4) or np.any(self.lo[j] > self.hi[i] - 1e-4):
             return 0.0, None, None
-        a, b = self.copies[i], self.copies[j]
-        volume, lo, hi = self._known("overlap", i, j, lambda: _common(
-            _core(a.part), _placed(_core(b.part), _exact(np.linalg.inv(a.matrix) @ b.matrix)),
-            least=1e-4 * min(_size(a.part), _size(b.part))), (0.0, None, None))
+        a = self.copies[i]
+        volume, lo, hi = self._known("overlap", i, j, lambda: self._shared(i, j, seen), (0.0, None, None))
         if not volume:
             return 0.0, None, None
         middle = a.matrix[:3, :3] @ ((lo + hi) / 2) + a.matrix[:3, 3]
         return volume, middle, np.abs(a.matrix[:3, :3]) @ (hi - lo)
+
+    def _shared(self, i: int, j: int, seen) -> tuple[float, np.ndarray | None, np.ndarray | None]:
+        """(volume shared, the box that is in), in the first part's own coordinates."""
+        from .clash import shared
+        a, b = self.copies[i], self.copies[j]
+        between = _exact(np.linalg.inv(a.matrix) @ b.matrix)
+        least = 1e-4 * min(_size(a.part), _size(b.part))
+        one, other = _skin(a.part, seen), _skin(b.part, seen)
+
+        def exactly():
+            return _common(seen(a.part), _placed(seen(b.part), between), least)
+        if not one.closed or not other.closed:
+            return exactly()
+        (lo, hi), (low, high) = _box(a.part), _turned_box(between, *_box(b.part))
+        found = shared(one, other.moved(between), np.maximum(lo, low), np.minimum(hi, high), PRESS_FIT)
+        if found is None or found[0] < least:
+            return 0.0, None, None
+        if len(_faces(a.part)) + len(_faces(b.part)) < 80 and _is_plain(a.part) and _is_plain(b.part):
+            volume, low, high = exactly()       # quick for these, and good for the third digit
+            if 0.5 < volume / found[0] < 2:
+                rough = np.max(found[2] - found[1]) * 0.02 + 0.1
+                same = max(np.abs(low - found[1]).max(), np.abs(high - found[2]).max()) < rough
+                return volume, *((low, high) if same else found[1:])
+        return found
 
     def _tight(self, i: int, j: int) -> tuple[float, np.ndarray | None, np.ndarray | None]:
         """The same for a screw in a hole too big to be tapped for it and too small to let it past,
         which :func:`_core` leaves out because a thread may bite into what it is screwed into."""
         for i, j in ((i, j), (j, i)):
             screw, plate = self.copies[i], self.copies[j]
-            if not screw.part.screws or plate.part.size or plate.part.standard:
+            if plate.part.size or plate.part.standard:
                 continue
             between = np.linalg.inv(plate.matrix) @ screw.matrix
-            for tube, depth in _threaded_tubes(screw.part):
+            for tube, depth, _ in _threaded_tubes(screw.part):
                 axis, start = between[:3, :3] @ tube.axis, between[:3, :3] @ tube.origin + between[:3, 3]
                 for hole in _round_walls(plate.part):
                     # The tap drill is the thread's diameter less its pitch; tables round it a little.
@@ -1415,8 +1628,8 @@ class _Fitter:
                     off = start - hole.origin
                     if abs(abs(axis @ hole.axis) - 1) > 1e-6 or np.linalg.norm(np.cross(off, hole.axis)) > 0.05:
                         continue
-                    if any(abs(r - hole.radius) < 1e-3 for r in plate.part.nuts):
-                        continue
+                    if any(_is_thread(f) and f.internal and _on_axis(f, hole) for f in plate.part.features):
+                        continue                # it has a thread of its own; mating.py compares them
                     ends = sorted((float(off @ hole.axis), float((off + tube.length * axis) @ hole.axis)))
                     low, high = max(0.0, ends[0]), min(hole.length, ends[1])
                     if high - low > 0.1:
@@ -1431,19 +1644,44 @@ class _Fitter:
         return self._known("touch", i, j, lambda: self._near(i, j), True)     # not seen: nothing to say
 
     def _near(self, i: int, j: int) -> bool:
-        from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-        lo, hi = np.maximum(self.lo[i], self.lo[j]) - TOUCHING, np.minimum(self.hi[i], self.hi[j]) + TOUCHING
-        a, b = (_faces_near(self.copies[k], lo, hi) for k in (i, j))
-        if a is None or b is None:
-            return False
-        near = BRepExtrema_DistShapeShape(a, b)
-        return not near.IsDone() or near.Value() <= TOUCHING
+        from .clash import near
+        a, b = self.copies[i], self.copies[j]
+        between = _exact(np.linalg.inv(a.matrix) @ b.matrix)
+        (lo, hi), (low, high) = _box(a.part), _turned_box(between, *_box(b.part))
+        return near(_skin(a.part, _whole), _skin(b.part, _whole).moved(between), np.maximum(lo, low) - TOUCHING,
+                    np.minimum(hi, high) + TOUCHING, TOUCHING)
 
     # ── what to say ──
 
     def _called(self, i: int) -> str:
-        c = self.copies[i]
-        return c.part.name + (f" '{c.id}'" if c.id and c.id.lower() != c.part.key.lower() else "")
+        return _called(self.copies[i])
+
+    def _misfit_text(self, found: list) -> str:
+        """What is wrong between two threads, or two gears, and the turn that puts it right."""
+        volume, i, j, x = max(found, key=lambda f: f[0])
+        mm, unit = _MM[self.units], self.units
+        c = _to_turn(self.copies[i], self.copies[j])[1]
+        who, it = f"{self._called(i)} and {self._called(j)}", _called(c)
+        many = f" in {len(found)} places" if len(found) > 1 else ""
+        shared = f" by {volume / mm ** 3:.3g} {unit}³" if volume else ""
+        if x.problem == "too tight":
+            return (f"{who}: their threads are too tight for each other at any turn, and run into each other{shared}"
+                    f"{many}. Give one of them a \"clearance\", such as 0.15 mm.")
+        if x.problem != "out of step":
+            return f"{who}{many}: {x.problem}." if x.volume == 0 else \
+                f"{who}{many}: their threads don't go together: {x.problem}."
+        what = "threads" if volume else "teeth"
+        text = f"{who}: their {what} are out of step and run into each other{shared}{many}."
+        if c.fitted:
+            return (f"{text} {it} is turned to fit {c.fitted}, and can't fit both as they stand: "
+                    f"move or turn one of the others.")
+        if x.slide is not None:
+            step = ", ".join(f"{v / mm:.4g}" for v in np.round(x.slide, 4) + 0.0)
+            return f"{text} Move {it} by [{step}], or give its placement \"spin\": \"fit\"."
+        angle = c.spin.to_turn(x) if c.spin and not many else None
+        how = f"Turn {it} by \"spin\": {round(angle, 2):g}, or use \"spin\": \"fit\"." if angle is not None else \
+            f"Give {it} \"spin\": \"fit\", which turns it until it fits."
+        return f"{text} {how}"
 
     def _clash_text(self, found: list) -> str:
         volume, i, j, where, size = max(found, key=lambda f: f[0])
@@ -1504,6 +1742,38 @@ class _Fitter:
         return ", ".join(shown) + (f" and {len(names) - 4} more" if len(names) > 4 else "")
 
 
+def _called(c: _Copy) -> str:
+    return c.part.name + (f" '{c.id}'" if c.id and c.id.lower() != c.part.key.lower() else "")
+
+
+def _is_round(part: _Part) -> bool:
+    """Whether a threaded part looks the same, its threads aside, however it is turned about them."""
+    if "round" not in part.cache:
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import (GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere,
+                                 GeomAbs_SurfaceOfRevolution, GeomAbs_Torus)
+        from .threads import _xyz
+        frames = [f.frame for f in part.features if _is_thread(f)]
+
+        def round_(face) -> bool:
+            surface = BRepAdaptor_Surface(face, False)
+            kind = surface.GetType()
+            if kind == GeomAbs_Plane:
+                return abs(abs(_xyz(surface.Plane().Axis().Direction()) @ axis) - 1) < 1e-6
+            if kind == GeomAbs_Sphere:
+                return bool(np.linalg.norm(np.cross(_xyz(surface.Sphere().Location()) - at, axis)) < 1e-3)
+            line = {GeomAbs_Cylinder: lambda: surface.Cylinder().Axis(), GeomAbs_Cone: lambda: surface.Cone().Axis(),
+                    GeomAbs_Torus: lambda: surface.Torus().Axis(),
+                    GeomAbs_SurfaceOfRevolution: surface.AxeOfRevolution}.get(kind)
+            return line is not None and (
+                abs(abs(_xyz(line().Direction()) @ axis) - 1) < 1e-6
+                and bool(np.linalg.norm(np.cross(_xyz(line().Location()) - at, axis)) < 1e-3))
+        if frames:
+            at, axis = frames[0][:3, 3], frames[0][:3, 2]
+        part.cache["round"] = bool(frames) and all(round_(f) for f in _faces(part))
+    return part.cache["round"]
+
+
 def _round_walls(part: _Part) -> list:
     if "tubes" not in part.cache:
         from .threads import _tubes
@@ -1512,30 +1782,59 @@ def _round_walls(part: _Part) -> list:
 
 
 def _threaded_tubes(part: _Part) -> list[tuple]:
-    """The round walls that carry an outside thread, each with the depth of that thread."""
-    found = ((tube, next((d for r, d in part.screws if abs(r - tube.radius) < 1e-3), None))
-             for tube in _round_walls(part) if not tube.inside)
-    return [(tube, depth) for tube, depth in found if depth]
+    """What carries an outside thread, as (tube, depth of the thread, how far the thread carries on
+    past either end of it, over a chamfer)."""
+    if "threaded" not in part.cache:
+        from .threads import _Tube
+        walls, found = [t for t in _round_walls(part) if not t.inside], []
+        if part.screw and not part.features:        # a plain one: how far its thread goes isn't known
+            radius, depth = part.screw
+            found = [(t, depth, (2 * depth, 2 * depth)) for t in walls if abs(t.radius - radius) < 1e-3]
+        else:
+            for f in part.features:
+                if not _is_thread(f) or f.internal or f.high - f.low < 1e-6:
+                    continue
+                axis = f.frame[:3, 2]
+                tube = _Tube(None, (f.frame @ [0, 0, f.low, 1])[:3], axis, f.bore, f.high - f.low, (), False)
+                # No further where the cylinder goes on without a thread, which has to stay clear; but a
+                # catalogue screw may have the little run-out a real one has under its head.
+                ends = [] if part.standard else [
+                    float(end @ axis) for t in walls if abs(t.radius - f.bore) < 1e-3 and _on_axis(f, t)
+                    for end in (t.origin, t.origin + t.length * t.axis)]
+                low, high = tube.origin @ axis, tube.origin @ axis + tube.length
+                depth = f.bore - f.strips[0][0][0]
+                found.append((tube, depth, (2 * depth if not ends or low < min(ends) + 0.01 else 0.0,
+                                            2 * depth if not ends or high > max(ends) - 0.01 else 0.0)))
+        part.cache["threaded"] = found
+    return part.cache["threaded"]
 
 
 def _core(part: _Part):
     """The part as the overlap check sees it: without its outside threads, which are meant to bite
     into what it is screwed into."""
-    if not part.screws:
-        return part.plain
     if "core" not in part.cache:
         from OCP.BRepPrimAPI import BRepPrimAPI_MakeCylinder
         from .build import _ax2, _boolean
 
-        def round_(tube, radius, reach):
-            return BRepPrimAPI_MakeCylinder(_ax2(tube.origin - reach * tube.axis, tube.axis), radius,
-                                            tube.length + 2 * reach).Shape()
+        def round_(tube, radius, before, after):
+            return BRepPrimAPI_MakeCylinder(_ax2(tube.origin - before * tube.axis, tube.axis), radius,
+                                            tube.length + before + after).Shape()
 
-        # A little past both ends, where the tip is chamfered.
-        rings = [_boolean("cut", round_(tube, tube.radius + 0.1, 2 * depth),
-                          [round_(tube, tube.radius - depth, 3 * depth)]) for tube, depth in _threaded_tubes(part)]
+        rings = [_boolean("cut", round_(tube, tube.radius + 0.1, *past), [round_(tube, tube.radius - depth, 99, 99)])
+                 for tube, depth, past in _threaded_tubes(part)]
         part.cache["core"] = _boolean("cut", part.plain, rings) if rings else part.plain
     return part.cache["core"]
+
+
+def _toothless(part: _Part):
+    """The part without its gear teeth: what must still stay clear of a gear that meshes with it.
+    Whether the teeth fit is worked out in mating.py, far quicker than from their shapes."""
+    if "toothless" not in part.cache:
+        from .build import _boolean
+        from .gears import tooth_space
+        spaces = [tooth_space(f) for f in part.features if not _is_thread(f)]
+        part.cache["toothless"] = _boolean("cut", _core(part), spaces) if spaces else _core(part)
+    return part.cache["toothless"]
 
 
 def _turned_box(m: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -1547,36 +1846,43 @@ def _turned_box(m: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> tuple[np.ndarr
 
 def _faces(part: _Part) -> list:
     if "faces" not in part.cache:
-        from OCP.TopAbs import TopAbs_FACE
-        from OCP.TopExp import TopExp_Explorer
-        part.cache["faces"] = []
-        it = TopExp_Explorer(part.plain, TopAbs_FACE)
-        while it.More():
-            part.cache["faces"].append(it.Current())
-            it.Next()
+        from .utils import faces_of
+        part.cache["faces"] = list(faces_of(part.plain))
     return part.cache["faces"]
 
 
-def _faces_near(c: _Copy, lo: np.ndarray, hi: np.ndarray):
-    """The faces of a placed copy that come inside a box, or None: measuring from the two or
-    three faces near a screw is much quicker than from a plate with a hundred holes."""
-    from OCP.BRep import BRep_Builder
-    from OCP.TopoDS import TopoDS_Compound
-    from .build import _bounds
-    faces = _faces(c.part)
-    if "face boxes" not in c.part.cache:
-        boxes = [_bounds(f) for f in faces]
-        c.part.cache["face boxes"] = np.array([b[0] for b in boxes]), np.array([b[1] for b in boxes])
-    low, high = c.part.cache["face boxes"]
-    lo, hi = _turned_box(np.linalg.inv(c.matrix), lo, hi)
-    near = np.nonzero(np.all((low <= hi) & (high >= lo), axis=1))[0]
-    if not len(near):
-        return None
-    out, builder = TopoDS_Compound(), BRep_Builder()
-    builder.MakeCompound(out)
-    for k in near:
-        builder.Add(out, faces[k])
-    return _placed(out, c.matrix)
+def _is_plain(part: _Part) -> bool:
+    """Whether all its faces are of the kinds the kernel works out quickly."""
+    if "is plain" not in part.cache:
+        from .utils import _kind
+        part.cache["is plain"] = all(_kind(f) == "plain" for f in _faces(part))
+    return part.cache["is plain"]
+
+
+def _whole(part: _Part):
+    return part.plain
+
+
+def _skin(part: _Part, seen):
+    """The surface of what *seen* gives of a part, as clash.py takes it: as fine triangles."""
+    key = f"skin {seen.__name__}"
+    if key not in part.cache:
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+        from OCP.BRepMesh import BRepMesh_IncrementalMesh
+        from OCP.TopAbs import TopAbs_REVERSED
+        from .clash import FINE, Surface
+        from .utils import faces_of
+        from .viewmesh import _face_triangles
+        if seen is not _whole and seen(part) is part.plain:
+            return _skin(part, _whole)
+        copy = BRepBuilderAPI_Copy(seen(part), False, False).Shape()
+        BRepMesh_IncrementalMesh(copy, FINE, False, 0.4, True)
+        corners = [np.empty((0, 3, 3))]
+        for face in faces_of(copy):
+            points, triangles = _face_triangles(face, reversed_=face.Orientation() == TopAbs_REVERSED)[:2]
+            corners.append(points[triangles])
+        part.cache[key] = Surface(np.concatenate(corners))
+    return part.cache[key]
 
 
 def _size(part: _Part) -> float:
@@ -1590,11 +1896,10 @@ def _common(a, b, least: float) -> tuple[float, np.ndarray | None, np.ndarray | 
     """The volume two shapes share and its box, leaving out the film of a press fit and anything
     under *least* mm³."""
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
-    from OCP.BRepGProp import BRepGProp
-    from OCP.GProp import GProp_GProps
     from OCP.TopAbs import TopAbs_SOLID
     from OCP.TopExp import TopExp_Explorer
     from .build import _bounds, _volume
+    from .utils import surface_area
 
     op = BRepAlgoAPI_Common(a, b)
     if not op.IsDone() or op.Shape().IsNull():
@@ -1604,10 +1909,8 @@ def _common(a, b, least: float) -> tuple[float, np.ndarray | None, np.ndarray | 
     while it.More():
         piece = it.Current()
         volume = _volume(piece)
-        props = GProp_GProps()
-        BRepGProp.SurfaceProperties_s(piece, props)
         # Twice the volume over the surface is the thickness of a thin piece.
-        if volume > 1e-3 and 2 * volume / max(props.Mass(), 1e-9) > PRESS_FIT:
+        if volume > 1e-3 and 2 * volume / max(surface_area(piece), 1e-9) > PRESS_FIT:
             total += volume
             low, high = _bounds(piece)
             lo, hi = np.minimum(lo, low), np.maximum(hi, high)

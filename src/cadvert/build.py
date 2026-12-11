@@ -30,15 +30,24 @@ Conventions — the same ones the recipe tool tells models:
 from __future__ import annotations
 
 import math
+import time
+from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import numpy as np
+
+from .utils import each, volume_properties
 
 MAX_STEPS = 200
 MAX_COPIES = 500          # instances one step may make (points × pattern)
 MAX_LENGTH = 10_000.0     # mm; a part ten metres across is a typo, not a design
 MIN_LENGTH = 1e-3
 _EPS = 0.01               # how far a cutting tool starts above the surface it enters
+
+# Millimetres in one unit of the recipe being built: catalogue sizes (an M6 thread, a 608 bearing)
+# are fixed, so modules that make them divide by this, and the finished part is scaled by it.
+UNIT_MM: ContextVar[float] = ContextVar("UNIT_MM", default=1.0)
 
 _AXES = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
 # plane → (u axis, v axis, the third axis: offset and extrusion run along it)
@@ -51,20 +60,21 @@ _PLANES = {
 _SOLID_OPS = {"box", "cylinder", "cone", "sphere", "extrude", "revolve"}
 _COMMON = {"op", "id", "note", "repeat"}
 # Modules with steps of their own. Each has SOLIDS and EDITS ({op: its fields}), make(op, step)
-# → a solid (which then takes "mode" and "pattern" like any other) and edit(op, step, body,
+# → a solid (which then takes "mode", "pattern" and "mirror" like any other) and edit(op, step, body,
 # warnings, label) → the changed body. ``shapes`` also has PROFILES and outline().
-_MODULES = ("threads", "shapes")
+_MODULES = ("threads", "shapes", "named")
 _FIELDS = {
-    "box":      _COMMON | {"mode", "size", "center", "corner", "pattern"},
-    "cylinder": _COMMON | {"mode", "diameter", "radius", "height", "base", "axis", "pattern"},
+    "box":      _COMMON | {"mode", "size", "center", "corner", "pattern", "mirror"},
+    "cylinder": _COMMON | {"mode", "diameter", "radius", "height", "base", "axis", "pattern", "mirror"},
     "cone":     _COMMON | {"mode", "diameter1", "radius1", "diameter2", "radius2", "height",
-                           "base", "axis", "pattern"},
-    "sphere":   _COMMON | {"mode", "diameter", "radius", "center", "pattern"},
-    "extrude":  _COMMON | {"mode", "plane", "offset", "profile", "distance", "symmetric", "pattern"},
+                           "base", "axis", "pattern", "mirror"},
+    "sphere":   _COMMON | {"mode", "diameter", "radius", "center", "pattern", "mirror"},
+    "extrude":  _COMMON | {"mode", "plane", "offset", "profile", "distance", "symmetric", "pattern", "mirror"},
     "revolve":  _COMMON | {"mode", "plane", "offset", "profile", "axis", "axis_point", "angle",
-                           "pattern"},
+                           "pattern", "mirror"},
     "hole":     _COMMON | {"diameter", "radius", "at", "direction", "depth", "through",
-                           "counterbore", "countersink", "pattern"},
+                           "counterbore", "countersink", "pattern", "mirror",
+                           "thread", "threads", "thread_depth", "clearance", "hand", "for", "head"},
     "fillet":   _COMMON | {"radius", "edges"},
     "chamfer":  _COMMON | {"distance", "edges"},
     "shell":    _COMMON | {"thickness", "open"},
@@ -105,10 +115,34 @@ def step_fields(op) -> set | None:
     if op in _FIELDS:
         return _FIELDS[op]
     if module := _module_for("SOLIDS", op):
-        return _COMMON | {"mode", "pattern"} | module.SOLIDS[op]
+        return _COMMON | {"mode", "pattern"} | _mirrors(module) | module.SOLIDS[op]
     if module := _module_for("EDITS", op):
-        return _COMMON | module.EDITS[op]
+        return _COMMON | _mirrors(module) | module.EDITS[op]
     return None
+
+
+def _mirrors(module) -> set:
+    """Threads and gears take no "mirror": in one a right-hand thread is a left-hand one."""
+    return set() if module.__name__.endswith("threads") else {"mirror"}
+
+
+def ready(step, names: dict) -> tuple[str, list[dict]]:
+    """A step checked and with its formulas worked out: its op, and one copy or one for each value
+    of its "repeat"."""
+    from .formula import FormulaError, instances
+    if not isinstance(step, dict):
+        raise RecipeError("each step must be an object with an \"op\"")
+    op = step.get("op")
+    fields = step_fields(op)
+    if fields is None:
+        raise RecipeError(f"unknown op {op!r}; use one of {', '.join(step_names())}")
+    if unknown := set(step) - fields:
+        raise RecipeError(f"unknown field(s) {', '.join(sorted(unknown))}; "
+                          f"{op} takes {', '.join(sorted(fields - _COMMON))}")
+    try:
+        return op, instances(step, names)
+    except FormulaError as exc:
+        raise RecipeError(str(exc)) from None
 
 
 def step_names() -> list[str]:
@@ -131,12 +165,12 @@ class BuildResult:
 
 # ── Entry point ──────────────────────────────────────────────────────────────
 
-def build_part(recipe: dict, names: dict | None = None) -> BuildResult:
+def build_part(recipe: dict, names: dict | None = None, shapes: dict | None = None) -> BuildResult:
     """Build the solid a recipe describes. Raises RecipeError naming the step that failed.
 
-    *names* are parameters already worked out (an assembly's), which the recipe's own add to.
+    *names* are parameters already worked out (an assembly's), which the recipe's own add to, and
+    *shapes* are an assembly's named "shapes", as it gives them.
     """
-    from .formula import FormulaError, instances, read_params
     if not isinstance(recipe, dict):
         raise RecipeError("The recipe must be a JSON object with a \"steps\" list")
     steps = recipe.get("steps")
@@ -147,7 +181,20 @@ def build_part(recipe: dict, names: dict | None = None) -> BuildResult:
     units = str(recipe.get("units", "mm")).strip().lower()
     if units not in ("mm", "in"):
         raise RecipeError("\"units\" must be \"mm\" or \"in\"")
+    unit = UNIT_MM.set(25.4 if units == "in" else 1.0)
+    try:
+        return _build(recipe, steps, units, names, shapes)
+    finally:
+        UNIT_MM.reset(unit)
+
+
+def _build(recipe: dict, steps: list, units: str, names: dict | None, shapes: dict | None) -> BuildResult:
+    from . import named
+    from .formula import FormulaError, read_params
+    from .worker import doing
+
     name = str(recipe.get("name") or "Part").strip()[:80] or "Part"
+    within = f"{name}, " if names is not None else ""          # a part of an assembly
     try:
         names = {**(names or {}), **read_params(recipe.get("params"), names)}
     except FormulaError as exc:
@@ -155,36 +202,41 @@ def build_part(recipe: dict, names: dict | None = None) -> BuildResult:
 
     body = None
     warnings: list[str] = []
-    for i, step in enumerate(steps, start=1):
-        label = _label(i, step)
-        try:
-            if not isinstance(step, dict):
-                raise RecipeError("each step must be an object with an \"op\"")
-            op = step.get("op")
-            fields = step_fields(op)
-            if fields is None:
-                raise RecipeError(f"unknown op {op!r}; use one of {', '.join(step_names())}")
-            unknown = set(step) - fields
-            if unknown:
-                raise RecipeError(f"unknown field(s) {', '.join(sorted(unknown))}; "
-                                  f"{op} takes {', '.join(sorted(fields - _COMMON))}")
-            for s in instances(step, names):
-                body = _run_step(op, s, body, warnings, label)
-        except FormulaError as exc:
-            raise RecipeError(f"{label}: {exc}", step=i) from None
-        except RecipeError as exc:
-            raise RecipeError(f"{label}: {exc}", step=i) from None
-        except Exception as exc:          # OpenCascade's own failures
-            raise RecipeError(f"{label}: OpenCascade couldn't build this step ({_occ_message(exc)})",
-                              step=i) from None
+    apart: list[tuple] = []             # (step, the part before it, and after) where it came to more pieces
+    known = named.using(named.read(recipe.get("shapes"), named.read(shapes)), names, warnings)
+    try:
+        for i, step in enumerate(steps, start=1):
+            label = _label(i, step)
+            doing(within + label)
+            try:
+                op, copied = ready(step, names)
+                for s in copied:
+                    was, body = body, _run_step(op, s, body, warnings, label)
+                    named.built(op, s)
+                    added = (op in _SOLID_OPS or _module_for("SOLIDS", op)) and s.get("mode", "add") == "add"
+                    if added and was is not None and _count_solids(body) > _count_solids(was):
+                        apart.append((label, was, body))
+            except RecipeError as exc:
+                raise RecipeError(f"{label}: {exc}", step=i) from None
+            except Exception as exc:          # OpenCascade's own failures
+                raise RecipeError(f"{label}: OpenCascade couldn't build this step ({_occ_message(exc)})",
+                                  step=i) from None
+    finally:
+        named.done(known)
 
     if body is None:
         raise RecipeError("The recipe made no solid: start with box, cylinder, cone, sphere, "
                           "extrude or revolve")
+    if apart and _count_solids(body) > 1:
+        warnings += _still_apart(apart, body)
     if units == "in":
         body = _scale(body, 25.4)
     if not _is_valid(body):
         body = _fix(body)
+    if (at := _flaw(body)) is not None:
+        warnings.append(f"There is a flaw in the finished surface, about [{', '.join(f'{x:.4g}' for x in at)}]: two "
+                        "shapes probably all but touch or coincide there. Move one, or change its size, by a tenth of "
+                        "a millimetre or more.")
     solids = _count_solids(body)
     if solids > 1:
         warnings.append(f"The finished part is {solids} separate solids, not one piece.")
@@ -201,25 +253,28 @@ def write_step(shape, path, name: str = "Part") -> None:
 # ── Steps ────────────────────────────────────────────────────────────────────
 
 def _run_step(op: str, s: dict, body, warnings: list[str], label: str):
+    from . import threads
+    from .hardware import screw_hole
     module = None if op in _FIELDS else _module_for("SOLIDS", op)
     if op in _SOLID_OPS or op == "hole" or module:
         if op == "hole":
             if body is None:
                 raise RecipeError("there is no part yet to drill — add material first")
-            groups = _hole_tools(s, body)          # one group of tools per hole
+            s = screw_hole(s, UNIT_MM.get())
+            groups = _hole_tools(s, body, warnings, label)          # one group of tools per hole
             mode = "cut"
         else:
             groups = [[module.make(op, s) if module else _primitive(op, s)]]
             mode = s.get("mode", "add")
             if mode not in ("add", "cut", "intersect"):
                 raise RecipeError("\"mode\" must be \"add\", \"cut\" or \"intersect\"")
-        groups = _apply_pattern(groups, s.get("pattern"))
+        groups = copies(groups, s)
         tools = [t for g in groups for t in g]
         if body is None:
             if mode != "add":
                 raise RecipeError(f"the first step must add material, not {mode}")
-            return tools[0] if len(tools) == 1 else _boolean("add", tools[0], tools[1:])
-        before_v, before_n = _volume(body), _count_solids(body)
+            return tools[0] if len(tools) == 1 else _combined("add", tools[0], tools[1:])
+        before_v = _volume(body)
         if mode == "cut" and 1 < len(groups) <= 50:
             # A pattern that runs off the part still removes material overall; say which copies miss.
             missed = [k for k, g in enumerate(groups, start=1) if not _overlaps(body, g[0])]
@@ -227,16 +282,13 @@ def _run_step(op: str, s: dict, body, warnings: list[str], label: str):
                 warnings.append(f"{label}: {len(missed)} of {len(groups)} copies miss the part "
                                 f"(copies {', '.join(map(str, missed))}, counting in the order they were "
                                 f"listed or patterned).")
-        result = _boolean(mode, body, tools)
+        threaded = op == "hole" and threads.modelled(s, body)
+        result = threads.tap(body, groups, s) if threaded else _combined(mode, body, tools)
         after_v = _volume(result)
         scale = max(before_v, 1.0)
         if mode == "add":
             if after_v - before_v < 1e-6 * scale:
                 warnings.append(f"{label} added no material: it lies entirely inside the part.")
-            n = _count_solids(result)
-            if n > before_n:
-                warnings.append(f"{label} doesn't touch the rest of the part, which is now "
-                                f"{n} separate pieces.")
         elif mode == "cut":
             if after_v < 1e-6 * scale:
                 raise RecipeError("this cut removes the whole part")
@@ -251,16 +303,37 @@ def _run_step(op: str, s: dict, body, warnings: list[str], label: str):
     if body is None:
         raise RecipeError(f"{op} needs a part to work on — add material first")
     if op == "fillet":
-        return _fillet(body, _length(s, "radius"), s.get("edges", "all"))
+        return _fillet(body, _length(s, "radius"), s.get("edges", "all"), warnings, label)
     if op == "chamfer":
-        return _chamfer(body, _length(s, "distance"), s.get("edges", "all"))
+        return _chamfer(body, _length(s, "distance"), s.get("edges", "all"), warnings, label)
     if op == "shell":
-        return _shell(body, _length(s, "thickness"), s.get("open", []))
+        return _shell(body, _length(s, "thickness"), s.get("open", []), warnings, label)
     if op == "mirror":
         return _mirror(body, s)
     if module := _module_for("EDITS", op):
-        return module.edit(op, s, body, warnings, label)
+        twice = s.get("mirror")
+        s = {k: v for k, v in s.items() if k != "mirror"}
+        body = module.edit(op, s, body, warnings, label)
+        if twice is None:
+            return body
+        if "text" in s:
+            raise RecipeError("lettering can't be mirrored, or it would read backwards; write it with a second step")
+        flip = _mirroring(twice)               # the same done to the part's mirror image, and that turned back
+        return _turned_over(module.edit(op, s, _turned_over(body, flip), warnings, label), flip)
     raise RecipeError(f"unknown op {op!r}")
+
+
+def _still_apart(steps: list[tuple], finished) -> list[str]:
+    """What the steps that added a piece of its own get told, if no later step has joined it on."""
+    pieces, out = _solids(finished), []
+    for label, before, after in steps[:20]:
+        rest = max(_solids(before), key=_volume)
+        others = [p for p in pieces if not _overlaps(rest, p)]
+        added = [p for p in _solids(after)[:50] if not _overlaps(before, p)]
+        text = f"{label} doesn't touch the rest of the part."
+        if text not in out and any(_overlaps(other, p) for p in added for other in others):
+            out.append(text)
+    return out
 
 
 def _primitive(op: str, s: dict):
@@ -338,15 +411,22 @@ def _primitive(op: str, s: dict):
     raise RecipeError(f"unknown op {op!r}")
 
 
-def _hole_tools(s: dict, body) -> list[list]:
+def _hole_tools(s: dict, body, warnings: list[str] | None = None, label: str = "") -> list[list]:
     """Cylinders (and counterbore / countersink) to cut: one group per point in "at".
 
     Each tool starts on the point itself, so the hole's axis is placed exactly where the
-    recipe says (a feature list reads its position from there).
+    recipe says (a feature list reads its position from there). For a hole with a "thread" they
+    are the tap drill's; threads.tap then cuts the thread itself.
     """
     from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder
 
-    r = _radius(s)
+    from . import threads
+    if s.get("thread") is not None:
+        r = threads.drill_for(s, body, [] if warnings is None else warnings, label) / 2
+    elif extra := {"threads", "thread_depth", "clearance", "hand"} & set(s):
+        raise RecipeError(f"{', '.join(sorted(extra))} only go with a \"thread\", e.g. \"thread\": \"M6\"")
+    else:
+        r = _radius(s)
     direction = _direction(s.get("direction", "-z"), "direction")
     points = _points(s.get("at"), "at")
     through = s.get("through")
@@ -401,79 +481,294 @@ def _hole_tools(s: dict, body) -> list[list]:
     return groups
 
 
-def _fillet(body, radius: float, selector):
+def _fillet(body, radius: float, selector, warnings=None, label=""):
     from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
-    edges = _select_edges(body, selector)
-    mk = BRepFilletAPI_MakeFillet(body)
-    for e in edges:
-        mk.Add(radius, e)
-    try:
-        mk.Build()
-        ok = mk.IsDone()
-        shape = mk.Shape() if ok else None
-    except Exception:
-        ok, shape = False, None
-    if not ok or shape is None or not _is_valid(shape):
-        raise RecipeError(f"couldn't round {len(edges)} edge(s) with radius {radius:g} mm — the radius "
-                          "is probably larger than a face beside one of them; try a smaller radius or "
-                          "fewer edges")
-    return shape
+    return _ease_edges(BRepFilletAPI_MakeFillet, body, radius, selector, ("round", "radius"), warnings, label)
 
 
-def _chamfer(body, distance: float, selector):
+def _chamfer(body, distance: float, selector, warnings=None, label=""):
     from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer
-    edges = _select_edges(body, selector)
-    mk = BRepFilletAPI_MakeChamfer(body)
+    return _ease_edges(BRepFilletAPI_MakeChamfer, body, distance, selector, ("chamfer", "distance"), warnings, label)
+
+
+_EASE_TIME = 8.0            # seconds to spend finding out which edges are in the way
+
+
+def _ease_edges(tool, body, size: float, selector, words, warnings, label: str):
+    """Round or chamfer the edges picked. OpenCascade does all of them or none, so when it can't,
+    find the edges in the way: a few get the largest size that fits them, with a warning; if
+    it's most of them, the size was wrong and the message says which would do."""
+    verb, what = words
+    edges = _sharp_edges(body, _select_edges(body, selector))
+    if not edges:
+        raise RecipeError(f"there is nothing to {verb}: the surfaces beside these edges already run smoothly into "
+                          "each other")
+    chains = _edge_chains(tool, body, edges)
+    chains, pointed = _without_points(body, chains)
+    if not chains:
+        raise RecipeError(f"these edges run to the point where a freeform body's rounded or pointed end closes, and "
+                          f"OpenCascade can't {verb} them there. For the edge of a flat side, give the freeform step "
+                          f"the radius instead: \"flat\": {{\"bottom\": {size:g}}}")
+    if pointed and warnings is not None:
+        warnings.append(f"{label}: {len(pointed)} edge(s) that run to the closed end of a freeform body stayed as they "
+                        f"were, near {_middle(pointed[0])}. To round the edge of its flat side, give the freeform "
+                        f"step the radius: \"flat\": {{\"bottom\": {size:g}}}.")
+    shape, tight = _eased(tool, body, [(c, size) for c in chains])
+    if shape is not None:
+        return shape
+
+    until = time.monotonic() + _EASE_TIME
+    good, culprits = chains, []
+    while shape is None and len(chains) > 1 and time.monotonic() < until:
+        tight = tight or _in_the_way(tool, body, good, size, until)
+        culprits = culprits or [good[k] for k in tight]
+        good = [c for k, c in enumerate(good) if k not in tight]
+        if not tight or 2 * len(good) < len(chains):                # the size is wrong, not a few edges
+            break
+        shape, tight = _eased(tool, body, [(c, size) for c in good])
+    if shape is not None:
+        rest = [c for c in chains if not any(c is g for g in good)]
+        better, less = _largest(lambda r: _eased(tool, body, [(c, size) for c in good] + [(c, r) for c in rest])[0],
+                                size, until)
+        if warnings is not None:
+            places = ", ".join(_middle(c) for c in rest[:4]) + (" and others" if len(rest) > 4 else "")
+            did = f"got {less:g} mm, about the most that fits" if less else "stayed as they were"
+            warnings.append(f"{label}: {len(rest)} of the {len(chains)} edges can't take a {size:g} mm {what} and "
+                            f"{did}: near {places}.")
+        return shape if better is None else better
+    places = " and ".join(_middle(c) for c in (culprits or chains)[:2])
+    failed = f"couldn't {verb} {len(edges)} edge(s) with a {size:g} mm {what}"
+    failed += f" (the trouble is near {places})" if culprits else f" (near {places})"
+    _, less = _largest(lambda r: _eased(tool, body, [(c, r) for c in chains])[0], size, until)
+    if less:
+        raise RecipeError(f"{failed}: {less:g} mm is about the most that fits all of them. Use a smaller {what}, or "
+                          "fewer edges")
+    raise RecipeError(f"{failed}, or with a much smaller {what}: something beside them is too thin, or comes to a "
+                      "point. Choose fewer edges, or do this before the steps that make the small faces")
+
+
+def _sharp_edges(body, edges: list) -> list:
+    """The edges where the surface really turns a corner."""
+    from OCP.BRepLib import BRepLib
+    from OCP.GeomAbs import GeomAbs_C0
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+
+    owners = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(body, TopAbs_EDGE, TopAbs_FACE, owners)
+    sharp = []
     for e in edges:
-        mk.Add(distance, e)
+        faces = [TopoDS.Face_s(f) for f in each(owners.FindFromKey(e))]
+        if len(faces) == 2 and BRepLib.ContinuityOfFaces_s(e, *faces, math.radians(1)) == GeomAbs_C0:
+            sharp.append(e)
+    return sharp
+
+
+def _without_points(body, chains: list) -> tuple[list, list]:
+    """The chains that can be tried, and those that run to a freeform face's point: there a radius
+    that nearly fits keeps OpenCascade busy for minutes."""
+    from OCP.TopExp import TopExp
+    from OCP.TopoDS import TopoDS
+    points = _freeform_tips(body)
+
+    def pointed(chain) -> bool:
+        ends = [end(TopoDS.Edge_s(e)) for e in chain for end in (TopExp.FirstVertex_s, TopExp.LastVertex_s)]
+        return any(v.IsSame(p) for v in ends for p in points)
+    return [c for c in chains if not pointed(c)], [c for c in chains if pointed(c)]
+
+
+def _edge_chains(tool, body, edges: list) -> list[list]:
+    """The edges in runs that go smoothly on from one another, which can only be done together."""
+    mk, chains = tool(body), {}
+    for e in edges:
+        try:
+            if not mk.Contour(e):
+                mk.Add(1.0, e)
+            chains.setdefault(mk.Contour(e) or -len(chains) - 1, []).append(e)
+        except Exception:                                   # it can't start on this edge at all
+            chains[-len(chains) - 1] = [e]
+    return list(chains.values())
+
+
+def _in_the_way(tool, body, chains: list, size: float, until: float) -> list[int]:
+    """Which chains stop the rest being done, when OpenCascade doesn't say: those that can't be
+    done even alone, or else any that can't be done beside another, along with that other (the
+    two edges at the end of a thin rib)."""
+    def fails(*picked):
+        return time.monotonic() < until and _eased(tool, body, [(chains[k], size) for k in picked])[0] is None
+    if alone := [k for k in range(len(chains)) if fails(k)]:
+        return alone
+    kept, tight = [], set()
+    for k in range(len(chains)):
+        if fails(*kept, k):
+            tight |= {k, *(j for j in kept if fails(j, k))}
+        else:
+            kept.append(k)
+    return sorted(tight)
+
+
+def _eased(tool, body, work: list):
+    """The body with each chain of edges done at its size and [], or None and which of them were
+    in the way as far as OpenCascade can tell."""
+    try:
+        mk = tool(body)
+        at = {}
+        for k, (chain, size) in enumerate(work):
+            for e in chain:
+                if not mk.Contour(e):
+                    mk.Add(size, e)
+                at[mk.Contour(e)] = k
+    except Exception:
+        return None, []
     try:
         mk.Build()
-        ok = mk.IsDone()
-        shape = mk.Shape() if ok else None
+        shape = mk.Shape() if mk.IsDone() else None
     except Exception:
-        ok, shape = False, None
-    if not ok or shape is None or not _is_valid(shape):
-        raise RecipeError(f"couldn't chamfer {len(edges)} edge(s) by {distance:g} mm — the chamfer is "
-                          "probably wider than a face beside one of them; try a smaller distance or "
-                          "fewer edges")
-    return shape
+        shape = None
+    if shape is not None and not shape.IsNull() and _is_valid(shape) and _volume(shape) > 0:
+        return shape, []
+    faulty = [mk.FaultyContour(k) for k in range(1, mk.NbFaultyContours() + 1)] if hasattr(mk, "FaultyContour") else []
+    return None, sorted({at[c] for c in faulty if c in at})
 
 
-def _shell(body, thickness: float, open_faces):
+def _largest(attempt, size: float, until: float):
+    """What *attempt* makes at the largest size below *size* that works, and that size rounded
+    down to two figures; (None, 0) if not even a tenth of it does."""
+    best, low, high = None, 0.0, size
+    for _ in range(7):
+        middle = (low + high) / 2
+        if middle < size / 10 or time.monotonic() > until:
+            break
+        shape = attempt(middle)
+        if shape is None:
+            high = middle
+        else:
+            best, low = shape, middle
+    if best is None:
+        return None, 0.0
+    step = 10.0 ** (math.floor(math.log10(low)) - 1)
+    tidy = round(math.floor(low / step + 1e-9) * step, 6)
+    shape = attempt(tidy)
+    return (best, round(low, 4)) if shape is None else (shape, tidy)
+
+
+def _middle(chain: list) -> str:
+    p = _edge_info(chain[len(chain) // 2])["samples"][8]
+    return f"[{', '.join(f'{v:.4g}' for v in np.round(p, 2) + 0.0)}]"
+
+
+def _shell(body, thickness: float, open_faces, warnings=None, label=""):
+    """Hollow the part, leaving a wall and whichever flat faces are named open."""
+    from . import named
+    faces = _select_faces(body, open_faces) if open_faces else []
+    flowing = bool(_freeform_tips(body))                    # which OpenCascade doesn't survive trying
+    if not flowing and (shape := _hollowed(body, thickness, faces)) is not None:
+        return shape
+    if flowing or any(op in ("freeform", "loft", "shape") for op, _ in named.so_far()):
+        said: list[str] = []
+        try:
+            shape = named.hollow(body, named.so_far(), thickness, faces, said, label)
+            if _is_valid(shape) and 0 < _volume(shape) < _volume(body):
+                if warnings is not None:
+                    warnings += said
+                return shape
+            why = "the space inside it came out wrong"
+        except RecipeError as exc:
+            why = str(exc)
+        if flowing:
+            raise RecipeError(f"couldn't hollow this part: {why}. Or give the step that makes the shape (freeform, loft, "
+                              "sweep) a \"wall\", which hollows it as it is made")
+    _, less = _largest(lambda t: _hollowed(body, t, faces), thickness, time.monotonic() + _EASE_TIME)
+    if less:
+        raise RecipeError(f"couldn't hollow the part with {thickness:g} mm walls: {less:g} mm is about the most that "
+                          "works. Often a fillet is smaller than the wall: shell first and add small fillets after")
+    raise RecipeError(f"couldn't hollow the part with {thickness:g} mm walls, or thinner ones. Shell a simpler shape, "
+                      "before its fillets and small features; give a freeform, loft or sweep step a \"wall\" instead; "
+                      "or cut the cavity out with a second, smaller shape")
+
+
+def _hollowed(body, thickness: float, faces: list):
+    from OCP.BRepOffset import BRepOffset_Skin
     from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeThickSolid
+    from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Intersection
     from OCP.TopTools import TopTools_ListOfShape
 
-    faces = _select_faces(body, open_faces) if open_faces else []
     removed = TopTools_ListOfShape()
     for f in faces:
         removed.Append(f)
-    mk = BRepOffsetAPI_MakeThickSolid()
-    try:
-        mk.MakeThickSolidByJoin(body, removed, -thickness, 1e-3)
-        mk.Build()
-        ok = mk.IsDone()
-        shape = mk.Shape() if ok else None
-    except Exception:
-        ok, shape = False, None
-    if not ok or shape is None or not _is_valid(shape) or _volume(shape) <= 0:
-        raise RecipeError(f"couldn't hollow the part with {thickness:g} mm walls — the wall may be "
-                          "thicker than a feature allows, or a fillet is smaller than the wall; shell "
-                          "before adding small fillets")
-    return _unify(shape)
+    full = _volume(body)
+    for join in (GeomAbs_Arc, GeomAbs_Intersection):        # rounds the cavity's corners, or not
+        try:
+            mk = BRepOffsetAPI_MakeThickSolid()
+            mk.MakeThickSolidByJoin(body, removed, -thickness, 1e-3, BRepOffset_Skin, False, False, join, False)
+            mk.Build()
+            shape = mk.Shape() if mk.IsDone() else None
+        except Exception:
+            continue
+        # It sometimes hands back the part untouched, or a wall with a hole in it.
+        if (shape is not None and not shape.IsNull() and _is_valid(shape) and _count_solids(shape) == _count_solids(body)
+                and 0 < _volume(shape) < full * (1 - 1e-6)):
+            return _unify(shape)
+    return None
+
+
+def _freeform_tips(body) -> list:
+    """The points that freeform faces close to."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_BezierSurface, GeomAbs_BSplineSurface
+    from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+    from OCP.TopExp import TopExp, TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    tips, faces = [], TopExp_Explorer(body, TopAbs_FACE)
+    while faces.More():
+        face = TopoDS.Face_s(faces.Current())
+        if BRepAdaptor_Surface(face, False).GetType() in (GeomAbs_BSplineSurface, GeomAbs_BezierSurface):
+            edges = TopExp_Explorer(face, TopAbs_EDGE)
+            while edges.More():
+                edge = TopoDS.Edge_s(edges.Current())
+                if BRep_Tool.Degenerated_s(edge):
+                    tips.append(TopExp.FirstVertex_s(edge))
+                edges.Next()
+        faces.Next()
+    return tips
 
 
 def _mirror(body, s: dict):
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    return _combined("add", body, [_turned_over(body, _mirroring(s))])
+
+
+def _mirroring(v):
+    """The mirror a plane stands for: "XZ", or {"plane": "XZ", "offset": 20}."""
     from OCP.gp import gp_Trsf
-    plane, offset = _plane(s)
+    v = {"plane": v} if isinstance(v, str) else v
+    if not isinstance(v, dict) or "plane" not in v or set(v) - {"op", "id", "note", "plane", "offset"}:
+        raise RecipeError("\"mirror\" is the plane to mirror in: \"XZ\", or {\"plane\": \"XZ\", \"offset\": 20}")
+    plane, offset = _plane(v)
     normal = np.array(_PLANES[plane][2])
     t = gp_Trsf()
     t.SetMirror(_ax2(normal * offset, normal))
-    copy = BRepBuilderAPI_Transform(body, t, True).Shape()
-    return _boolean("add", body, [copy])
+    return t
+
+
+def _turned_over(shape, mirroring):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    return BRepBuilderAPI_Transform(shape, mirroring, True).Shape()
 
 
 # ── Patterns ─────────────────────────────────────────────────────────────────
+
+def copies(groups: list[list], s: dict) -> list[list]:
+    """A step's groups of tools, wherever its "pattern" puts them and then its "mirror"."""
+    groups = _apply_pattern(groups, s.get("pattern"))
+    if s.get("mirror") is None:
+        return groups
+    flip = _mirroring(s["mirror"])
+    return groups + [[_turned_over(tool, flip) for tool in group] for group in groups]
+
 
 def _apply_pattern(groups: list[list], pattern) -> list[list]:
     """Each group of tools copied to every place the pattern names (the first copy is the
@@ -570,7 +865,7 @@ def _profile_face(profile, plane: str, offset: float):
 
 
 def _outline_face(p: dict, kind: str, plane: str, offset: float):
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
     from OCP.gp import gp_Circ
 
     u, v, n = (np.array(a) for a in _PLANES[plane])
@@ -735,7 +1030,7 @@ def _select_edges(body, selector) -> list:
         e = TopoDS.Edge_s(emap.FindKey(k))
         if BRep_Tool.Degenerated_s(e):
             continue
-        faces = owners.FindFromKey(e)
+        faces = each(owners.FindFromKey(e))
         distinct = []
         for f in faces:
             if not any(f.IsSame(g) for g in distinct):
@@ -894,7 +1189,7 @@ def _plane_of(face):
 
 # ── Shape helpers ────────────────────────────────────────────────────────────
 
-def _boolean(mode: str, body, tools: list):
+def _boolean(mode: str, body, tools: list, fuzzy: float = 0.0):
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
     from OCP.TopTools import TopTools_ListOfShape
 
@@ -907,10 +1202,130 @@ def _boolean(mode: str, body, tools: list):
         tl.Append(t)
     op.SetArguments(args)
     op.SetTools(tl)
+    op.SetRunParallel(True)
+    op.SetNonDestructive(True)                      # the same shapes may be used again
+    if fuzzy:
+        op.SetFuzzyValue(fuzzy)
     op.Build()
     if not op.IsDone():
         raise RecipeError(f"the {'union' if mode == 'add' else mode} failed in OpenCascade")
     return _unify(op.Shape())
+
+
+def _combined(mode: str, body, tools: list):
+    """The same, checked. Now and then OpenCascade hands back a part untouched, or with a piece
+    lost, where faces of the two all but coincide. What comes out is compared with what went in,
+    and tried again with the tools given a little play, or moved by next to nothing."""
+    result = _boolean(mode, body, tools)
+    if not (wrong := _wrong(mode, body, tools, result)):
+        return result
+    if wrong == "flaw" and _flaw(body) is not None:             # it was there before
+        return result
+    for fuzzy, nudge in ((1e-5, 0.0), (1e-4, 0.0), (0.0, 2e-3), (1e-5, -3e-3), (0.0, 9e-3), (0.0, 0.04)):
+        moved = [_translate(t, np.array([0.61, 0.53, 0.59]) * nudge) for t in tools] if nudge else tools
+        again = _boolean(mode, body, moved, fuzzy)
+        if not _wrong(mode, body, tools, again):
+            return again
+    if wrong == "nothing":
+        raise RecipeError(f"OpenCascade can't {mode} this, though it does reach the part: a face of it probably all but "
+                          "coincides with one of the part's. Move it, or change its size, by a tenth of a millimetre")
+    return result
+
+
+def _wrong(mode: str, body, tools: list, result) -> str | None:
+    """What is impossible about the outcome of a boolean, if anything."""
+    v, after, most = _volume(body), _volume(result), sum(_volume(t) for t in tools)
+    least = 1e-6 * max(v, 1.0)
+    if mode == "intersect":
+        return "size" if after > v + least else None if after > least else (
+            "nothing" if _meet(body, tools, True) else None)
+    change = after - v if mode == "add" else v - after
+    if not -least <= change <= most + least:
+        return "size"
+    if change < least and _meet(body, tools, mode == "cut"):
+        return "nothing"
+    if not _is_valid(result):
+        return "invalid" if _is_valid(body) else None
+    return "flaw" if _flaw(result) is not None else None
+
+
+def _flaw(shape) -> np.ndarray | None:
+    """A place where the surface of a freeform body has a hole in it or doubles back, though its
+    faces and edges are all in order on paper. A coarse mesh shows it in a moment: it doesn't
+    close, or holds quite another volume than the body says it does."""
+    from .shapes import _faces
+    if not any(_is_flowing(f) for f in _faces(shape)):
+        return None
+    lo, hi = _bounds(shape)
+    middle, said = (lo + hi) / 2, _volume(shape)
+    off = math.inf
+    for fine in (1.5e-3, 3e-4):                         # a thin blade needs the finer one to tell
+        net = _coarse_net(shape, max(float(np.linalg.norm(hi - lo)) * fine, 1e-3))
+        tris = net.triangles
+        if not len(tris):
+            return middle
+        edges, used = np.unique(np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1),
+                                axis=0, return_counts=True)
+        loose = edges[used == 1]
+        if len(loose) > 4:                              # (the odd triangle goes missing in a sound one)
+            return net.positions[loose[0, 0]]
+        q = net.positions[tris] - middle
+        before, off = off, abs(float(np.einsum("ij,ij->", q[:, 0], np.cross(q[:, 1], q[:, 2]))) / 6 - said)
+        if off < 0.03 * abs(said) or off < 0.5 * before < math.inf:
+            return None
+    return middle
+
+
+def _coarse_net(shape, off: float):
+    """Triangles no further than *off* from a shape's surface, joined up where they meet."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopAbs import TopAbs_REVERSED
+
+    from .export import Body, weld
+    from .shapes import _faces
+    from .viewmesh import _face_triangles
+    copy = BRepBuilderAPI_Copy(shape, True, False).Shape()
+    BRepMesh_IncrementalMesh(copy, off, False, 0.6, True)
+    pts, tris, n = [np.zeros((0, 3))], [np.zeros((0, 3), int)], 0
+    for f in _faces(copy):
+        p, t, _ = _face_triangles(f, reversed_=f.Orientation() == TopAbs_REVERSED)
+        pts.append(p), tris.append(np.asarray(t, int).reshape(-1, 3) + n)
+        n += len(p)
+    pts = np.concatenate(pts)
+    return weld(Body("", pts, np.concatenate(tris), np.zeros((len(pts), 3)), None))
+
+
+def _is_flowing(face) -> bool:
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import (GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus)
+    return BRepAdaptor_Surface(face, False).GetType() not in (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone,
+                                                              GeomAbs_Sphere, GeomAbs_Torus)
+
+
+def _meet(body, tools: list, inside: bool) -> bool:
+    """Whether a point can be found that is well inside one of the tools, and *inside* the part (or
+    outside it): slower to ask than a boolean, but never wrong about yes."""
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_IN, TopAbs_OUT
+    part = BRepClass3d_SolidClassifier(body)
+    lo, hi = _bounds(body)
+    rng = np.random.default_rng(1)
+    for tool in tools[:20]:
+        a, b = _bounds(tool)
+        if inside:
+            a, b = np.maximum(a, lo), np.minimum(b, hi)
+        if np.any(b - a < 1e-3):
+            continue
+        look = BRepClass3d_SolidClassifier(tool)
+        for p in a + (b - a) * rng.random((max(120 // len(tools), 20), 3)):
+            look.Perform(_pnt(p), 1e-3)
+            if look.State() != TopAbs_IN:
+                continue
+            part.Perform(_pnt(p), 1e-3)
+            if part.State() == (TopAbs_IN if inside else TopAbs_OUT):
+                return True
+    return False
 
 
 def _overlaps(body, tool) -> bool:
@@ -943,22 +1358,32 @@ def _is_valid(shape) -> bool:
     return BRepCheck_Analyzer(shape).IsValid()
 
 
+_measured: deque = deque(maxlen=4)
+
+
 def _volume(shape) -> float:
-    from OCP.BRepGProp import BRepGProp
-    from OCP.GProp import GProp_GProps
-    props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, props)
-    return abs(props.Mass())
+    """Remembered for the last few shapes: each step measures the part before and after, and on
+    a freeform part that takes as long as the step itself."""
+    for known, volume in tuple(_measured):
+        if known.IsSame(shape):
+            return volume
+    volume = abs(volume_properties(shape).Mass())
+    _measured.append((shape, volume))
+    return volume
 
 
 def _count_solids(shape) -> int:
+    return len(_solids(shape))
+
+
+def _solids(shape) -> list:
     from OCP.TopAbs import TopAbs_SOLID
     from OCP.TopExp import TopExp_Explorer
-    n, ex = 0, TopExp_Explorer(shape, TopAbs_SOLID)
+    out, ex = [], TopExp_Explorer(shape, TopAbs_SOLID)
     while ex.More():
-        n += 1
+        out.append(ex.Current())
         ex.Next()
-    return n
+    return out
 
 
 def _bounds(shape):

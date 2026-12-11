@@ -546,6 +546,27 @@ def test_a_clash_repeated_is_said_once():
     assert "in 3 places" in said
 
 
+def test_pairs_there_was_no_time_for_are_named(monkeypatch):
+    monkeypatch.setattr("cadvert.assemble.CHECK_SECONDS", -1.0)
+    built = build_assembly(COVER)
+    said, = built.warnings
+    assert "Base with Cover" in said and "Cover with Socket head screw M6x12" in said
+    assert said.count("Cover with Socket head screw M6x12") == 1        # both screws, said once
+
+
+def test_curved_shells_are_checked_in_no_time():
+    def vase(wall):
+        return {"steps": [{"op": "loft", "sections": [
+            {"plane": "XY", "offset": z, "profile": {"type": "circle", "diameter": d - 2 * wall}}
+            for z, d in ((0, 40), (30, 70), (60, 50), (90, 64))]}]}
+    parts = {"one": vase(0), "other": vase(3)}
+    inside = build_assembly({"parts": {**parts, "one": {"steps": [*vase(0)["steps"], {
+        **vase(2.8)["steps"][0], "mode": "cut"}]}}, "place": [{"part": "one"}, {"part": "other"}]})
+    assert not inside.warnings                              # 0.2 mm of room, and near enough to touch
+    said, = build_assembly({"parts": parts, "place": [{"part": "one"}, {"part": "other", "at": [40, 0, 5]}]}).warnings
+    assert "run into each other by" in said
+
+
 def test_fits_are_not_clashes():
     for pin, hole in ((5.06, "tapped"), (6.6, "clear"), (10, "side")):           # pressed, pushed, turned
         _, built = _put({"part": "pin", "to": f"block.{hole}"}, {"pin": _cylinder(pin, 12)})
@@ -631,3 +652,43 @@ def test_nonsense_is_refused_in_plain_words(junk):
     with pytest.raises(RecipeError) as caught:
         build_assembly(junk)
     assert "object has no" not in str(caught.value) and "unhashable" not in str(caught.value)
+
+
+@pytest.mark.parametrize("place, says", [({"to": []}, "names no point"), ({"pattern": {"type": [0]}}, "linear"),
+                                         ({"pattern": {"type": {}}}, "polar")])
+def test_a_placement_of_the_wrong_kind_is_explained(place, says):
+    with pytest.raises(RecipeError, match=says):
+        build_assembly({"parts": {"a": {"steps": [{"op": "box", "size": [10, 10, 10]}]}}, "place": [{"part": "a"}, {"part": "a", **place}]})
+
+
+BODY = {"op": "freeform", "axis": "x", "top": [[0, 22], [40, 32], [100, 14]], "bottom": 0, "width": [[0, 50], [50, 60], [100, 46]],
+        "flat": "bottom", "shape": 2.6, "start": "round", "end": "round"}
+WINDOW = {"type": "rect", "size": [20, 16], "center": [70, 0], "corner_radius": 3}
+
+
+def _height(made):
+    from cadvert.utils import extent
+    return extent(made.shape)["Z"][1]
+
+
+def test_parts_made_from_one_named_shape_fit_each_other():
+    recipe = {"shapes": {"outer": BODY}, "parts": {
+        "shell": {"steps": [{"op": "shape", "name": "outer"}, {"op": "shape", "name": "outer", "inset": 2, "open": ["bottom"], "mode": "cut"},
+                            {"op": "emboss", "from": "+z", "profile": WINDOW, "depth": 4}]},
+        "button": {"steps": [{"op": "panel", "of": "outer", "from": "+z", "profile": WINDOW, "thickness": 2, "gap": 0.2}]}},
+        "place": [{"part": "shell"}, {"part": "button"}]}
+    made = build_assembly(recipe)
+    assert not [w for w in made.warnings if "run into" in w]
+    from cadvert.revise import revise
+    taller = revise(recipe, {"update": True, "shapes": {"outer": {**BODY, "top": [[0, 22], [40, 40], [100, 20]]}}})
+    assert taller["parts"] == recipe["parts"] and _height(build_assembly(taller)) > _height(made) + 5
+
+
+@pytest.mark.parametrize("hole", [{"diameter": 4}, {"thread": "M4"}, {"for": "M4"}])
+def test_a_screw_goes_to_both_holes_of_a_mirrored_step(hole):
+    made = build_assembly({"parts": {
+        "plate": {"steps": [{"op": "box", "size": [60, 20, 10]}, {"op": "hole", "id": "h", "at": [20, 0, 10], "mirror": "YZ", **hole}]},
+        "pin": {"steps": [{"op": "cylinder", "diameter": 3, "height": 8, "base": [0, 0, -8]}, {"op": "cylinder", "diameter": 8, "height": 2}]}},
+        "place": [{"part": "plate"}, {"part": "pin", "to": "plate.h"}]})
+    assert sorted(round(p["at"][0], 3) for p in made.components if p["name"] == "Pin") == [-20, 20]
+    assert not made.warnings

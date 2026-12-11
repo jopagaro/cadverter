@@ -20,7 +20,7 @@ import copy
 from .build import RecipeError
 
 # Objects merged name by name; null takes a name out again.
-_MERGED = ("params", "project", "parts")
+_MERGED = ("params", "shapes", "project", "parts")
 
 
 def revise(current: dict | None, change: dict) -> dict:

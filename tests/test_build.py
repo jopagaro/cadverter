@@ -143,6 +143,23 @@ def test_steps_that_do_nothing_are_warned_about():
     assert "1 of 4 copies miss" in partly.warnings[0]
 
 
+def test_pieces_are_loose_only_if_nothing_joins_them_in_the_end():
+    rim = {"op": "cylinder", "diameter": 40, "height": 8}
+    hollow = {"op": "cylinder", "diameter": 34, "height": 8, "mode": "cut"}
+    hub, spoke = {"op": "cylinder", "diameter": 8, "height": 8}, {"op": "box", "size": [36, 3, 8]}
+    wheel = build_part({"steps": [rim, hollow, hub, spoke]})
+    assert wheel.solids == 1 and wheel.warnings == []
+    loose = build_part({"steps": [rim, hollow, hub]})
+    assert loose.solids == 2
+    assert [w for w in loose.warnings if "Step 3 (cylinder) doesn't touch the rest of the part" in w]
+    # One of two is joined; only the other is spoken of.
+    pads = [{"op": "cylinder", "id": name, "diameter": 4, "height": 8, "base": [x, 0, 0]}
+            for name, x in (("near", 30), ("far", 60))]
+    half = build_part({"steps": [rim, *pads, {"op": "box", "size": [14, 3, 8], "corner": [18, -1.5, 0]}]})
+    assert half.solids == 2 and len([w for w in half.warnings if "doesn't touch" in w]) == 1
+    assert "'far'" in half.warnings[0]
+
+
 def test_limits_stop_runaway_recipes():
     with pytest.raises(RecipeError, match="limit"):
         build_part({"steps": [
