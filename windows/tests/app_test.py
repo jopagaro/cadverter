@@ -3,8 +3,8 @@
     python windows/tests/app_test.py %LOCALAPPDATA%\\CADVERT\\CADVERT.exe windows/build/screenshots
 
 Opens a CAD file from the command line as Explorer does, saves an API key, asks about the part,
-designs one, changes it, exports it through the Save As dialog, makes a drawing, opens a file
-while the app is running, and checks that closing the app leaves nothing behind.
+designs one, changes it, exports it through the Save As dialog, designs an assembly, makes a
+drawing and a set of plans, opens a file while the app is running, and checks that closing the app leaves nothing behind.
 
 A stand-in plays the AI (stub_model.py), so it costs nothing. Needs playwright (no browser: it
 drives the app's own WebView2) and pywinauto. Meant for a clean machine: it overwrites the
@@ -118,18 +118,36 @@ def use(page: Page, pictures: Path, export=None) -> None:
         export("Plate josé.stl")
         ok("exported it through the Save As dialog")
 
+    page.click("[data-design=part]")
+    ask(page, "An assembly: a box with a lid")
+    expect(page.locator("#partsTitle")).to_have_text("4 parts, 3 different")
+    expect(page.locator("#parts")).to_contain_text("Socket head screw M4x10")
+    page.fill("#explode", "60")
+    picture(page, pictures, "5-assembly")
+    ok("designed an assembly")
+
     page.click("[data-design=drawing]")
     expect(page.locator("#chat")).to_contain_text("New drawing.")
     ask(page, "A gasket")
     expect(page.locator("#viewSize")).to_have_text("A4 landscape at 1:1")
-    picture(page, pictures, "5-drawing")
+    picture(page, pictures, "6-drawing")
     ok("made a 2D drawing")
+
+    page.click("[data-design=drawing]")
+    ask(page, "Plans for a cabin")
+    expect(page.locator("#sheetList option")).to_have_count(3)
+    expect(page.locator("#viewSize")).to_contain_text("A3")
+    picture(page, pictures, "7-plans")
+    page.click("#sheetNext")
+    expect(page.locator("#sheetList")).to_have_value("1")
+    picture(page, pictures, "8-elevation")
+    ok("made a set of plans and turned its pages")
 
     page.set_input_files("#fileInput", {"name": "bracket.dxf", "mimeType": "image/vnd.dxf", "buffer": DXF})
     expect(page.locator("#chat")).to_contain_text("bracket.dxf is open: 5 entities, 3 layers.", timeout=30_000)
     expect(page.locator("#viewSize")).to_have_text("100 × 60 units")
     ask(page, "What are the hole diameters?")
-    picture(page, pictures, "6-dxf")
+    picture(page, pictures, "9-dxf")
     ok("opened a DXF and asked about it")
 
 

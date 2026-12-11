@@ -11,6 +11,10 @@
   error. The lists themselves were two generations stale (GPT-4o, GPT-4.1) and are now
   current on both sides, including Claude Fable 5.1.
 
+- **Designing with an OpenAI key.** OpenAI refuses a request in which a tool's description is longer than
+  1,024 characters, and the design tools' were ten times that. Their instructions are now part of the
+  system message for OpenAI's models.
+
 ### Added
 
 - **Design a part from a description.** `POST /design` starts a session with no file; its
@@ -21,7 +25,45 @@
   result, each build streams a `part` event to the client, and the part exports as STEP
   named after itself. Nothing the model writes is run as code: `cadvert.build` checks every
   step against a fixed vocabulary and reports the step that failed and why. In the app:
-  Design a new part (sidebar, empty state, File ▸ Design a New Part, ⇧⌘N).
+  New part or assembly (sidebar, empty state, File menu, ⇧⌘N).
+- **Real threads, gears and springs.** Tapped holes and threaded rods with the thread itself modelled:
+  metric, inch, trapezoidal, Acme, pipe and bottle-neck, with several starts, left-handed, and with
+  clearance for printing. A hole can be made `"for": "M5"`, with its head counterbored or
+  countersunk at the standard sizes. Keyways and circlip grooves come at theirs. Spur, helical, herringbone and ring gears and racks with true
+  involute teeth, springs, and any profile wound along a helix.
+- **Flowing shapes.** `freeform` makes a body from its silhouettes (the top line, the bottom line, the
+  width), such as a mouse, a car or a tool handle, solid or with an even wall; `loft` and `sweep` run
+  through sections or along a path; extrusions can taper, twist and end in a dome; profiles can be
+  splines, ellipses and airfoils; a part's top can be a curved surface. Lettering, windows, buttons
+  and split lines are pressed into a curved body or raised from it, following its curves. `shell` hollows
+  a body joined from several of them, and `"shapes"` names one to use again: smaller by a wall to
+  hollow it, or a piece of its skin as the button that fits its opening.
+- **Assemblies.** A design session also offers `build_assembly`: each part is described once and
+  placed any number of times, by coordinates or, better, by a point of another part: a screw to
+  a hole, a lid to the top of its box. `"spin": "fit"` turns a lid until its thread engages, or a gear
+  until its teeth mesh. Screws, bolts, nuts, washers, dowel pins, keys, circlips, threaded
+  inserts, ball bearings and stepper motors come from a catalogue at their real sizes, metric and
+  inch. It warns about parts that run into each other, threads that are out of step, a screw in a
+  hole that is neither tapped for it nor lets it past, and parts that nothing holds. The STEP
+  file has the product tree with names, colours and materials, and assemblies that are opened
+  show the colours of their file.
+- **Sets of drawings.** A drawing session also offers `make_drawing_set`: many numbered sheets
+  with one title block, from one recipe. A building is described once, as levels, walls,
+  openings, rooms, stairs, a roof and a foundation, and gives its floor plans, elevations,
+  sections, roof, foundation, electrical and site plans, the door, window and room schedules and
+  a cover with the index, so that they agree with each other. It is checked the way a plan
+  checker would: a bedroom without an escape window, a stair that is too steep, a door that opens
+  into furniture. Sets export as one PDF, or as a ZIP of DXF files; single drawings export as PDF
+  too.
+- **Named sizes, formulas and repeats** in every recipe: `"params": {"w": 80}`, then `"=w/2"`, and
+  a step or a run of points repeated over a counter. Formulas are arithmetic, worked out by
+  cadvert itself.
+- **Changes by difference.** `"update": true` sends only what is different, down to one step of one
+  part, so a change to a large design takes seconds instead of minutes.
+- **The model sees what it built:** a picture from five sides and one view cut open, through any
+  plane it asks for, or from any direction and close up on one place or one part.
+- Builds run in a process of their own, so one that goes wrong inside OpenCascade, or never ends,
+  is stopped and reported, and the app carries on.
 - **Make a 2D drawing from a description.** `POST /design` with `{"kind": "drawing"}` starts
   a drawing session whose chat offers a `make_drawing` tool: a JSON recipe of lines,
   polylines with arcs, rectangles, circles, arcs, ellipses, slots, polygons, walls, centre
@@ -32,9 +74,8 @@
   follow the drawing's scale. The model reads back the DXF analysis and is warned about
   steps drawn far from the rest, labels printed over one another, and odd hatch spacing.
   `GET /drawing/{id}` returns the drawing as vector paths for a client to show; exports are
-  DXF and SVG. In the app: Make a 2D drawing (sidebar, empty state, File ▸ Make a New
-  Drawing, ⌥⌘N), a 2D view with pan, zoom and fit that follows light and dark mode, and a
-  Drawing Info card.
+  PDF, DXF and SVG. In the app: New drawing or plans (sidebar, empty state, File menu, ⌥⌘N), a 2D
+  view with pan, zoom and fit that follows light and dark mode, and a Drawing Info card.
 - **Drawings look drafted.** Layers get the pens, colours and line types their names call for;
   dimensions take rows of their own beside each view, chains included, and hole callouts and
   radius labels find a clear place; titled views on a sheet move apart to make room for them.
@@ -44,6 +85,23 @@
   what is known, and feet drawings read in feet and inches at imperial scales. The model is
   shown a picture of each drawing, so it can correct what numbers don't tell it. Both apps show
   a sheet as white paper, with pens to scale.
+- **Machine drawings.** Several views on a sheet, each at its own scale and in line with the one it is
+  projected from; details cut out of a view by themselves; limits and fits on
+  dimensions; surface finish, datums, geometric tolerances and weld symbols; tapped holes and
+  threads, countersinks, break lines; screws, nuts, washers, circlips and bearings from the
+  catalogue, seen from the side, the end or cut open; first or third angle, with its symbol.
+- **The analysis says more in fewer lines.** Counterbores, countersinks and tapped holes are read as
+  one hole with its size, threads are named (metric, inch, trapezoidal, Acme, several starts), gears
+  are one line with their teeth and module, and there are grooves, ribs, raised pads and cut-outs. In
+  an assembly, features stand under their part, and bought parts are only counted.
+- Fixed: a CAD file drawn in metres or inches. Its numbers were in millimetres, as they should be, but
+  could be labelled with the file's own unit. Tolerances in such a file are converted too.
+- Fixed: volume, area and size of parts with freeform faces, and the area of flat faces with a curved
+  outline. OpenCascade's quick sums were off by up to two thirds on a hollow body, and its boxes by a
+  few tenths of a millimetre.
+- Opening is faster where a part has many faces (a plate with 361 holes: its topology in 0.5 s instead
+  of 7.6 s, the distances between its holes in 0.1 s instead of 105 s), and curved faces are shaded from
+  the surface itself, without scratches.
 - Fixed: a diameter or radius with its own text printed the sign twice ("4x ØØ6.6").
 - STEP exports name the part after the file instead of "Open CASCADE STEP translator".
 - `GET /models` asks the provider which models a key can actually use, so the picker stops

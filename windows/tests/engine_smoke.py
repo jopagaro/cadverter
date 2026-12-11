@@ -2,7 +2,7 @@
 
     python windows/tests/engine_smoke.py windows/build/engine/python.exe
 
-Opens a CAD file, designs a part and a drawing with a stand-in for the AI (stub_model.py), and
+Opens a CAD file, designs a part, an assembly, a drawing and a set of plans with a stand-in for the AI (stub_model.py), and
 exports. Needs nothing but Python's standard library.
 """
 
@@ -69,6 +69,16 @@ def main(python: str) -> None:
         assert b"ISO-10303-21" in call(url, f"/export/{sid}/step")
         ok(f"designed a part and changed it ({provider}): {built[-1]['summary']['faces']} faces")
 
+    sid = json.loads(call(url, "/design", body={}))["session_id"]
+    events = chat(url, sid, "anthropic", "An assembly: a box with a screwed lid")
+    box = [e["part"] for e in events if "part" in e][-1]
+    assert box["assembly"] and {c["quantity"] for c in box["components"]} == {1, 2}, box
+    step = Path(data) / "box ø.step"
+    step.write_bytes(call(url, f"/export/{sid}/step"))
+    again = json.loads(call(url, "/convert", upload=step))
+    assert sorted(c["name"] for c in again["components"]) == sorted(c["name"] for c in box["components"]), again
+    ok(f"designed an assembly and opened it again: {', '.join(c['name'] for c in box['components'])}")
+
     sid = json.loads(call(url, "/design", body={"kind": "drawing"}))["session_id"]
     events = chat(url, sid, "anthropic", "A gasket")
     assert any(e.get("part", {}).get("drawing") for e in events), events
@@ -82,6 +92,20 @@ def main(python: str) -> None:
     assert drawing["drawing"] and drawing["summary"]["features"]["CIRCLE"] == 5, drawing["summary"]
     assert json.loads(call(url, f"/drawing/{drawing['session_id']}"))["strokes"]
     ok("opened a DXF")
+
+    sid = json.loads(call(url, "/design", body={"kind": "drawing"}))["session_id"]
+    events = chat(url, sid, "openai", "Full plans for a cabin")
+    plans = [e["part"] for e in events if "part" in e][-1]
+    assert len(plans["sheets"]) == 3, plans
+    assert json.loads(call(url, f"/drawing/{sid}?sheet=2"))["strokes"]
+    assert call(url, f"/export/{sid}/pdf").startswith(b"%PDF-") and call(url, f"/export/{sid}/zip")[:2] == b"PK"
+    ok(f"drew a set of plans: {', '.join(s['number'] for s in plans['sheets'])}")
+
+    made = subprocess.run([python, "-I", "-B", "-X", "utf8", str(Path(__file__).with_name("every_shape.py"))],
+                          capture_output=True, encoding="utf-8", timeout=600)
+    said = [line for line in made.stdout.splitlines() if line.startswith("EVERY SHAPE")]      # OpenCascade prints too
+    assert made.returncode == 0 and said, made.stderr[-2000:]
+    ok(f"made {said[0][12:]}: flowing bodies, threads, gears, springs, letters")
 
     assert engine.poll() is None, "the engine stopped"
     engine.kill()
