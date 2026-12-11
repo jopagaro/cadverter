@@ -69,7 +69,7 @@ def test_a_param_can_be_text_that_stands_by_itself():
 
 @pytest.mark.parametrize("raw", [
     [1], {"w": True}, {"w": None}, {"w": [1]}, {"w": 10 ** 400}, {"w": float("inf")}, {"2w": 1}, {"if": 1},
-    {"sin": 1}, {"pi": 3}, {"a b": 1}, {"w": "80"[:0]}, {"a": "=b", "b": 1}, {f"p{i}": i for i in range(300)},
+    {"sin": 1}, {"pi": 3}, {"a b": 1}, {"w": "80"[:0]}, {"a": "=b", "b": "=a"}, {f"p{i}": i for i in range(300)},
 ])
 def test_bad_params_are_refused(raw):
     with pytest.raises(FormulaError):
@@ -112,3 +112,17 @@ def test_lists_nested_for_ever_are_refused():
         deep = [deep]
     with pytest.raises(FormulaError, match="too deeply"):
         instances({"op": "box", "size": deep}, {})
+
+
+def test_params_may_come_in_any_order():
+    """Swift and Go shuffle an object's names when they pass it on, and a model may write them so."""
+    raw = {"q": "=half + base", "half": "=w/2", "same": "=screw", "w": 80, "screw": "M5"}
+    assert read_params(raw, {"base": 5}) == {"w": 80, "half": 40, "q": 45, "screw": "M5", "same": "M5"}
+    assert list(read_params(raw, {"base": 5})) == list(raw)
+    assert read_params({"w": "=w + 2", "h": "=w"}, {"w": 10}) == {"w": 12, "h": 12}       # its own name: from outside
+    with pytest.raises(FormulaError, match="a and b are worked out from each other"):
+        read_params({"a": "=b", "b": "=a+1"})
+    with pytest.raises(FormulaError, match="unknown name 'c'"):
+        read_params({"a": "=b", "b": "=c"})
+    with pytest.raises(FormulaError, match="unknown name 'a'"):
+        read_params({"a": "=a"})

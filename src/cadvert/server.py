@@ -1642,7 +1642,8 @@ async def design(request: Request):
     Body (optional): ``{"kind": "drawing"}`` starts a 2D drawing instead of a part; its chat
     offers make_drawing, and the drawing is served by ``GET /drawing/{session_id}``.
     ``{"recipe": {...}}`` starts the session with that part (or drawing) already made — how a
-    client brings a design back after the engine restarts.
+    client brings a design back after the engine restarts. It may also be the recipe's JSON as
+    text, the ``recipe_json`` of a ``part`` event, for a client whose JSON reader loses the order.
     """
     recipe, kind = None, "part"
     if await request.body():
@@ -1653,6 +1654,11 @@ async def design(request: Request):
         if isinstance(body, dict):
             recipe = body.get("recipe")
             kind = body.get("kind") or "part"
+            if isinstance(recipe, str):
+                try:
+                    recipe = json.loads(recipe)
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="The recipe must be JSON")
     if kind not in ("part", "drawing"):
         raise HTTPException(status_code=400, detail='"kind" must be "part" or "drawing"')
 
@@ -1715,6 +1721,11 @@ DESIGN_FORMAT = "Generated"
 DRAWING_FORMAT = "Drawing"
 
 
+def _recipe_text(session: dict) -> str | None:
+    recipe = session.get("recipe")
+    return json.dumps(recipe, ensure_ascii=False) if recipe else None
+
+
 def _session_payload(session_id: str, session: dict) -> dict:
     """A design session as /convert would describe it, plus its recipe and version."""
     if session.get("drawing"):
@@ -1732,6 +1743,7 @@ def _session_payload(session_id: str, session: dict) -> dict:
             "drawing":    True,
             "version":    session.get("version", 0),
             "recipe":     session.get("recipe"),
+            "recipe_json": _recipe_text(session),
             **({"sheets": [{k: s[k] for k in ("number", "title", "size", "scale")} for s in session["sheets"]]}
                if session.get("sheets") else {}),
         }
@@ -1748,6 +1760,7 @@ def _session_payload(session_id: str, session: dict) -> dict:
         "design":     True,
         "version":    session.get("version", 0),
         "recipe":     session.get("recipe"),
+        "recipe_json": _recipe_text(session),
         **_components(session),
     }
 

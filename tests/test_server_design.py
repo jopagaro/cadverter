@@ -92,6 +92,12 @@ def test_design_can_start_from_a_recipe(client):
     assert body["summary"]["features"]["THROUGH_HOLE"] == 4
     client.delete(f"/session/{body['session_id']}")
 
+    # As text, and with its names shuffled, as a client that keeps objects in hash tables sends it.
+    named = {"steps": [{"op": "box", "size": ["=half", "=w", 5]}], "params": {"half": "=w/2", "w": 40}, "name": "Bar"}
+    r = client.post("/design", json={"recipe": json.dumps(named)})
+    assert r.status_code == 200 and json.loads(r.json()["recipe_json"]) == named, r.text
+    assert client.post("/design", json={"recipe": "{"}).status_code == 400
+
     bad = client.post("/design", json={"recipe": {"steps": [{"op": "cube"}]}})
     assert bad.status_code == 422 and "unknown op" in bad.json()["detail"]
 

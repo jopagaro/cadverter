@@ -15,6 +15,13 @@
   1,024 characters, and the design tools' were ten times that. Their instructions are now part of the
   system message for OpenAI's models.
 
+- **Saving a key in the middle of a design lost the design.** The Mac app restarts the engine and builds the
+  design again, but passed its named sizes on in another order, and they were only worked out in the order
+  written. They now work in any order, and the app passes a design on exactly as written.
+- **A key pasted with something around it was refused.** Quotes, `OPENAI_API_KEY=`, spaces and characters that
+  can't be seen are left out, a key of the other company or a shortened one is told as such, and Settings no
+  longer says "Saved" when it wasn't.
+
 - **A hole that wasn't there.** Of several holes drilled in one step into a freeform body, OpenCascade now
   and then makes only some, without a word. Each is now looked for in the result, and the step done another
   way if one is missing.

@@ -150,7 +150,8 @@ def _value(node, names: dict) -> float:
 
 
 def read_params(raw, known: dict | None = None) -> dict:
-    """A recipe's ``params``, each worked out from the ones before it (and from *known*).
+    """A recipe's ``params``, worked out from each other, in whatever order they come, and from
+    *known*. (JSON objects have no order, and a program that passes a recipe on may change it.)
 
     Text that isn't a formula stays as it is, so that ``{"screw": "M5"}`` can be a hole's
     ``"thread": "=screw"``."""
@@ -160,16 +161,44 @@ def read_params(raw, known: dict | None = None) -> dict:
         raise FormulaError("\"params\" must be an object of names and sizes, e.g. {\"w\": 80}")
     if len(raw) > MAX_PARAMS:
         raise FormulaError(f"\"params\" can have at most {MAX_PARAMS} names")
+    given = {_checked_name(key, "a parameter name"): (key, v) for key, v in raw.items()}
     names: dict = {}
-    for key, v in raw.items():
-        name = _checked_name(key, "a parameter name")
+    under_way: list[str] = []
+
+    def work_out(name: str) -> None:
+        key, v = given[name]
         if isinstance(v, str):
+            under_way.append(name)
+            for other in _names_in(v):
+                # A name that stands in its own formula is the one from outside: {"w": "=w+2"}.
+                if other in given and other not in names and other != name:
+                    if other in under_way:
+                        round_ = " and ".join(under_way[under_way.index(other):])
+                        raise FormulaError(f"{round_} are worked out from each other; give one of them a size")
+                    work_out(other)
+            under_way.pop()
             names[name] = _text_or_value(v, {**(known or {}), **names})
         elif isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e300:
             names[name] = v
         else:
             raise FormulaError(f"parameter {key!r} must be a number or a formula such as \"=w/2\"")
-    return names
+
+    for name in given:
+        if name not in names:
+            work_out(name)
+    return {name: names[name] for name in given}
+
+
+def _names_in(text: str) -> list[str]:
+    """The names a formula uses; none if it is plain text, or can't be read (which is told when
+    it is worked out)."""
+    source = text.strip()
+    if not source.startswith("=") or len(source) > MAX_FORMULA:
+        return []
+    try:
+        return [n.id for n in ast.walk(_parsed(source.lstrip("=").strip())) if isinstance(n, ast.Name)]
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return []
 
 
 def _text_or_value(text: str, names: dict):
