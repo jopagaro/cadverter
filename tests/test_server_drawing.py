@@ -131,22 +131,34 @@ def fake_openai(monkeypatch, refuses_pictures=False, cut_off=False, most_tokens=
     """An OpenAI client that draws the gasket and then answers. Returns the requests it got."""
     pytest.importorskip("openai")
     import openai as real
+    from openai.types.responses import ResponseFunctionToolCall, ResponseOutputMessage, ResponseReasoningItem
 
-    def chunk(content=None, tool_calls=None, finish=None):
-        return obj(choices=[obj(delta=obj(content=content, tool_calls=tool_calls), finish_reason=finish)])
+    thought = ResponseReasoningItem(id="rs_1", type="reasoning", summary=[], encrypted_content="sealed")
+    call = ResponseFunctionToolCall(id="fc_1", type="function_call", call_id="call_1", name="make_drawing",
+                                    arguments=json.dumps(GASKET)[:40 if cut_off else None],
+                                    status="incomplete" if cut_off else "completed")
+    said = ResponseOutputMessage(id="msg_1", type="message", role="assistant", status="completed",
+                                 content=[{"type": "output_text", "text": "Drew it.", "annotations": []}])
 
-    call = obj(index=0, id="call_1", function=obj(name="make_drawing", arguments=json.dumps(GASKET)[:40 if cut_off else None]))
-    rounds = [[chunk(tool_calls=[call], finish="length" if cut_off else "tool_calls")],
-              [chunk(content="Drew it.", finish="stop")]]
+    def ending(why=None):
+        return obj(type="response.incomplete" if why else "response.completed", response=obj(
+            error=None, incomplete_details=obj(reason=why) if why else None))
+
+    rounds = [[obj(type="response.output_item.done", output_index=0, item=thought),
+               obj(type="response.output_item.added", output_index=1, item=call),
+               obj(type="response.output_item.done", output_index=1, item=call),
+               ending("max_output_tokens" if cut_off else None)],
+              [obj(type="response.output_text.delta", delta="Drew it."),
+               obj(type="response.output_item.done", output_index=0, item=said), ending()]]
     calls = []
 
-    class Completions:
+    class Responses:
         async def create(self, **kw):
-            calls.append({**kw, "messages": list(kw["messages"])})
-            if refuses_pictures and "image_url" in json.dumps(kw["messages"]):
-                raise RuntimeError("Error code: 400 - Invalid content type. image_url is not supported by this model")
-            if kw["max_completion_tokens"] > most_tokens:
-                raise RuntimeError(f"Error code: 400 - max_completion_tokens is too large: this model supports at most {most_tokens}")
+            calls.append(json.loads(json.dumps(kw)))
+            if refuses_pictures and "input_image" in json.dumps(kw["input"]):
+                raise RuntimeError("Error code: 400 - Invalid content type. This model doesn't take an image")
+            if kw["max_output_tokens"] > most_tokens:
+                raise RuntimeError(f"Error code: 400 - max_output_tokens is too large: this model supports at most {most_tokens}")
             items = rounds.pop(0)
 
             async def stream():
@@ -154,7 +166,7 @@ def fake_openai(monkeypatch, refuses_pictures=False, cut_off=False, most_tokens=
                     yield item
             return stream()
 
-    monkeypatch.setattr(real, "AsyncOpenAI", lambda api_key=None: obj(chat=obj(completions=Completions())))
+    monkeypatch.setattr(real, "AsyncOpenAI", lambda api_key=None: obj(responses=Responses()))
     return calls
 
 
@@ -171,18 +183,24 @@ async def test_openai_stream_sends_the_drawing(drawing, monkeypatch):
         server._sessions[sid], True, viewer=True))
     parts = [p["part"] for p in sent if "part" in p]
     assert len(parts) == 1 and parts[0]["drawing"] is True and parts[0]["version"] == 1
-    assert [t["function"]["name"] for t in calls[0]["tools"]] == ["make_drawing", "make_drawing_set"]
+    assert {"tool_call": "make_drawing"} in sent
+    assert [t["name"] for t in calls[0]["tools"]] == ["make_drawing", "make_drawing_set"]
     # OpenAI refuses a description over 1,024 characters, so the instructions are in the system message.
-    assert all(len(t["function"]["description"]) <= 1024 for c in calls for t in c["tools"])
-    assert calls[0]["messages"][0]["content"].startswith("SYS\n") and all(
-        guide in calls[0]["messages"][0]["content"] for guide in (server._DRAWING_GUIDE, server._SET_GUIDE))
-    assert calls[0]["max_completion_tokens"] == 64000
+    assert all(len(t["description"]) <= 1024 for c in calls for t in c["tools"])
+    assert calls[0]["instructions"].startswith("SYS\n") and all(
+        guide in calls[0]["instructions"] for guide in (server._DRAWING_GUIDE, server._SET_GUIDE))
+    assert calls[0]["max_output_tokens"] == 64000
+
+    # Nothing is kept at OpenAI, so the model's reasoning goes back to it along with the call it led to.
+    assert calls[0]["store"] is False and calls[0]["tools"] == calls[1]["tools"]
+    question, thought, call, answer = calls[1]["input"]
+    assert question == {"role": "user", "content": "gasket"}
+    assert thought["encrypted_content"] == "sealed" and call["id"] == "fc_1" and answer["call_id"] == call["call_id"]
 
     # The model is shown its drawing, after the tool's answer in words; the client isn't.
-    answer, picture = calls[1]["messages"][-2:]
-    assert answer["role"] == "tool" and json.loads(answer["content"])["drawn"] is True
-    assert picture["role"] == "user"
-    assert picture["content"][1]["image_url"]["url"].startswith("data:image/png;base64,iVBOR")
+    words, picture = answer["output"][:2]
+    assert json.loads(words["text"])["drawn"] is True
+    assert picture["type"] == "input_image" and picture["image_url"].startswith("data:image/png;base64,iVBOR")
     assert "base64" not in json.dumps(sent)
 
 
@@ -193,7 +211,7 @@ async def test_a_model_that_cannot_see_pictures_still_answers(drawing, monkeypat
     sent = await payloads(server._stream_openai(
         "k", "gpt-5.5", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
     assert {"content": "Drew it."} in sent and not any("error" in p for p in sent)
-    assert len(calls) == 3 and calls[2]["messages"][-1]["role"] == "tool"
+    assert len(calls) == 3 and json.loads(calls[2]["input"][-1]["output"])["drawn"] is True
 
 
 @pytest.mark.asyncio
@@ -203,9 +221,9 @@ async def test_a_recipe_too_long_for_one_answer_is_asked_for_in_pieces(drawing, 
     sent = await payloads(server._stream_openai(
         "k", "gpt-5.5", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
     assert {"content": "Drew it."} in sent and not any("part" in p or "error" in p for p in sent)
-    call, answer = calls[1]["messages"][-2:]
-    assert call["tool_calls"][0]["function"]["arguments"] == "{}"       # half a recipe isn't valid JSON
-    assert "cut off" in json.loads(answer["content"])["error"]
+    _, call, answer = calls[1]["input"]                # without the reasoning, which goes only with the whole call
+    assert call["arguments"] == "{}" and "id" not in call       # half a recipe isn't valid JSON
+    assert "cut off" in json.loads(answer["output"])["error"]
 
 
 @pytest.mark.asyncio
@@ -215,7 +233,7 @@ async def test_a_model_that_cannot_write_as_much_is_asked_for_less(drawing, monk
     sent = await payloads(server._stream_openai(
         "k", "gpt-4o", "SYS", [{"role": "user", "content": "gasket"}], server._sessions[sid], True))
     assert any("part" in p for p in sent) and not any("error" in p for p in sent)
-    assert [c["max_completion_tokens"] for c in calls] == [64000, 16000, 16000]
+    assert [c["max_output_tokens"] for c in calls] == [64000, 16000, 16000]
 
 
 def fake_claude(monkeypatch, first_stop="tool_use", most_tokens=10**6):

@@ -5,16 +5,20 @@ ANTHROPIC_BASE_URL at ``/``.
 It follows a script rather than thinking: offered build_part it builds a plate with four
 holes (a thicker one if asked), or an assembly if the question has that word in it; offered
 make_drawing it draws a gasket, or the plans of a cabin if asked for plans; and once it has the
-tool's result, or on any other question, it answers in text.
+tool's result, or on any other question, it answers in text. It refuses what the real ones refuse:
+tools on OpenAI's chat completions, reasoning that comes back changed or without the call it led to,
+and tools or instructions that change between two steps of an answer.
 
     python windows/tests/stub_model.py 8900      # to try the app by hand
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import threading
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -90,14 +94,21 @@ def decide(offered: set[str], question: str, has_result: bool) -> tuple[str, dic
     return ANSWER
 
 
+SEEN: deque[tuple[str, dict]] = deque(maxlen=50)      # the last requests: where to, and what
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"      # the end of the reply is the end of the connection
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        anthropic = self.path.split("?")[0].endswith("/messages")
-        if wrong := not anthropic and refused_by_openai(body.get("tools") or []):
-            data = json.dumps({"error": {"message": wrong, "type": "invalid_request_error", "code": None}}).encode()
+        path = self.path.split("?")[0]
+        SEEN.append((path, body))
+        anthropic = path.endswith("/messages")
+        wrong = refused_by_claude(body) if anthropic else refused_by_openai(body, path)
+        if wrong:
+            error = {"message": wrong, "type": "invalid_request_error"}
+            data = json.dumps({"type": "error", "error": error} if anthropic else {"error": {**error, "code": None}}).encode()
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -132,53 +143,98 @@ class Handler(BaseHTTPRequestHandler):
         yield event("message_start", message={
             "id": "msg_stub", "type": "message", "role": "assistant", "model": body["model"],
             "content": [], "stop_reason": None, "stop_sequence": None, "usage": usage})
+        yield event("content_block_start", index=0, content_block={"type": "thinking", "thinking": "", "signature": ""})
+        yield event("content_block_delta", index=0, delta={"type": "signature_delta", "signature": claude_seal(body)})
+        yield event("content_block_stop", index=0)
         if isinstance(reply, str):
-            yield event("content_block_start", index=0, content_block={"type": "text", "text": ""})
+            yield event("content_block_start", index=1, content_block={"type": "text", "text": ""})
             for chunk in pieces(reply):
-                yield event("content_block_delta", index=0, delta={"type": "text_delta", "text": chunk})
+                yield event("content_block_delta", index=1, delta={"type": "text_delta", "text": chunk})
         else:
             name, args = reply
-            yield event("content_block_start", index=0, content_block={
+            yield event("content_block_start", index=1, content_block={
                 "type": "tool_use", "id": "toolu_stub", "name": name, "input": {}})
             for chunk in pieces(json.dumps(args)):
-                yield event("content_block_delta", index=0,
+                yield event("content_block_delta", index=1,
                             delta={"type": "input_json_delta", "partial_json": chunk})
-        yield event("content_block_stop", index=0)
+        yield event("content_block_stop", index=1)
         yield event("message_delta", usage=usage, delta={
             "stop_reason": "end_turn" if isinstance(reply, str) else "tool_use", "stop_sequence": None})
         yield event("message_stop")
 
     def openai(self, body: dict):
-        last = body["messages"][-1]
-        pictured = isinstance(last.get("content"), list)      # the drawing it made, shown after the result
-        reply = decide({t["function"]["name"] for t in body.get("tools") or []},
-                       last.get("content") or "", last["role"] == "tool" or pictured)
+        last = body["input"][-1]
+        reply = decide({t["name"] for t in body.get("tools") or []}, last.get("content") or "",
+                       last.get("type") == "function_call_output")
+        count = iter(range(10**6))
 
-        def chunk(delta: dict, finish: str | None = None) -> str:
-            return "data: " + json.dumps({
-                "id": "chatcmpl-stub", "object": "chat.completion.chunk", "created": 0,
-                "model": body["model"],
-                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}) + "\n\n"
+        def event(kind: str, **data) -> str:
+            return f"event: {kind}\ndata: {json.dumps({'type': kind, 'sequence_number': next(count), **data})}\n\n"
 
+        def response(status: str, output: list) -> dict:
+            return {"id": "resp_stub", "object": "response", "created_at": 0, "model": body["model"], "status": status,
+                    "error": None, "incomplete_details": None, "instructions": None, "metadata": {}, "output": output,
+                    "parallel_tool_calls": True, "tool_choice": "auto", "tools": [], "temperature": 1, "top_p": 1}
+
+        yield event("response.created", response=response("in_progress", []))
+        thought = {"id": f"rs_{len(body['input'])}", "type": "reasoning", "summary": [], "encrypted_content": ""}
+        yield event("response.output_item.added", output_index=0, item=thought)
+        thought = {**thought, "encrypted_content": openai_seal(body)}
+        yield event("response.output_item.done", output_index=0, item=thought)
         if isinstance(reply, str):
+            item = {"id": "msg_stub", "type": "message", "role": "assistant", "status": "in_progress", "content": []}
+            yield event("response.output_item.added", output_index=1, item=item)
             for piece in pieces(reply):
-                yield chunk({"content": piece})
-            yield chunk({}, "stop")
+                yield event("response.output_text.delta", output_index=1, content_index=0, item_id="msg_stub",
+                            delta=piece, logprobs=[])
+            item = {**item, "status": "completed", "content": [{"type": "output_text", "text": reply, "annotations": []}]}
         else:
             name, args = reply
-            yield chunk({"tool_calls": [{"index": 0, "id": "call_stub", "type": "function",
-                                         "function": {"name": name, "arguments": ""}}]})
+            item = {"id": "fc_stub", "type": "function_call", "call_id": "call_stub", "name": name, "arguments": "",
+                    "status": "in_progress"}
+            yield event("response.output_item.added", output_index=1, item=item)
             for piece in pieces(json.dumps(args)):
-                yield chunk({"tool_calls": [{"index": 0, "function": {"arguments": piece}}]})
-            yield chunk({}, "tool_calls")
-        yield "data: [DONE]\n\n"
+                yield event("response.function_call_arguments.delta", output_index=1, item_id="fc_stub", delta=piece)
+            item = {**item, "status": "completed", "arguments": json.dumps(args)}
+        yield event("response.output_item.done", output_index=1, item=item)
+        yield event("response.completed", response=response("completed", [thought, item]))
 
     def log_message(self, *args):
         pass
 
 
-def refused_by_openai(tools: list[dict]) -> str | None:
-    """What OpenAI's chat completions answer to tools they don't take."""
+def seal(*what) -> str:
+    """Stands for the encrypted reasoning of a model: tied to what it had been told."""
+    return "sealed-" + hashlib.sha256(json.dumps(what, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def openai_seal(body: dict) -> str:
+    return seal(body["model"], body.get("instructions"), body.get("tools"))
+
+
+def claude_seal(body: dict) -> str:
+    return seal(body["model"], body.get("system"), body.get("tools"))
+
+
+def refused_by_claude(body: dict) -> str | None:
+    """What Claude answers to thinking that comes back to another conversation than it was made in."""
+    for i, message in enumerate(body["messages"]):
+        for j, block in enumerate(message["content"] if isinstance(message["content"], list) else []):
+            if block.get("type") == "thinking" and block.get("signature") != claude_seal(body):
+                return (f"messages.{i}.content.{j}: Invalid `signature` in `thinking` block. "
+                        "The block is bound to a different conversation.")
+    return None
+
+
+def refused_by_openai(body: dict, path: str = "/v1/responses") -> str | None:
+    """What OpenAI answers to a request it doesn't take."""
+    tools = body.get("tools") or []
+    if path.endswith("/chat/completions"):
+        return (f"Function tools with reasoning_effort are not supported for {body['model']} in /v1/chat/completions. "
+                "To use function tools, use /v1/responses or set reasoning_effort to 'none'." if tools else None)
+    if not path.endswith("/responses"):
+        return f"Invalid URL (POST {path})"
+
     def arrays(schema, at=()):
         if isinstance(schema, dict):
             if schema.get("type") == "array" and "items" not in schema:
@@ -187,12 +243,38 @@ def refused_by_openai(tools: list[dict]) -> str | None:
                 yield from arrays(value, at + (key,))
 
     for i, tool in enumerate(tools):
-        f = tool["function"]
-        if len(f["description"]) > 1024:
-            return (f"Invalid 'tools[{i}].function.description': string too long. Expected a string with maximum length "
-                    f"1024, but got a string with length {len(f['description'])} instead.")
-        for at in arrays(f["parameters"]):
-            return f"Invalid schema for function '{f['name']}': In context={at}, array schema missing items."
+        if "name" not in tool:
+            return f"Missing required parameter: 'tools[{i}].name'."
+        if len(tool["description"]) > 1024:
+            return (f"Invalid 'tools[{i}].description': string too long. Expected a string with maximum length "
+                    f"1024, but got a string with length {len(tool['description'])} instead.")
+        for at in arrays(tool["parameters"]):
+            return f"Invalid schema for function '{tool['name']}': In context={at}, array schema missing items."
+
+    items = body.get("input") or []
+    called, answered = set(), set()
+    for i, item in enumerate(items):
+        kind = item.get("type", "message")
+        if kind == "reasoning":
+            follows = items[i + 1].get("type", "message") if i + 1 < len(items) else None
+            if follows not in ("function_call", "message", "reasoning") or "id" not in items[i + 1]:
+                return f"Item '{item['id']}' of type 'reasoning' was provided without its required following item."
+            if item.get("encrypted_content") != openai_seal(body):
+                return f"The encrypted content for item {item['id']} could not be verified."
+        elif kind == "function_call":
+            if "id" in item and (i == 0 or items[i - 1].get("type") not in ("reasoning", "function_call", "message")):
+                return f"Item '{item['id']}' of type 'function_call' was provided without its required 'reasoning' item."
+            try:
+                json.loads(item["arguments"])
+            except ValueError:
+                return f"Invalid 'input[{i}].arguments': not valid JSON."
+            called.add(item["call_id"])
+        elif kind == "function_call_output":
+            if item["call_id"] not in called:
+                return f"No tool call found for function call output with call_id {item['call_id']}."
+            answered.add(item["call_id"])
+    if called - answered:
+        return f"No tool output found for function call {sorted(called - answered)[0]}."
     return None
 
 

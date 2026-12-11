@@ -28,7 +28,7 @@ server = [
 ]
 # LLM chat providers for the server / desktop app (OpenAI + Claude)
 llm = [
-    "openai>=1.0",
+    "openai>=1.66",
     "anthropic>=1.0",
 ]
 # OBJ / STL mesh support

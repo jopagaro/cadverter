@@ -1196,12 +1196,12 @@ _LAST_ROUND_NOTE = (
     "That was your last lookup. Answer the question now from what you have found, "
     "and say briefly what you could not check."
 )
-# Goes with the picture of a drawing, which no client shows as part of the conversation.
-_PICTURE_NOTE = "What you just made, as it looks now (sent by CADVERT, not typed by the user):"
 # A recipe is written as tool arguments, which count against the output budget, and a set of plans
 # is a long one. OpenAI's older models refuse more than 16,384.
 MAX_DESIGN_TOKENS = {"anthropic": 64000, "openai": 64000}
 FALLBACK_TOKENS = 16000
+# For a question. OpenAI counts what a model thinks as part of its answer, and advises leaving this much.
+OPENAI_QUESTION_TOKENS = 25000
 # What a model is told when its recipe ran past that budget and never arrived whole.
 _CUT_OFF = ("Your last call was cut off because it was longer than one answer can be, so nothing was made. "
             "Send a shorter recipe first (the main parts, or the building and its first sheets), then add the "
@@ -1214,21 +1214,24 @@ def _openai_tools(viewer: bool = False) -> list[dict]:
     return CADVERT_TOOLS + ([SHOW_TOOL] if viewer else [])
 
 
-# OpenAI's chat completions refuse a request in which a tool's description is longer than this.
+# OpenAI refuses a request in which a tool's description is longer than this.
 OPENAI_DESCRIPTION_CHARS = 1024
 
 
 def _for_openai(tools: list[dict]) -> tuple[list[dict], str]:
-    """The tools with descriptions as short as OpenAI takes them, and what the long ones said, for the
-    system message."""
+    """The tools in the form and with descriptions as short as OpenAI takes them, and what the long ones
+    said, for the system message."""
     short, guides = [], []
     for tool in tools:
         f = tool["function"]
-        if len(f["description"]) > OPENAI_DESCRIPTION_CHARS:
-            guides.append(f"HOW TO USE {f['name']}\n\n{f['description']}")
-            tool = {**tool, "function": {**f, "description": (
-                f["description"].split("\n\n")[0] + f" Its full instructions are in the system message, under \"HOW TO USE {f['name']}\".")}}
-        short.append(tool)
+        description = f["description"]
+        if len(description) > OPENAI_DESCRIPTION_CHARS:
+            guides.append(f"HOW TO USE {f['name']}\n\n{description}")
+            description = (description.split("\n\n")[0]
+                           + f" Its full instructions are in the system message, under \"HOW TO USE {f['name']}\".")
+        # Not strict: that takes only schemas whose every field is required, and a recipe's are optional.
+        short.append({"type": "function", "name": f["name"], "description": description,
+                      "parameters": f["parameters"], "strict": False})
     return short, "\n\n\n".join(guides)
 
 
@@ -1245,33 +1248,48 @@ def _anthropic_tools(viewer: bool = False, tools: list[dict] | None = None) -> l
 
 
 def _session_tools(session: dict, viewer: bool = False) -> list[dict]:
-    """The tools for this session, in OpenAI format. A design session always has build_part,
-    and the geometry tools once there is a part to look at — so the list can grow mid-turn."""
+    """The tools for this session. They stay the same for as long as it lasts: a model's reasoning is
+    tied to the tools it was offered, and newer ones refuse to go on when those change between two steps
+    of an answer. The geometry tools say so themselves while there is no part to look at yet."""
     if session.get("drawing"):
         return [DRAW_TOOL, SET_TOOL]
     if session.get("design"):
-        if session.get("graph") is None:
-            return [BUILD_TOOL, ASSEMBLE_TOOL]
         return [BUILD_TOOL, ASSEMBLE_TOOL] + _openai_tools(viewer)
     return _openai_tools(viewer)
 
 
-def _add_pictures(messages: list[dict], pictures: list[bytes]) -> None:
-    """Show an OpenAI model what its tools drew. Tool answers can hold only text, so the pictures
-    follow in a message of their own."""
-    if pictures:
-        messages.append({"role": "user", "content": [
-            {"type": "text", "text": _PICTURE_NOTE},
-            *({"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}}
-              for png in pictures)]})
+def _drop_pictures(items: list[dict]) -> bool:
+    """Leave only the words of what the tools answered, for a model that can't see. Whether there was more."""
+    pictured = [i for i in items if isinstance(i.get("output"), list)]
+    for item in pictured:
+        item["output"] = item["output"][0]["text"]
+    return bool(pictured)
 
 
-def _drop_pictures(messages: list[dict]) -> bool:
-    """Take those messages out again. Whether there were any."""
-    before = len(messages)
-    messages[:] = [m for m in messages if not (
-        isinstance(m.get("content"), list) and m["content"] and m["content"][0].get("text") == _PICTURE_NOTE)]
-    return len(messages) < before
+def _to_send_back(written: list, cut_off: bool) -> list[dict]:
+    """What an OpenAI model wrote, for the next request. Its reasoning has to go back untouched along with
+    what followed from it; where that isn't possible, the rest goes back as if it had none."""
+    items = [item.to_dict() for item in written]
+    if not cut_off and all(i.get("encrypted_content") for i in items if i["type"] == "reasoning"):
+        return items
+    plain: list[dict] = []
+    for item in items:
+        if item["type"] == "function_call":
+            plain.append({"type": "function_call", "call_id": item["call_id"], "name": item["name"],
+                          "arguments": "{}" if cut_off else item["arguments"]})      # half a recipe isn't JSON
+        elif item["type"] == "message":
+            said = "".join(part.get("text") or "" for part in item["content"])
+            if said:
+                plain.append({"role": "assistant", "content": said})
+    return plain
+
+
+def _what_failed(exc: Exception, vendor: str) -> str:
+    """An AI company's own sentence about what went wrong, out of the code its library wraps it in."""
+    body = getattr(exc, "body", None)
+    error = body.get("error", body) if isinstance(body, dict) else None
+    said = error.get("message") if isinstance(error, dict) else None
+    return f"{vendor} answered: {said}" if said else str(exc)
 
 
 async def _run_tool(session: dict, name: str, args: dict) -> dict:
@@ -1869,159 +1887,104 @@ async def chat(
 
 async def _stream_openai(api_key: str, model: str, system_msg: str, user_messages: list[dict],
                          session: dict, use_tools: bool, viewer: bool = False):
-    """SSE generator: OpenAI chat completions with the CADVERT tool loop."""
+    """SSE generator: OpenAI's Responses API with the CADVERT tool loop.
+
+    Not chat completions: since GPT-5.4 those take tools only from a model told not to reason. Nothing is
+    kept at OpenAI (``store=False``), so each round sends back all the model has written in this turn, its
+    encrypted reasoning included.
+    """
     from openai import AsyncOpenAI
 
     client = AsyncOpenAI(api_key=api_key)
-    tools, guides = _for_openai(_session_tools(session, viewer) if use_tools else [])
-    openai_messages = [{"role": "system", "content": system_msg + (f"\n\n\n{guides}" if guides else "")}] + user_messages
     design = bool(session.get("design"))
     max_rounds = MAX_DESIGN_ROUNDS if design else MAX_TOOL_ROUNDS
-    budget = {"max_completion_tokens": MAX_DESIGN_TOKENS["openai"] if design else 2048}
+    tools, guides = _for_openai(_session_tools(session, viewer) if use_tools else [])
+    items: list[dict] = [
+        {"role": m["role"], "content": m["content"]}
+        for m in user_messages
+        if m.get("role") in ("user", "assistant") and m.get("content")
+    ]
+    request: dict = dict(model=model, store=False, stream=True,
+                         instructions=system_msg + (f"\n\n\n{guides}" if guides else ""),
+                         max_output_tokens=MAX_DESIGN_TOKENS["openai"] if design else OPENAI_QUESTION_TOKENS)
+    if tools:
+        request["tools"] = tools
 
-    async def ask(**kwargs):
+    async def ask():
         """One streamed answer, asked for again without what this model turns out not to take."""
         while True:
             try:
-                return await client.chat.completions.create(model=model, messages=openai_messages,
-                                                            stream=True, **budget, **kwargs)
+                return await client.responses.create(input=items, **request)
             except Exception as exc:
                 said = str(exc).lower()
-                if "max_completion_tokens" in said and budget["max_completion_tokens"] > FALLBACK_TOKENS:
-                    budget["max_completion_tokens"] = FALLBACK_TOKENS
-                elif "image" not in said or not _drop_pictures(openai_messages):
+                if "max_output_tokens" in said and request["max_output_tokens"] > FALLBACK_TOKENS:
+                    request["max_output_tokens"] = FALLBACK_TOKENS
+                elif "image" not in said or not _drop_pictures(items):
                     raise
 
     try:
-        # Stream the initial response — detect tool calls mid-stream
-        stream = await ask(tools=tools or None, tool_choice="auto" if tools else None)
+        for _round in range(max_rounds + 1):
+            if tools and _round == max_rounds:
+                request["tool_choice"] = "none"
+            written: dict[int, Any] = {}       # what it has written, by its place in the answer
+            spoke, ending = False, None
+            async for event in await ask():
+                if event.type in ("response.output_text.delta", "response.refusal.delta"):
+                    if event.delta:
+                        spoke = True
+                        yield f"data: {json.dumps({'content': event.delta})}\n\n"
+                elif event.type in ("response.output_item.added", "response.output_item.done"):
+                    if event.item.type == "function_call" and event.output_index not in written:
+                        yield f"data: {json.dumps({'tool_call': event.item.name})}\n\n"
+                    written[event.output_index] = event.item
+                elif event.type in ("response.completed", "response.incomplete", "response.failed"):
+                    ending = event.response
+                elif event.type == "error":
+                    raise RuntimeError(f"OpenAI answered: {event.message}")
 
-        accumulated_content = ""
-        accumulated_tool_calls: dict[int, dict] = {}
-        finish_reason = None
+            if ending is None:
+                raise RuntimeError("The connection to OpenAI ended in the middle of the answer. Please try again.")
+            if ending.error:
+                raise RuntimeError(f"OpenAI answered: {ending.error.message}")
+            why = ending.incomplete_details.reason if ending.incomplete_details else None
+            if why == "content_filter":
+                raise RuntimeError("OpenAI's content filter stopped this answer.")
+            cut_off = why == "max_output_tokens"
+            answer = [written[i] for i in sorted(written)]
+            calls = [item for item in answer if item.type == "function_call"]
+            if not calls or _round == max_rounds:
+                if cut_off and not spoke:
+                    raise RuntimeError("The model used up its whole answer thinking. Please ask again, for less at once.")
+                break
 
-        async for chunk in stream:
-            choice = chunk.choices[0] if chunk.choices else None
-            if choice is None:
-                continue
-            if choice.finish_reason:
-                finish_reason = choice.finish_reason
-            delta = choice.delta
-
-            if delta.content:
-                accumulated_content += delta.content
-                yield f"data: {json.dumps({'content': delta.content})}\n\n"
-
-            if delta.tool_calls:
-                for tc_delta in delta.tool_calls:
-                    idx = tc_delta.index
-                    if idx not in accumulated_tool_calls:
-                        accumulated_tool_calls[idx] = {
-                            "id":        tc_delta.id or "",
-                            "name":      (tc_delta.function.name or "") if tc_delta.function else "",
-                            "arguments": "",
-                        }
-                    if tc_delta.function:
-                        if tc_delta.function.name:
-                            accumulated_tool_calls[idx]["name"] = tc_delta.function.name
-                        if tc_delta.function.arguments:
-                            accumulated_tool_calls[idx]["arguments"] += tc_delta.function.arguments
-
-        # Tool-call loop
-        rounds = 0
-        while finish_reason in ("tool_calls", "length") and accumulated_tool_calls and rounds < max_rounds:
-            rounds += 1
-            cut_off = finish_reason == "length"
-            tool_calls_list = [
-                accumulated_tool_calls[i]
-                for i in sorted(accumulated_tool_calls.keys())
-            ]
-
-            # Notify frontend — show "Analyzing geometry…" for each tool call
-            for tc in tool_calls_list:
-                yield f"data: {json.dumps({'tool_call': tc['name']})}\n\n"
-
-            # Append assistant turn with tool_calls
-            openai_messages.append({
-                "role":    "assistant",
-                "content": accumulated_content or None,
-                "tool_calls": [
-                    {
-                        "id":   tc["id"],
-                        "type": "function",
-                        "function": {
-                            "name":      tc["name"],
-                            "arguments": "{}" if cut_off else tc["arguments"],
-                        },
-                    }
-                    for tc in tool_calls_list
-                ],
-            })
-
-            # Execute each tool call and append results
-            pictures = []
-            for tc in tool_calls_list:
+            items += _to_send_back(answer, cut_off)
+            for call in calls:
                 try:
-                    args = json.loads(tc["arguments"] or "{}")
+                    args = json.loads(call.arguments or "{}")
                 except Exception:
                     args = {}
-                result_data = {"error": _CUT_OFF} if cut_off else await _run_tool(session, tc["name"], args)
-                pictures += result_data.pop("_images", None) or []
+                result_data = {"error": _CUT_OFF} if cut_off else await _run_tool(session, call.name, args)
                 part = result_data.pop("_part", None)
                 if part:
                     yield f"data: {json.dumps({'part': part})}\n\n"
                 highlight = result_data.pop("_highlight", None)
                 if highlight:
                     yield f"data: {json.dumps({'highlight': highlight})}\n\n"
-                openai_messages.append({
-                    "role":         "tool",
-                    "tool_call_id": tc["id"],
-                    "content":      json.dumps(result_data),
-                })
-            _add_pictures(openai_messages, pictures)
-
-            # Next round — stream again
-            accumulated_content = ""
-            accumulated_tool_calls = {}
-            finish_reason = None
-            last = rounds == max_rounds
-            if last:
-                openai_messages.append({"role": "user", "content": _LAST_ROUND_NOTE})
-            tools, _ = _for_openai(_session_tools(session, viewer))    # a first build adds the geometry tools
-
-            stream = await ask(tools=tools, tool_choice="none" if last else "auto")
-
-            async for chunk in stream:
-                choice = chunk.choices[0] if chunk.choices else None
-                if choice is None:
-                    continue
-                if choice.finish_reason:
-                    finish_reason = choice.finish_reason
-                delta = choice.delta
-
-                if delta.content:
-                    accumulated_content += delta.content
-                    yield f"data: {json.dumps({'content': delta.content})}\n\n"
-
-                if delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        idx = tc_delta.index
-                        if idx not in accumulated_tool_calls:
-                            accumulated_tool_calls[idx] = {
-                                "id":        tc_delta.id or "",
-                                "name":      (tc_delta.function.name or "") if tc_delta.function else "",
-                                "arguments": "",
-                            }
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                accumulated_tool_calls[idx]["name"] = tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                accumulated_tool_calls[idx]["arguments"] += tc_delta.function.arguments
+                pictures = result_data.pop("_images", None) or []
+                output: Any = json.dumps(result_data)
+                if pictures:
+                    output = [{"type": "input_text", "text": output},
+                              *({"type": "input_image", "detail": "auto",
+                                 "image_url": "data:image/png;base64," + base64.b64encode(png).decode()}
+                                for png in pictures)]
+                items.append({"type": "function_call_output", "call_id": call.call_id, "output": output})
+            if _round + 1 == max_rounds:
+                items.append({"role": "developer", "content": _LAST_ROUND_NOTE})
 
         yield "data: [DONE]\n\n"
 
     except Exception as exc:
-        yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+        yield f"data: {json.dumps({'error': _what_failed(exc, 'OpenAI')})}\n\n"
 
 
 async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_messages: list[dict],
@@ -2047,10 +2010,9 @@ async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_mess
         yield f"data: {json.dumps({'error': 'Conversation must start with a user message'})}\n\n"
         return
 
+    tools = _anthropic_tools(tools=_session_tools(session, viewer)) if use_tools else []
     try:
         for _round in range(max_rounds + 1):
-            # Rebuilt each round: in a design session the first build adds the geometry tools.
-            tools = _anthropic_tools(tools=_session_tools(session, viewer)) if use_tools else []
             # The guides and the conversation so far are the same from one round to the next, and
             # caching them makes every round after the first cost a fraction of it.
             kwargs: dict = dict(model=model, system=system_msg, messages=messages,
@@ -2122,7 +2084,7 @@ async def _stream_anthropic(api_key: str, model: str, system_msg: str, user_mess
         yield "data: [DONE]\n\n"
 
     except Exception as exc:
-        yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+        yield f"data: {json.dumps({'error': _what_failed(exc, 'Claude')})}\n\n"
 
 
 @app.post("/tool/{session_id}")

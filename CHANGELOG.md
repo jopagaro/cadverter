@@ -11,6 +11,16 @@
   error. The lists themselves were two generations stale (GPT-4o, GPT-4.1) and are now
   current on both sides, including Claude Fable 5.1.
 
+- **OpenAI's current models refused every question about a part, and every design.** Since GPT-5.4 OpenAI takes
+  tools together with reasoning only over its Responses API; CADVERT still used chat completions and got
+  "Function tools with reasoning_effort are not supported". It now uses the Responses API, with nothing stored
+  at OpenAI, keeps a model's reasoning from one step of an answer to the next, and shows it the pictures of
+  what it made as part of the tool's answer. Needs `openai` 1.66 or later.
+- **A design could stop after its first build with the newest Claude models.** Their thinking is tied to the tools
+  they were offered, and building the first part added more. The list now stays the same throughout.
+- **Errors from OpenAI and Anthropic are shown in their own words**, without the code around them, and an answer
+  that ran out before a word was written says so instead of staying empty.
+
 - **Designing with an OpenAI key.** OpenAI refuses a request in which a tool's description is longer than
   1,024 characters, and the design tools' were ten times that. Their instructions are now part of the
   system message for OpenAI's models.

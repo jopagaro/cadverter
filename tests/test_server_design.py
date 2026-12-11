@@ -43,8 +43,9 @@ def test_design_session_starts_empty(client, design):
     assert body["design"] is True and body["version"] == 0
     assert body["format"] == server.DESIGN_FORMAT and body["is_mesh"] is False
     assert client.get("/config").json()["design"] is True
-    # Only build_part until there is a part; lookups say why they can't run.
-    assert [t["function"]["name"] for t in server._session_tools(server._sessions[sid])] == ["build_part", "build_assembly"]
+    # Every tool from the start, since a newer model can't go on if they change; lookups say why they can't run.
+    offered = [t["function"]["name"] for t in server._session_tools(server._sessions[sid])]
+    assert offered[:2] == ["build_part", "build_assembly"] and "get_feature" in offered
     out = server._execute_tool(server._sessions[sid], "get_feature", {"feature_id": "hole_1"})
     assert "Nothing has been built yet" in out["error"]
     assert client.get(f"/export/{sid}/step").status_code == 422
@@ -150,7 +151,7 @@ class _Stream:
 
 
 @pytest.mark.asyncio
-async def test_stream_sends_part_event_and_adds_lookup_tools(design, monkeypatch):
+async def test_stream_sends_part_event_and_keeps_its_tools(design, monkeypatch):
     pytest.importorskip("anthropic")
     import anthropic as real
 
@@ -180,8 +181,8 @@ async def test_stream_sends_part_event_and_adds_lookup_tools(design, monkeypatch
     payloads = [json.loads(c[6:]) for c in out if c.startswith("data: {")]
     parts = [p["part"] for p in payloads if "part" in p]
     assert len(parts) == 1 and parts[0]["version"] == 1 and parts[0]["filename"] == "Mounting plate.step"
-    assert [t["name"] for t in calls[0]["tools"]] == ["build_part", "build_assembly"]
-    assert "get_feature" in {t["name"] for t in calls[1]["tools"]}
+    # Claude's thinking is tied to the tools it was offered: they are the same before and after the build.
+    assert calls[0]["tools"] == calls[1]["tools"] and "get_feature" in {t["name"] for t in calls[0]["tools"]}
     result = calls[1]["messages"][-1]["content"][0]
     words, picture = result["content"]
     assert result["is_error"] is False and "_part" not in json.loads(words["text"])
@@ -206,11 +207,12 @@ def test_openai_takes_every_tool():
     sys.path.insert(0, str(Path(__file__).parents[1] / "windows" / "tests"))
     from stub_model import refused_by_openai
     tools = [server.BUILD_TOOL, server.ASSEMBLE_TOOL, server.DRAW_TOOL, server.SET_TOOL, *server._openai_tools(viewer=True)]
-    assert "string too long" in refused_by_openai(tools)
+    whole = [{"type": "function", **t["function"]} for t in tools]
+    assert "string too long" in refused_by_openai({"model": "gpt-5.6-terra", "tools": whole})
     short, guides = server._for_openai(tools)
-    assert refused_by_openai(short) is None
-    assert [t["function"]["name"] for t in short] == [t["function"]["name"] for t in tools]
-    assert server._RECIPE_GUIDE in guides and "HOW TO USE build_part" in short[0]["function"]["description"]
+    assert refused_by_openai({"model": "gpt-5.6-terra", "tools": short}) is None
+    assert [t["name"] for t in short] == [t["name"] for t in whole]
+    assert server._RECIPE_GUIDE in guides and "HOW TO USE build_part" in short[0]["description"]
     assert tools[0]["function"]["description"] == server._RECIPE_GUIDE       # Claude gets them as they are
 
 

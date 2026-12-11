@@ -143,6 +143,9 @@ VIEWER
 • Pull an assembly apart with the Explode slider
 • See every part in a list, in the file's own colours, and hide the ones in your way
 
+FIXED
+• Questions answered by OpenAI's current models, which had stopped working
+
 Designing uses your own OpenAI or Anthropic key. Reading and measuring files still needs no key, no account and no network.
 ```
 
