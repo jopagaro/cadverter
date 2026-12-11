@@ -1059,9 +1059,9 @@ def _room_within(loop: np.ndarray, corners: list[int], depth: np.ndarray) -> np.
     spare[deep == 0] = -math.inf                # (a corner put in)
     crossings = _crossings(run)
     best, most, seen = None, 0.0, np.zeros(len(run), bool)
-    for _ in range(4):
+    for tried in range(60):                     # the little folds at its corners can come first
         k = int(np.argmax(np.where(seen, -math.inf, spare)))
-        if seen[k] or spare[k] < -0.1 * abs(deep[k]):
+        if seen[k] or spare[k] < -0.1 * abs(deep[k]) or (best and tried >= 4):
             break
         line, at, passed = _walked(run, columns, crossings, k, len(loop))
         seen[k], seen[passed] = True, True

@@ -352,3 +352,22 @@ def test_shell_of_a_freeform_body_is_its_own_wall():
 def test_shell_after_small_fillets_says_so():
     said = _refused({"op": "box", "size": [60, 40, 20]}, {"op": "shell", "thickness": 12})
     assert "mm is about the most" in said or "Shell a simpler shape" in said
+
+
+@pytest.mark.parametrize("ends", [((40, 4), 20), (20, (40, 4)), ((40, 4), 12), ((60, 2), 30), ((30, 1), (14, 1))])
+@pytest.mark.parametrize("square", [False, True])
+def test_a_duct_from_a_square_to_a_round_end_has_room_inside(ends, square):
+    def profile(size):
+        return {"type": "circle", "diameter": size} if isinstance(size, int) else {"type": "rect", "size": [size[0], size[0]], "corner_radius": size[1]}
+    duct = {"op": "loft", "square_ends": square, "sections": [{"profile": profile(x), "plane": "XY", "offset": 50 * k} for k, x in enumerate(ends)]}
+    full = build_part({"steps": [duct]}).volume
+    made = build_part({"steps": [{**duct, "wall": 1.5, "open": ["start", "end"]}]})
+    assert made.solids == 1 and not made.warnings and 0.05 * full < made.volume < 0.6 * full
+
+
+def test_every_shape_the_packaged_apps_are_tried_with():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parents[1] / "windows" / "tests"))
+    import every_shape
+    every_shape.main()

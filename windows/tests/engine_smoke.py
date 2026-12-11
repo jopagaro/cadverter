@@ -89,7 +89,7 @@ def main(python: str) -> None:
     ok("made a 2D drawing")
 
     drawing = json.loads(call(url, "/convert", upload=saved))
-    assert drawing["drawing"] and drawing["summary"]["features"]["CIRCLE"] == 5, drawing["summary"]
+    assert drawing["drawing"] and drawing["summary"]["features"]["CIRCLE"] == 7, drawing["summary"]    # 2 in the title block
     assert json.loads(call(url, f"/drawing/{drawing['session_id']}"))["strokes"]
     ok("opened a DXF")
 
