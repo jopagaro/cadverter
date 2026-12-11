@@ -2,6 +2,7 @@
 their numbers say and fit to cut and join; what can't be made says what to change."""
 import math
 
+import numpy as np
 import pytest
 
 from cadvert import shapes
@@ -371,3 +372,19 @@ def test_every_shape_the_packaged_apps_are_tried_with():
     sys.path.insert(0, str(Path(__file__).parents[1] / "windows" / "tests"))
     import every_shape
     every_shape.main()
+
+
+def test_a_hole_that_opencascade_leaves_out_is_found():
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Compound
+    from cadvert.build import _boolean, _bounds, _left_out
+    body = build_part({"steps": [PEBBLE]}).shape
+    lo, hi = _bounds(body)
+    drills = [build_part({"steps": [{"op": "cylinder", "diameter": 4, "height": 200, "base": [x, (lo[1] + hi[1]) / 2, -100]}]}).shape
+              for x in lo[0] + (hi[0] - lo[0]) * np.array([0.35, 0.65])]
+    nothing = TopoDS_Compound()
+    BRep_Builder().MakeCompound(nothing)
+    both, one = _boolean("cut", body, drills), _boolean("cut", body, drills[:1])
+    assert _left_out("cut", body, [*drills, nothing], both) is None
+    assert _left_out("cut", body, drills, one)[0] == pytest.approx(lo[0] + (hi[0] - lo[0]) * 0.65, abs=2)
+    assert _left_out("cut", body, [nothing, nothing], body) is None

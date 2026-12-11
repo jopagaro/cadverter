@@ -692,3 +692,22 @@ def test_a_screw_goes_to_both_holes_of_a_mirrored_step(hole):
         "place": [{"part": "plate"}, {"part": "pin", "to": "plate.h"}]})
     assert sorted(round(p["at"][0], 3) for p in made.components if p["name"] == "Pin") == [-20, 20]
     assert not made.warnings
+
+
+@pytest.mark.parametrize("body, hole, said", [
+    ("box", {"at": [0, 0, -20]}, None),
+    ("box", {"at": [[0, 0, -23], [10, 0, -20]]}, "by up to 2.6 mm, at 1 of 2 holes"),       # drilled from 3 mm outside
+    ("round", {"at": [0, 0, -20]}, None),
+    ("round", {"at": [0, 8, -20]}, "To hide the head"),                                      # where it curves away
+    ("round", {"at": [0, 8, -20], "counterbore": {"depth": 7.5}}, None),
+    ("box", {"at": [0, 0, -20], "head": None, "counterbore": {"depth": 1, "diameter": 8}, "diameter": 3.4}, None)])     # a spotface
+def test_a_screws_head_that_sticks_out_of_its_counterbore_is_told(body, hole, said):
+    solid = {"op": "box", "size": [60, 40, 40], "center": [0, 0, 0]} if body == "box" else {
+        "op": "cylinder", "diameter": 40, "height": 60, "axis": "+x", "base": [-30, 0, 0]}
+    hole = {"op": "hole", "id": "screws", "direction": "+z", "for": "M3", "head": "counterbored", **hole}
+    if not hole["head"]:
+        del hole["head"], hole["for"]
+    found = build_assembly({"parts": {"body": {"steps": [solid, hole]},
+                                      "screw": {"standard": "socket_head_screw", "size": "M3", "length": 12}},
+                            "place": [{"part": "body"}, {"part": "screw", "to": "body.screws"}]}).warnings
+    assert found == [] if said is None else len(found) == 1 and "sticks out of its counterbore" in found[0] and said in found[0]

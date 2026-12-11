@@ -133,10 +133,11 @@ def test_a_view_can_be_put_in_a_place():
 
 
 def test_a_view_with_a_place_is_moved_off_what_is_there():
+    # How wide the notes come out depends on the fonts there are, so the view is put right on them.
     notes = {"op": "notes", "items": ["BREAK SHARP EDGES", "PAINT RAL 7016"]}
-    d = draw({**DETAIL, "at": [100, 45]}, notes, SHEET)
+    d = draw({**DETAIL, "at": [55, 35]}, notes, SHEET)
     (_, y0, _, y1), = shapes(d)
-    assert d.fits and 45 < (y0 + y1) / 2 < 45 + 40 and d.warnings == []
+    assert d.fits and 35 < (y0 + y1) / 2 < 35 + 60 and d.warnings == []
     wide = {"op": "view", "title": "BED", "scale": "1:1", "at": [210, 25], "steps": [{"op": "rect", "corner": [0, 0], "size": [380, 30]}]}
     assert any("runs over the title block" in w for w in draw(wide, SHEET).warnings)
 

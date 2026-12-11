@@ -15,6 +15,12 @@
   1,024 characters, and the design tools' were ten times that. Their instructions are now part of the
   system message for OpenAI's models.
 
+- **A hole that wasn't there.** Of several holes drilled in one step into a freeform body, OpenCascade now
+  and then makes only some, without a word. Each is now looked for in the result, and the step done another
+  way if one is missing.
+- **Screws whose heads stick out.** An assembly now says so where a counterbore on a curved surface is too
+  shallow to hide the head all round, and `"for": "M3"` takes a deeper `"counterbore": {"depth": 8}`.
+
 ### Added
 
 - **Design a part from a description.** `POST /design` starts a session with no file; its

@@ -295,6 +295,10 @@ def _run_step(op: str, s: dict, body, warnings: list[str], label: str):
             if before_v - after_v < 1e-6 * scale:
                 warnings.append(f"{label} removed no material: it misses the part. "
                                 f"Check its position{' and direction' if op == 'hole' else ''}.")
+            elif (at := _left_out(mode, body, tools, result)) is not None:
+                where = ", ".join(f"{x:.4g}" for x in at)
+                warnings.append(f"{label}: the piece around [{where}] wasn't cut; OpenCascade fails on it. Move it a "
+                                "little, or cut it with a step of its own.")
         else:
             if after_v < 1e-6 * scale:
                 raise RecipeError("the intersection is empty: the shapes don't overlap")
@@ -1246,7 +1250,66 @@ def _wrong(mode: str, body, tools: list, result) -> str | None:
         return "nothing"
     if not _is_valid(result):
         return "invalid" if _is_valid(body) else None
-    return "flaw" if _flaw(result) is not None else None
+    if _flaw(result) is not None:
+        return "flaw"
+    return "piece" if _left_out(mode, body, tools, result) is not None else None
+
+
+def _left_out(mode: str, body, tools: list, result) -> np.ndarray | None:
+    """Where one of several tools should have changed a freeform part and hasn't, if any: of two
+    holes cut in one go, OpenCascade now and then makes only the first."""
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.TopAbs import TopAbs_IN
+
+    from .shapes import _faces
+    if mode == "intersect" or not 1 < len(tools) <= 200 or not any(_is_flowing(f) for f in _faces(body)):
+        return None
+    lo, hi = _bounds(body)
+    rng, points = np.random.default_rng(1), []
+    for tool in (t for t in tools if _count_solids(t)):     # a cutter that came out empty is no loss
+        a, b = _bounds(tool)
+        if mode == "cut":
+            a, b = np.maximum(a, lo), np.minimum(b, hi)
+        look, own = BRepClass3d_SolidClassifier(tool), []
+        for p in a + (b - a) * rng.random((80, 3)) if np.all(b - a > 1e-3) else ():
+            look.Perform(_pnt(p), 1e-3)
+            if look.State() == TopAbs_IN:
+                own.append(p)
+                if len(own) == 24:
+                    break
+        points.append(np.reshape(own, (-1, 3)))
+    if not points:
+        return None
+    each_one = np.concatenate(points)
+    before, after = (_inside(_net(shape), each_one) for shape in (body, result))
+    start = 0
+    for own in points:
+        was, now = before[start:start + len(own)], after[start:start + len(own)]
+        start += len(own)
+        # Points that the tool should turn from solid to empty, or the other way round.
+        due = was if mode == "cut" else ~was
+        if due.sum() >= 4 and (now[due] == was[due]).mean() > 0.6:
+            return own[due].mean(axis=0)
+    return None
+
+
+def _inside(net, points: np.ndarray) -> np.ndarray:
+    """Which points are inside a closed net of triangles: those with more of it looking up than down
+    above them."""
+    corners = net.positions[net.triangles]
+    flat, z = corners[:, :, :2], corners[:, :, 2]
+    low, high = flat.min(axis=1), flat.max(axis=1)
+    out = np.zeros(len(points), bool)
+    for k, p in enumerate(points):
+        near = np.flatnonzero(np.all((low <= p[:2]) & (high >= p[:2]), axis=1) & (z.max(axis=1) >= p[2]))
+        a, b, c = (flat[near, i] - p[:2] for i in range(3))
+        w = np.stack([b[:, 0] * c[:, 1] - b[:, 1] * c[:, 0], c[:, 0] * a[:, 1] - c[:, 1] * a[:, 0],
+                      a[:, 0] * b[:, 1] - a[:, 1] * b[:, 0]], axis=1)
+        area = w.sum(axis=1)
+        hit = (np.all(w >= 0, axis=1) | np.all(w <= 0, axis=1)) & (np.abs(area) > 1e-12)
+        above = (w[hit] * z[near[hit]]).sum(axis=1) / area[hit] > p[2]
+        out[k] = np.sign(area[hit][above]).sum() > 0
+    return out
 
 
 def _flaw(shape) -> np.ndarray | None:
@@ -1259,8 +1322,8 @@ def _flaw(shape) -> np.ndarray | None:
     lo, hi = _bounds(shape)
     middle, said = (lo + hi) / 2, _volume(shape)
     off = math.inf
-    for fine in (1.5e-3, 3e-4):                         # a thin blade needs the finer one to tell
-        net = _coarse_net(shape, max(float(np.linalg.norm(hi - lo)) * fine, 1e-3))
+    for fine in (None, 3e-4):                           # a thin blade needs the finer one to tell
+        net = _coarse_net(shape, max(float(np.linalg.norm(hi - lo)) * fine, 1e-3)) if fine else _net(shape)
         tris = net.triangles
         if not len(tris):
             return middle
@@ -1274,6 +1337,20 @@ def _flaw(shape) -> np.ndarray | None:
         if off < 0.03 * abs(said) or off < 0.5 * before < math.inf:
             return None
     return middle
+
+
+_netted: deque = deque(maxlen=6)
+
+
+def _net(shape):
+    """The coarsest net ``_flaw`` looks at, remembered for the last few shapes."""
+    for known, net in tuple(_netted):
+        if known.IsSame(shape):
+            return net
+    lo, hi = _bounds(shape)
+    net = _coarse_net(shape, max(float(np.linalg.norm(hi - lo)) * 1.5e-3, 1e-3))
+    _netted.append((shape, net))
+    return net
 
 
 def _coarse_net(shape, off: float):
@@ -1311,7 +1388,7 @@ def _meet(body, tools: list, inside: bool) -> bool:
     part = BRepClass3d_SolidClassifier(body)
     lo, hi = _bounds(body)
     rng = np.random.default_rng(1)
-    for tool in tools[:20]:
+    for tool in [t for t in tools if _count_solids(t)][:20]:
         a, b = _bounds(tool)
         if inside:
             a, b = np.maximum(a, lo), np.minimum(b, hi)

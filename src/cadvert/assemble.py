@@ -91,6 +91,8 @@ class _Spot:
     blind: bool = False          # … and whether that is a bottom
     frame: bool = False          # the part's origin or centre: no side of it, so it has no "out"
     along: np.ndarray | None = None  # which way something long lies in it: a key in its keyway
+    sunk: tuple | None = None    # … how deep its counterbore was asked for, and how much of that is below
+                                 # the surface all round: on a curved one, less
 
 
 @dataclass
@@ -632,7 +634,7 @@ def _hole_spot(part: _Part, h: dict, which: str) -> _Spot | None:
     end = h["bottom"] if blind else h["far"]
     if which in ("", "entry"):
         start = h["seat"] if h["seat"] and not which else h["entry"]
-        return _Spot(at + way * start, -way, r, end - start, blind)
+        return _Spot(at + way * start, -way, r, end - start, blind, sunk=None if which else h.get("sunk"))
     if which == "middle":
         return _Spot(at + way * (h["entry"] + end) / 2, -way)
     if which == "bottom" and blind:
@@ -681,6 +683,8 @@ def _measure_hole(part: _Part, h: dict) -> None:
             return
     entry, far = rim(h["mouth"], 0, min), rim(h["radius"], 1, max)
     h["entry"] = max(0.0, entry or 0.0)
+    if h["seat"]:
+        h["sunk"] = h["seat"], h["seat"] - max([0.0] + [first for first, _ in ring(h["mouth"] + 0.05, 8)])
     through = far is not None and (depth is None or far <= depth + 1e-3)
     h["far"] = far if through else None
     h["bottom"] = None if through else (depth if depth is not None else 0.0)
@@ -957,10 +961,18 @@ class _Layout:
                 raise RecipeError(_which(p["from"], part, len(start)))
             copy, spot, on = targets[0]
             return [(_shifted(_match(start, [s for _, s, _ in targets], copy, p), copy, spot, offset), on, None, None)]
-        out = []
+        out, proud = [], []
         for copy, spot, on in targets:
             m = _shifted(_connect(part, start[0], copy, spot, p), copy, spot, offset)
             out.append((m, on, m[:3, 2] if _directed(p) else spot.axis, m[:3, :3] @ start[0].at + m[:3, 3]))
+            proud.append(_head_above(part, m, spot))
+        if max(proud) > 0.1:
+            more, n = max(proud) / scale, sum(x > 0.1 for x in proud)
+            self.shop.warnings.append(
+                f"{self._called(i)}: the head of {part.name} sticks out of its counterbore by up to {more:.2g} "
+                f"{self.shop.units}" + (f", at {n} of {len(proud)} holes" if len(proud) > 1 else "") +
+                ", as the surface curves away there or the hole starts outside it. To hide the head, make the "
+                f"counterbore at least {math.ceil(more * 10) / 10:g} {self.shop.units} deeper.")
         return out
 
     def _from(self, part: _Part, name) -> list[list[_Spot]]:
@@ -1140,6 +1152,19 @@ def _connect(part: _Part, start: _Spot, copy: _Copy, spot: _Spot, p: dict) -> np
         turn = _twist({"x_axis": (home[:3, :3].T @ spot.along).tolist()}, axis, turn) @ turn
     down = _slide(part, start.at, -facing, spot) if spot.hole and not p.get("flip") else 0.0
     return _at(home @ _twist(p, axis, turn) @ turn, start.at, spot.at - spot.axis * down)
+
+
+def _head_above(part: _Part, m: np.ndarray, spot: _Spot) -> float:
+    """How far a screw's head stands out of a counterbore that was made deep enough to hide it."""
+    from .build import _bounds
+    if spot.sunk is None or not part.standard or not part.size:
+        return 0.0
+    head = float(_bounds(part.plain)[1][2])
+    deep, hidden = spot.sunk
+    if head < 0.1 or deep < head - 0.05:        # no head above its seat; or never meant to be hidden
+        return 0.0
+    top = m[:3, :3] @ np.array([0.0, 0.0, head]) + m[:3, 3]
+    return float((top - spot.at) @ spot.axis) - hidden
 
 
 def _slide(part: _Part, at: np.ndarray, up: np.ndarray, spot: _Spot) -> float:

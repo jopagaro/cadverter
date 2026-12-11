@@ -214,3 +214,13 @@ def test_the_car_in_the_instructions_comes_out_well():
     steps, _ = json.JSONDecoder().raw_decode(guide[guide.index('[{"op": "freeform"'):])
     car = build_part({"name": "Car", "steps": steps})
     assert car.solids == 1 and not car.warnings and 60_000 < car.volume < 130_000
+
+
+def test_the_case_in_the_instructions_comes_out_well():
+    """Two halves from one outside. OpenCascade drills only one of the base's two holes if it isn't
+    watched, and one screw then runs into it."""
+    from cadvert.assemble import build_assembly
+    guide = server._ASSEMBLY_GUIDE
+    recipe, _ = json.JSONDecoder().raw_decode(guide[guide.index('{"name": "Handheld case"'):])
+    case = build_assembly(recipe)
+    assert case.warnings == [] and [p["quantity"] for p in case.parts] == [1, 1, 2, 2]

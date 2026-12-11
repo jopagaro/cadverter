@@ -523,7 +523,8 @@ HOLE: {"op": "hole", "at": [x, y, z] or a list of points, each ON the surface wh
 "direction": into the material (default "-z"), "depth": leave it out to go through everything in line, \
 and one of:
 - "for": "M5" — for a screw to pass through; "head": "counterbored" sinks a socket head, "countersunk" a \
-flat one, at the right sizes.
+flat one, at the right sizes. "counterbore": {"depth": 8} with it sinks the head deeper, as it must where the \
+surface curves away. On a curved surface "at" may lie outside the part; depths count from "at".
 - "thread": "M5" — tapped, to be screwed into, with a real thread ("threads": "cosmetic" for the tap drill \
 only); "thread_depth" if not to the end.
 - "diameter", optionally with "counterbore": {"diameter", "depth"} or "countersink": {"diameter", "angle": 90}.
@@ -561,7 +562,7 @@ way it runs), and along it, each a number or [position, value] points joined by 
 moves the middle sideways, or give "left" and "right" instead of "width" where the two sides differ, and \
 "crest", how far sideways the highest line is. "shape": 2 sections are ellipses, 2.5 fuller, 4–6 nearly \
 boxes, or {"top": 2.5, "bottom": 5}, or points along it. "waist": 0–1, how far up the widest line is; "flat": \
-"bottom" makes it stand, {"bottom": 2} with that edge rounded. "start" and "end": "flat", "round", "point", \
+"bottom" makes it stand, {"bottom": 2} with that edge rounded (its rounded ends then come down to that floor). "start" and "end": "flat", "round", "point", \
 {"round": 12} (the length that closes it) or {"edge": 2}, all inside its length. "wall": 2 makes it hollow, with \
 "open": ["end"] or ["bottom"]. Take 4–8 points for each curve from how the thing looks from the side and from \
 above.
@@ -672,8 +673,9 @@ into each other, that nothing holds, or that were never placed) — or what fail
 
 TO CHANGE the current assembly, send "update": true with only what is different: a part in "parts" \
 replaces the one of that name, or with "update": true in it changes only those of its steps that have \
-the same "id" ({"parts": {"lid": {"update": true, "steps": [{"id": "holes", …}]}}}), an entry in "place" replaces the entries with the same "id" (or, \
-without one, of the same "part"), "params" are merged, and "remove" takes names out. Everything \
+the same "id" ({"parts": {"lid": {"update": true, "steps": [{"id": "holes", …}]}}}; "before" and "remove" work \
+there as in build_part), an entry in "place" replaces the entries with the same "id" (or, \
+without one, of the same "part"), "params" and "shapes" are merged, and "remove" takes names out. Everything \
 else stays. Send the whole recipe only the first time.
 
 "parts" — each DIFFERENT part once, by a short name (letters, digits, _). A part is one of:
@@ -682,7 +684,8 @@ is easy to make, e.g. standing on Z = 0 and centred; "place" puts it where it be
 - "standard": a catalogue part at its real size, so never model these yourself. With "size" ("M6", \
 "1/4-20") and "length": "socket_head_screw", "button_head_screw", "hex_bolt" (length without the head), \
 "pan_head_screw" (M2 up), "countersunk_screw" (length with it), "set_screw", "threaded_rod"; "dowel_pin" (size \
-in mm); "key" ("size": the shaft's diameter, or "5x5"). With "size": "hex_nut", "lock_nut", "washer", "spring_washer", "heat_set_insert" (M3 needs a 4 mm hole, M4 5.6, M5 6.4), \
+in mm); "key" ("size": the shaft's diameter, or "5x5"). With "size": "hex_nut", "lock_nut", "washer", "spring_washer", \
+"heat_set_insert" (M3: a 4 mm hole, 5.7 long; M4: 5.6, 8.1 long; M5: 6.4, 9.5 long; its hole about 1 deeper), \
 "ball_bearing" ("608", "6201"), "circlip" (by shaft diameter, 3–50), "stepper_motor" ("NEMA17"; its shaft is up \
 and its face on Z = 0). "threads": true models a screw's or nut's thread; leave it out unless it is to be \
 printed or looked at closely.
@@ -735,6 +738,28 @@ More placements: a washer, bolt and nut through a plate: [{"part": "washer", "to
 {"part": "bolt", "to": "washer.top"}, {"part": "nut", "to": "plate.holes.far"}]. A shaft through a \
 bearing in its seat: [{"part": "bearing", "to": "block.seat"}, {"part": "shaft", "to": \
 "bearing.center", "from": "center"}].
+
+EXAMPLE — a moulded case: both halves cut from one outside, a lip that locates them, screws from below into inserts:
+{"name": "Handheld case", "params": {"wall": 2}, "shapes": {
+  "outer": {"op": "freeform", "axis": "x", "top": [[0, 9], [40, 11], [85, 9]], "bottom": -8, "width": [[0, 34], \
+[40, 40], [85, 34]], "shape": 3, "start": {"round": 14}, "end": {"round": 14}},
+  "skin": [{"op": "shape", "name": "outer"}, {"op": "shape", "name": "outer", "inset": "=wall", "mode": "cut"},
+    {"op": "cylinder", "diameter": 9, "height": 40, "base": [13, 0, -20], "pattern": {"type": "linear", "direction": \
+"+x", "count": 2, "spacing": 59}},
+    {"op": "shape", "name": "outer", "mode": "intersect"}],
+  "lip": [{"op": "shape", "name": "outer", "inset": "=wall/2"}, {"op": "shape", "name": "outer", "inset": "=wall", \
+"mode": "cut"},
+    {"op": "box", "mode": "intersect", "size": [200, 100, 1.5], "center": [0, 0, 0.75]}]},
+ "parts": {
+  "base": {"steps": [{"op": "shape", "name": "skin"}, {"op": "box", "mode": "intersect", "size": [200, 100, 50], \
+"center": [0, 0, -25]}, {"op": "shape", "name": "lip"},
+    {"op": "hole", "id": "screws", "for": "M3", "head": "counterbored", "at": [[13, 0, -8], [72, 0, -8]], "direction": "+z"}]},
+  "lid": {"steps": [{"op": "shape", "name": "skin"}, {"op": "box", "mode": "intersect", "size": [200, 100, 50], \
+"center": [0, 0, 25]}, {"op": "shape", "name": "lip", "outset": 0.15, "mode": "cut"},
+    {"op": "hole", "id": "inserts", "diameter": 4, "depth": 6.5, "at": [[13, 0, 0], [72, 0, 0]], "direction": "+z"}]},
+  "insert": {"standard": "heat_set_insert", "size": "M3"},
+  "screw": {"standard": "socket_head_screw", "size": "M3", "length": 10}},
+ "place": [{"part": "base"}, {"part": "lid"}, {"part": "insert", "to": "lid.inserts"}, {"part": "screw", "to": "base.screws"}]}
 
 MOVING PARTS are shown in one position: make it a param ({"open": 30}), build once at each end of the \
 travel to see that nothing collides, then leave it where it shows best. What a handle or a lid sweeps \

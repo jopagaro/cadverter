@@ -202,8 +202,15 @@ def screw_hole(s: dict, mm: float) -> dict:
     millimetres the recipe's unit is."""
     if "for" not in s and "head" not in s:
         return s
+    deeper = s.get("counterbore") if s.get("head", "counterbored") == "counterbored" else None
+    if isinstance(deeper, dict) and set(deeper) <= {"diameter", "depth"}:       # the standard one, but for this
+        s = {k: v for k, v in s.items() if k != "counterbore"} | {"head": "counterbored"}
+    else:
+        deeper = {}
     if given := {"diameter", "radius", "thread", "counterbore", "countersink"} & set(s):
-        raise RecipeError(f"\"for\" and \"head\" work out the hole's sizes; leave out {', '.join(sorted(given))}")
+        raise RecipeError(f"\"for\" and \"head\" work out the hole's sizes; leave out {', '.join(sorted(given))}" + (
+            ". To sink the head of a socket screw deeper, give \"counterbore\": {\"depth\": …} and no other \"head\" than "
+            "\"counterbored\"" if "counterbore" in given else ""))
     if s.get("for") in (None, ""):
         raise RecipeError("\"head\" goes with \"for\", the screw's size, e.g. \"for\": \"M5\"")
     d = read_thread(s["for"]).major
@@ -217,7 +224,7 @@ def screw_hole(s: dict, mm: float) -> dict:
     if head == "counterbored":
         wide, high, *_ = _row("socket_head_screw", d)
         wide = next((v for k, v in _SUNK.items() if abs(k - d) < 1e-4), wide + _INCH / 32)
-        out["counterbore"] = {"diameter": wide / mm, "depth": (high + (0.4 if d < 7 else 0.6)) / mm}
+        out["counterbore"] = {"diameter": wide / mm, "depth": (high + (0.4 if d < 7 else 0.6)) / mm, **deeper}
     elif head == "countersunk":
         inches = any(abs(k * _INCH - d) < 1e-4 for k in inch)
         out["countersink"] = {"diameter": _row("countersunk_screw", d)[0] / mm, "angle": 82 if inches else 90}
