@@ -98,7 +98,7 @@ make generate     # regenerate CADVERT.xcodeproj from project.yml
 make build-mac    # Debug build → build/Build/Products/Debug/CADVERT.app
 make run-mac
 make build-ios    # iPad/iPhone simulator build
-make test         # 27 tests: SSE parser, models, markdown, providers, local engine, on-device AI
+make test         # 95 tests: SSE parser, models, markdown, providers, drawings, sheets, local engine, on-device AI
 ```
 
 Or open `CADVERT.xcodeproj` in Xcode and run the `CADVERT` scheme on "My Mac" or any
@@ -193,7 +193,7 @@ builds (`#if DEBUG`); a Release/App Store build ignores them and always starts e
 
 ## Verified so far (this machine, Xcode 26.6)
 
-- macOS Debug + iOS Simulator builds succeed; 22/22 tests pass, including a real
+- macOS Debug + iOS Simulator builds succeed; 95/95 tests pass, including a real
   integration test that boots the engine from the repo `.venv`, converts
   `samples/test_block_with_holes.step` (8 faces, 18 edges, 7 rendered views) and cleans up.
 - Mac app launched with the bundled 1.0 GB engine: the child interpreter runs from
