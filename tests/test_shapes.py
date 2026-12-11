@@ -388,3 +388,14 @@ def test_a_hole_that_opencascade_leaves_out_is_found():
     assert _left_out("cut", body, [*drills, nothing], both) is None
     assert _left_out("cut", body, drills, one)[0] == pytest.approx(lo[0] + (hi[0] - lo[0]) * 0.65, abs=2)
     assert _left_out("cut", body, [nothing, nothing], body) is None
+
+
+def test_drilling_that_first_breaks_the_body_is_done_another_way():
+    """The first tries leave out a hole, and the next gives a broken body, whose faces can't be merged in any time."""
+    made = build_part({"steps": [
+        {"op": "freeform", "axis": "x", "top": [[0, 9], [40, 11], [85, 9]], "bottom": -8, "width": [[0, 34], [40, 40], [360, 34]],
+         "shape": 3, "start": {"round": 14}, "end": {"round": 14}},
+        {"op": "cylinder", "mode": "cut", "diameter": 6, "height": 6, "base": [20, 0, 5], "mirror": "XZ",
+         "pattern": {"type": "linear", "direction": "+x", "count": 3, "spacing": 20}},
+        {"op": "hole", "for": "M3", "head": "counterbored", "counterbore": {"depth": 5}, "direction": "+z", "at": [[13, 0, -8], [72, 0, -8]]}]})
+    assert made.warnings == [] and made.volume == pytest.approx(204805.6, abs=5)

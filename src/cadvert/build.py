@@ -1193,7 +1193,7 @@ def _plane_of(face):
 
 # ── Shape helpers ────────────────────────────────────────────────────────────
 
-def _boolean(mode: str, body, tools: list, fuzzy: float = 0.0):
+def _boolean(mode: str, body, tools: list, fuzzy: float = 0.0, again: bool = False):
     from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
     from OCP.TopTools import TopTools_ListOfShape
 
@@ -1213,6 +1213,8 @@ def _boolean(mode: str, body, tools: list, fuzzy: float = 0.0):
     op.Build()
     if not op.IsDone():
         raise RecipeError(f"the {'union' if mode == 'add' else mode} failed in OpenCascade")
+    if again and not _is_valid(op.Shape()):         # no use, and merging the faces of one can go on for ever
+        return op.Shape()
     return _unify(op.Shape())
 
 
@@ -1227,7 +1229,7 @@ def _combined(mode: str, body, tools: list):
         return result
     for fuzzy, nudge in ((1e-5, 0.0), (1e-4, 0.0), (0.0, 2e-3), (1e-5, -3e-3), (0.0, 9e-3), (0.0, 0.04)):
         moved = [_translate(t, np.array([0.61, 0.53, 0.59]) * nudge) for t in tools] if nudge else tools
-        again = _boolean(mode, body, moved, fuzzy)
+        again = _boolean(mode, body, moved, fuzzy, again=True)
         if not _wrong(mode, body, tools, again):
             return again
     if wrong == "nothing":

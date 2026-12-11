@@ -52,4 +52,4 @@ jobs:
         shell: bash
         run: |
           cadvert samples/test_block_with_holes.step --no-render -o part.hsd.txt > out.txt
-          grep -c 'HOLE' out.txt
+          grep -c 'Through Hole' out.txt

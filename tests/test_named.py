@@ -138,9 +138,9 @@ def test_mirror_makes_the_other_side_too():
 def test_a_cut_that_fails_silently_is_tried_again(monkeypatch):
     real, calls = build._boolean, []
 
-    def lazy(mode, body, tools, fuzzy=0.0):
+    def lazy(mode, body, tools, fuzzy=0.0, **more):
         calls.append(fuzzy)
-        return body if len(calls) < give_up else real(mode, body, tools, fuzzy)
+        return body if len(calls) < give_up else real(mode, body, tools, fuzzy, **more)
 
     body = build._primitive("box", {"size": [20, 20, 20]})
     tool = build._primitive("box", {"size": [5, 5, 50]})
