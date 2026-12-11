@@ -254,3 +254,26 @@ def test_parts_list_has_materials_when_there_are_any(coloured):
     assert [(r["Part"], r["Quantity"], r["Material"]) for r in rows(coloured.assembly)] == [
         ("Plate", "2", "Stahl ß"), ("Distanz Ø40", "1", "")]
     assert "Material" not in rows(_three_blocks()[1])[0]
+
+
+def test_a_triangle_missing_from_a_curved_face_is_noticed_and_made_again(monkeypatch):
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.TopLoc import TopLoc_Location
+
+    from cadvert import export
+    from cadvert.build import build_part
+    from cadvert.shapes import _faces
+    body = build_part({"steps": [{"op": "freeform", "axis": "x", "top": [[0, 10], [40, 30], [90, 12]], "bottom": 0,
+                                  "width": [[0, 30], [50, 50], [90, 30]], "start": "round", "end": "round"}]}).shape
+    BRepMesh_IncrementalMesh(body, 0.2, False, 0.3, True)
+    face = max(_faces(body), key=lambda f: BRep_Tool.Triangulation_s(f, TopLoc_Location()).NbTriangles())
+    assert not export._is_torn(face)
+    mesh = BRep_Tool.Triangulation_s(face, TopLoc_Location())
+    mesh.SetTriangle(mesh.NbTriangles() // 2, mesh.Triangle(1))
+    assert export._is_torn(face)
+
+    whole, asked = export.open_edges(export.weld(export.tessellate(body)[0]).triangles), []
+    monkeypatch.setattr(export, "_is_torn", lambda f: asked.append(f) or len(asked) == 1)
+    again = export.weld(export.tessellate(body)[0])
+    assert whole == 0 == export.open_edges(again.triangles) and len(asked) > 1

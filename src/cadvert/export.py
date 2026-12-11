@@ -96,6 +96,7 @@ def tessellate(shape, *, name: str = "Part", assembly=None) -> list[Body]:
     """
     from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy
     from OCP.BRepMesh import BRepMesh_IncrementalMesh
+    from OCP.BRepTools import BRepTools
     from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
     from OCP.TopExp import TopExp
     from OCP.TopTools import TopTools_IndexedMapOfShape
@@ -113,6 +114,13 @@ def tessellate(shape, *, name: str = "Part", assembly=None) -> list[Body]:
 
     faces = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(copy, TopAbs_FACE, faces)
+    # Now and then a few triangles are missing in the middle of a freeform face with a lot cut out
+    # of it. A little finer, they are there.
+    for finer in (0.93, 0.86, 0.8, 0.74):
+        if not any(_is_torn(TopoDS.Face_s(faces.FindKey(i))) for i in range(1, faces.Extent() + 1)):
+            break
+        BRepTools.Clean_s(copy)
+        BRepMesh_IncrementalMesh(copy, linear * finer, False, 0.2, True)
 
     owner = assembly.face_owner if assembly else {}
     groups: dict[int, list[tuple[np.ndarray, ...]]] = {}
@@ -135,6 +143,34 @@ def tessellate(shape, *, name: str = "Part", assembly=None) -> list[Body]:
         bodies.append(Body(names.get(key, name), np.concatenate(positions),
                            np.concatenate(triangles), np.concatenate(normals), colors.get(key, "")))
     return bodies
+
+
+def _is_torn(face) -> bool:
+    """Whether a freeform face's triangles have an open edge away from the face's own boundary."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_BezierSurface, GeomAbs_BSplineSurface
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopLoc import TopLoc_Location
+    from OCP.TopoDS import TopoDS
+
+    if BRepAdaptor_Surface(face, False).GetType() not in (GeomAbs_BSplineSurface, GeomAbs_BezierSurface):
+        return False
+    place = TopLoc_Location()
+    mesh = BRep_Tool.Triangulation_s(face, place)
+    if mesh is None or not mesh.NbTriangles():
+        return False
+    rim, edges = set(), TopExp_Explorer(face, TopAbs_EDGE)
+    while edges.More():
+        line = BRep_Tool.PolygonOnTriangulation_s(TopoDS.Edge_s(edges.Current()), mesh, place)
+        if line is not None:
+            rim |= {line.Node(k) for k in range(1, line.NbNodes() + 1)}
+        edges.Next()
+    tris = np.array([mesh.Triangle(k).Get() for k in range(1, mesh.NbTriangles() + 1)])
+    sides = np.sort(np.concatenate([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
+    sides, uses = np.unique(sides, axis=0, return_counts=True)
+    return not np.isin(sides[uses == 1], list(rim)).all()
 
 
 def _body_names(assembly, fallback: str) -> dict[int, str]:

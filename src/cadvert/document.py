@@ -1056,7 +1056,7 @@ def _clearances(graph, assembly) -> list:
 
 def _clearance_lines(rels: list, units: str, most: int = 8) -> list[str]:
     """The neighbours that are made to a fit or a gap, tightest first, then those that just touch."""
-    room: dict[tuple, float] = {}
+    room: dict[tuple, str] = {}
     same: dict[str, None] = {}
     touching: dict[str, None] = {}
     for r in rels:
@@ -1065,9 +1065,11 @@ def _clearance_lines(rels: list, units: str, most: int = 8) -> list[str]:
         if r.value == 0:
             (touching if flat else same)[f"{one}–{two}" + ("" if flat else f" ({r.notes.split(' ')[0]})")] = None
         else:
-            room.setdefault((one, two, "between flat faces" if flat else r.notes, r.value), r.value)
-    lines = [f"  {a} and {b if b != a else 'the next one'}: " + (f"overlap by {fmt(-v)}{units}" if v < 0 else f"{fmt(v)}{units} of room") + f" ({note})"
-             for (a, b, note, _), v in sorted(room.items(), key=lambda x: x[1])]
+            # Equal pairs are said once, with the place of the first.
+            where = "".join(r.notes.partition(", around ")[1:])
+            room.setdefault((one, two, "between flat faces" if flat else r.notes, r.value), where)
+    lines = [f"  {a} and {b if b != a else 'the next one'}: " + (f"overlap by {fmt(-v)}{units}" if v < 0 else f"{fmt(v)}{units} of room") + f" ({note}{where})"
+             for (a, b, note, v), where in sorted(room.items(), key=lambda x: x[0][3])]
     if len(lines) > most:
         lines[most:] = [f"  … and {len(lines) - most} more pairs of parts with more room"]
     for words, pairs in (("Exactly the same size, shaft and hole", list(same)), ("Flat against each other", list(touching))):

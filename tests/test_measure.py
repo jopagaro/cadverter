@@ -95,3 +95,11 @@ def test_a_file_in_other_units_is_read_into_millimetres(tmp_path, unit, name):
     text = read.to_text()
     assert "Size: 25.400 × 50.800 × 12.700 mm" in text
     assert (f"the file was drawn in {name}" in text) == bool(name)
+
+
+def test_the_size_of_a_part_with_rounded_edges_is_its_own():
+    """OpenCascade's quick box is a tenth too big round a piece of a torus or a ball."""
+    for steps, size in (([{"op": "cylinder", "diameter": 30, "height": 12}, {"op": "fillet", "radius": 3, "edges": "all"}], (30, 30, 12)),
+                        ([{"op": "sphere", "diameter": 20}], (20, 20, 20))):
+        box = utils.extent(build_part({"steps": steps}).shape)
+        assert [b - a for a, b in box.values()] == pytest.approx(size, abs=1e-4)

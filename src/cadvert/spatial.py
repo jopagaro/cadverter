@@ -146,8 +146,9 @@ class _Flats:
             self._boxes = np.array(low).reshape(-1, 3), np.array(high).reshape(-1, 3)
         return self._boxes
 
-    def overlap(self, i: int, j: int) -> bool:
-        """Whether two parallel faces lie over each other anywhere, as far as a grid of points tells."""
+    def overlap(self, i: int, j: int) -> tuple[float, float, float] | None:
+        """A point in the middle of where two parallel faces lie over each other, halfway between them;
+        None if they don't, as far as a grid of points tells."""
         u, v, one = self.outline(i)
         two = self.outline(j)
         ends = np.concatenate([two[2][:, :2], two[2][:, 2:]])
@@ -156,11 +157,15 @@ class _Flats:
         mine = np.concatenate([one[:, :2], one[:, 2:]])
         low, high = np.maximum(mine.min(0), other.min(0)), np.minimum(mine.max(0), other.max(0))
         if (high - low).min() < 1e-4:
-            return False
+            return None
         steps = np.array([0.02, 0.15, 0.31, 0.5, 0.69, 0.85, 0.98])
         x, y = (a.ravel() for a in np.meshgrid(*(low[k] + steps * (high[k] - low[k]) for k in (0, 1))))
         points = np.outer(x, u) + np.outer(y, v)
-        return bool((self.contains(i, points) & self.contains(j, points)).any())
+        both = points[self.contains(i, points) & self.contains(j, points)]
+        if not len(both):
+            return None
+        middle = both[np.argmin(((both - both.mean(0)) ** 2).sum(1))]
+        return tuple((middle + (self.levels[i] - self.levels[j]) / 2 * self.normals[i]).tolist())
 
     def facing(self, gap_low: float, gap_high: float, inside: bool):
         """Pairs of parallel faces that look away from each other with material between them
@@ -589,8 +594,9 @@ def part_clearances(graph: TopologyGraph, assembly, parts: list, nearest: float 
             one, two = own[flats.ids[i]], own[flats.ids[j]]
             if one == two or "flat" in found.get((min(one, two), max(one, two)), {}):
                 continue
-            if flats.overlap(i, j):
-                note(one, two, "flat", max(gap, 0.0), f"F{flats.ids[i]} to F{flats.ids[j]}")
+            if at := flats.overlap(i, j):
+                note(one, two, "flat", max(gap, 0.0), f"F{flats.ids[i]} to F{flats.ids[j]}, around "
+                                                      f"[{', '.join(fmt(round(x, 3) + 0.0) for x in at)}]")
             if tried > 4000:
                 break
     return [SpatialRelationship(CLEARANCE, round(value, 3) + 0.0, parts[i].name, parts[j].name,

@@ -206,7 +206,7 @@ def extent(shape) -> dict[str, tuple[float, float]] | None:
         BRepBndLib.Add_s(part, box)
         return None if box.IsVoid() else box.Get()
 
-    if not any(_is_freeform(f) for f in faces):
+    if not any(_is_freeform(f) or _is_boxed_loosely(f) for f in faces):
         ends = quick(shape)
     else:
         # Only the faces that may reach furthest need the careful way.
@@ -252,6 +252,16 @@ def faces_of(shape):
 
 def _is_freeform(face) -> bool:
     return _kind(face) != "plain"
+
+
+def _is_boxed_loosely(face) -> bool:
+    """Whether the quick box of a face is too big: of a rounded edge (a piece of a torus) by up to a
+    tenth of its size, and of a piece of a ball."""
+    from OCP.BRep import BRep_Tool
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Sphere, GeomAbs_Torus
+    return BRep_Tool.Surface_s(face) is not None \
+        and BRepAdaptor_Surface(face, False).GetType() in (GeomAbs_Torus, GeomAbs_Sphere)
 
 
 def _kind(face) -> str:
