@@ -70,7 +70,7 @@ jobs:
 
       - name: Use the app
         run: >
-          uv run --no-project --with playwright==1.65.3 --with pywinauto==0.6.9
+          uv run --no-project --with playwright==1.65.3 --with pywinauto==0.6.9 --with pillow
           python windows/tests/app_test.py "$env:LOCALAPPDATA\CADVERT\CADVERT.exe" windows/build/screenshots
 
       - name: Install over it, then remove it

@@ -54,6 +54,7 @@ def main(app: str, pictures: Path) -> None:
             ok("opened a file from a second launch")
             assert engines(), "no engine is running"
         except BaseException:
+            desktop(pictures / "failed-desktop.png")
             with contextlib.suppress(Error):
                 picture(page, pictures, "failed")
                 print(page.evaluate("window.__TAURI__?.core.invoke('engine_log')"), file=sys.stderr)
@@ -225,9 +226,22 @@ def export(page: Page, path: Path) -> None:
     # Windows hides the ending unless it is told to show them all, and adds it to what is typed.
     assert name.window_text() in ("Mounting plate", "Mounting plate.stl"), name.window_text()
     name.set_edit_text(str(path.with_suffix("")))
-    dialog.child_window(title="&Save", class_name="Button").click()
+    # A press can come to nothing while the dialog is still finding its feet, so press until it has gone.
+    for _ in range(10):
+        with contextlib.suppress(Exception):             # it may close as it is being looked at
+            dialog.child_window(title="&Save", class_name="Button").click()
+            dialog.wait_not("visible", timeout=3)
+        if not dialog.exists():
+            break
     expect(page.locator("#toast")).to_have_text("Saved", timeout=30_000)
     assert path.stat().st_size > 10_000, path
+
+
+def desktop(path: Path) -> None:
+    """The whole screen, with any dialog that the page itself knows nothing of."""
+    with contextlib.suppress(Exception):
+        from PIL import ImageGrab
+        ImageGrab.grab(all_screens=True).save(path)
 
 
 def ok(what: str) -> None:
