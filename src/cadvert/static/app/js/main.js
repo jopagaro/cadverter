@@ -5,6 +5,7 @@ import * as engine from './engine.js';
 import * as shell from './shell.js';
 import { DrawingView } from './drawing.js';
 import { el, renderMarkdown } from './markdown.js';
+import { renderOpenUI } from './openui.js';
 import { PartViewer, PRESETS } from './viewer.js';
 
 const $ = (id) => document.getElementById(id);
@@ -313,6 +314,30 @@ function bubble(role, ...content) {
   return node;
 }
 
+/** What the cards and buttons in an answer do (openui.js). */
+const ANSWER_ACTIONS = {
+  canShow: () => Boolean(viewer3d) && hasPart() && !state.session.drawing && !state.session.is_mesh,
+  async show(targets, label) {
+    const s = state.session;
+    try {
+      const { _highlight: shown } = await engine.tool(s.session_id, 'show_in_viewer', { targets });
+      if (state.session !== s) return;
+      if (!shown?.faces?.length) toast('Couldn’t find that on the part.');
+      else showAnswer({ faces: shown.faces, label: label || shown.label });
+    } catch (error) {
+      toast(`Couldn’t show it: ${error.message ?? error}`);
+    }
+  },
+  ask: (text) => send(text),
+  edit(text) {
+    $('input').value = text;
+    resizeInput();
+    $('input').focus();
+    $('input').setSelectionRange(text.length, text.length);
+  },
+};
+const ANSWER_BLOCKS = { 'openui-lang': (text, closed) => renderOpenUI(text, closed, ANSWER_ACTIONS) };
+
 /**
  * A reply as it streams in. Models write "Let me check the bores…", call a tool, write again,
  * then answer: text before a tool call is working, and the answer is what comes after the
@@ -366,7 +391,7 @@ class Reply {
     this.queued = null;
     const chat = $('chat');
     const following = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 60;
-    const parts = [renderMarkdown(this.answer)];
+    const parts = [renderMarkdown(this.answer, ANSWER_BLOCKS)];
     if (this.activity) {
       const spinner = el('span');
       spinner.className = 'spinner';
@@ -413,7 +438,7 @@ async function send(text) {
 
   try {
     for await (const event of engine.chat(session.session_id, messages,
-      { provider: using, model: model(using), key: state.keys[using], signal: stream.signal })) {
+      { provider: using, model: model(using), key: state.keys[using], ui: recall('openui', '') ? 'openui' : '', signal: stream.signal })) {
       if (event.content) reply.text(event.content);
       if (event.tool_call) reply.tool(event.tool_call);
       if (event.highlight) { reply.highlight = event.highlight; showAnswer(event.highlight); }
@@ -513,6 +538,7 @@ function openSettings(message) {
   $('settingsNotice').hidden = !message;
   document.querySelector(`input[name="provider"][value="${provider()}"]`).checked = true;
   document.querySelector(`input[name="theme"][value="${window.cadvertTheme.saved()}"]`).checked = true;
+  $('openui').checked = Boolean(recall('openui', ''));
   entered = { ...state.keys };
   showProviderSettings();
   $('settings').showModal();
@@ -568,6 +594,7 @@ async function saveSettings(event) {
   remember('provider', of);
   if ($('model').value) remember(`model_${of}`, $('model').value);
   window.cadvertTheme.set(chosen('theme'));
+  remember('openui', $('openui').checked ? '1' : '');
   showModel();
   $('settings').close();
   const { unsent } = state;

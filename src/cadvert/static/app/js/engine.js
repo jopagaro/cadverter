@@ -35,6 +35,7 @@ export const drawing = (session) => json(`/drawing/${session}`);
 export const face = (session, id) => json(`/face/${session}/${id}`);
 export const mesh = async (session) => (await request(`/mesh/${session}`)).arrayBuffer();
 export const exportFile = async (session, kind) => (await request(`/export/${session}/${kind}`)).blob();
+export const tool = (session, name, args) => json(`/tool/${session}`, post({ name, arguments: args }));
 export const forget = (session) => fetch(`/session/${session}`, { method: 'DELETE' }).catch(() => {});
 
 export function convert(file) {
@@ -51,9 +52,9 @@ export const models = (provider, key) =>
  * Send the conversation and yield what comes back: {content}, {tool_call}, {highlight} and
  * {part} objects, in order. Throws if the model or the engine reports an error.
  */
-export async function* chat(session, messages, { provider, model, key, signal }) {
+export async function* chat(session, messages, { provider, model, key, ui, signal }) {
   const response = await request(`/chat/${session}`, {
-    ...post({ messages, rich: true, viewer: true },
+    ...post({ messages, rich: true, viewer: true, ...(ui && { ui }) },
       { 'X-Provider': provider, 'X-Model': model, [keyHeader(provider)]: key }),
     signal,
   });

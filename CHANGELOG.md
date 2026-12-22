@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **Tables in answers squeezed their columns to a letter or two (web app).** A reply's
+  table could show "Mas / s" for "Mass" and break "124 g" over two lines, because words were
+  allowed to break anywhere. Words now stay whole when columns are sized, short cells (a
+  size with its unit, a name) stay on one line, and a table too wide for the message
+  scrolls sideways instead.
 - **The model picker silently answered with a different model than you chose.** The server
   kept a hardcoded allow-list and quietly substituted a cheap default for anything not on
   it, so a user could select their best model and never learn they were answered by another.
@@ -13,6 +18,12 @@
 
 ### Added
 
+- **Cards and buttons in answers (experimental, web app).** With Settings → Answers → Cards
+  and buttons on, the model can end a reply with an OpenUI Lang block that the page draws as
+  cards: values with a Show button that lights them up in the 3D view, warnings, the
+  assumptions behind a design with a Change button, and follow-up questions as buttons. The
+  page sends `"ui": "openui"` and the engine adds the rules for it; other clients are
+  unchanged. Built from `openui/` (see its README).
 - **Design a part from a description.** `POST /design` starts a session with no file; its
   chat offers the model a `build_part` tool, which takes a JSON recipe (boxes, cylinders,
   extrusions, revolves, holes with counterbores and countersinks, patterns, fillets,

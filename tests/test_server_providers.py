@@ -386,6 +386,39 @@ def test_chat_passes_the_rich_flag_to_the_prompt(client, monkeypatch):
         server._sessions.pop("r1", None)
 
 
+def test_openui_rules_only_for_rich_clients_that_ask():
+    plain = server._system_prompt("PART: x", rich=True)
+    asked = server._system_prompt("PART: x", rich=True, ui="openui")
+    assert "openui-lang" not in plain                    # the Mac app's prompt is unchanged
+    assert "openui-lang" in asked and "Spec(label: string" in asked
+    assert asked.index("openui-lang") < asked.index("<PART_SUMMARY>")
+    assert "openui-lang" not in server._system_prompt("PART: x", ui="openui")      # plain text
+    assert "openui-lang" not in server._system_prompt("PART: x", rich=True, ui="other")
+    session = {"recipe": None, "graph": None}
+    assert "Assumptions(items" in server._design_prompt(session, rich=True, ui="openui")
+    assert "Assumptions(items" in server._design_prompt({**session, "drawing": True}, rich=True, ui="openui")
+    assert "Assumptions(items" in server._opened_drawing_prompt("DXF", rich=True, ui="openui")
+
+
+def test_chat_passes_the_ui_flag_to_the_prompt(client, monkeypatch):
+    seen = {}
+
+    async def fake_stream(api_key, model, system_msg, user_messages, session, use_tools, viewer=False):
+        seen["system"] = system_msg
+        yield "data: [DONE]\n\n"
+
+    monkeypatch.setattr(server, "_stream_anthropic", fake_stream)
+    server._sessions["u1"] = {"message_count": 0, "tier0": "PART: x", "is_mesh": False}
+    try:
+        for ui in (None, "openui"):
+            r = client.post("/chat/u1", json={"messages": [{"role": "user", "content": "hi"}], "rich": True, "ui": ui},
+                            headers={"X-Provider": "anthropic", "X-Anthropic-Key": "sk-ant-x"})
+            assert r.status_code == 200
+            assert ("```openui-lang" in seen["system"]) is (ui == "openui")
+    finally:
+        server._sessions.pop("u1", None)
+
+
 def test_show_in_viewer_is_only_for_clients_with_a_3d_view(client, monkeypatch):
     assert server.SHOW_TOOL_NAME not in {t["name"] for t in server._anthropic_tools()}
     assert server.SHOW_TOOL_NAME in {t["name"] for t in server._anthropic_tools(viewer=True)}
