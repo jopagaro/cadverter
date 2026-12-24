@@ -1,7 +1,8 @@
 // A model's answer (Markdown) as page elements. Text only ever becomes text: nothing a model
 // writes, or copies from a CAD file, can turn into markup or script.
 
-export function renderMarkdown(source) {
+/** `blocks` draws fenced blocks of other languages: {language: (text, closed) => node or null}. */
+export function renderMarkdown(source, blocks = {}) {
   const out = document.createDocumentFragment();
   const lines = source.split('\n');
   let i = 0;
@@ -10,7 +11,7 @@ export function renderMarkdown(source) {
     const line = lines[i];
     if (!line.trim()) { i++; continue; }
 
-    const fence = line.match(/^\s*```(\w*)/);
+    const fence = line.match(/^\s*```([\w-]*)/);
     if (fence) {
       const body = [];
       for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) body.push(lines[i]);
@@ -20,6 +21,10 @@ export function renderMarkdown(source) {
       if (fence[1] === 'chart') {
         const table = closed && chartTable(text);
         if (table) out.append(table);
+      } else if (Object.hasOwn(blocks, fence[1])) {
+        const drawn = blocks[fence[1]](text, closed);
+        if (drawn) out.append(drawn);
+        else if (closed) out.append(el('pre', el('code', text)));
       } else {
         out.append(el('pre', el('code', text)));
       }
@@ -78,10 +83,19 @@ function list(items) {
 
 const cells = (line) => line.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim());
 
+/** A table that scrolls sideways when it can't fit, rather than squeezing its columns. Short
+    cells (a size with its unit, a name) stay on one line; longer ones wrap between words. */
 function table(head, rows) {
-  return el('table',
-    el('thead', el('tr', ...head.map((c) => el('th', ...c)))),
-    el('tbody', ...rows.map((row) => el('tr', ...row.map((c) => el('td', ...c))))));
+  const cell = (tag, content) => {
+    const node = el(tag, ...content);
+    if (node.textContent.length <= 16) node.className = 'short';
+    return node;
+  };
+  const box = el('div', el('table',
+    el('thead', el('tr', ...head.map((c) => cell('th', c)))),
+    el('tbody', ...rows.map((row) => el('tr', ...row.map((c) => cell('td', c)))))));
+  box.className = 'table-box';
+  return box;
 }
 
 /** A ```chart block's numbers as a table (the Mac app draws these as charts). */

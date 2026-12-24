@@ -1373,6 +1373,21 @@ _RICH_FORMATTING = (
 )
 
 
+# Only for clients that draw OpenUI Lang blocks (the web app sends "ui": "openui" when its
+# experimental setting is on). Built by openui/build.mjs from openui/library.mjs.
+_OPENUI_RULES_FILE = Path(__file__).with_name("openui_prompt.txt")
+
+
+def _formatting(rich: bool, ui: str = "") -> str:
+    """The formatting rules for what the client can draw: none for plain text, Markdown and
+    charts for rich clients, and OpenUI cards and buttons on top for clients that ask."""
+    if not rich:
+        return ""
+    if ui == "openui" and _OPENUI_RULES_FILE.exists():
+        return _RICH_FORMATTING + "\n" + _OPENUI_RULES_FILE.read_text(encoding="utf-8")
+    return _RICH_FORMATTING
+
+
 # Only for clients with a 3D view beside the chat (the app sends "viewer": true).
 _VIEWER_RULE = (
     "- The user sees the part in a 3D view beside this chat. When the question is about finding "
@@ -1382,7 +1397,7 @@ _VIEWER_RULE = (
 )
 
 
-def _system_prompt(tier0: str, rich: bool = False, viewer: bool = False) -> str:
+def _system_prompt(tier0: str, rich: bool = False, viewer: bool = False, ui: str = "") -> str:
     return (
         "You are an expert mechanical engineer and manufacturing consultant. "
         "You have direct access to the exact B-REP geometry of a CAD part through tool calls. "
@@ -1408,12 +1423,12 @@ def _system_prompt(tier0: str, rich: bool = False, viewer: bool = False) -> str:
         + (_VIEWER_RULE if viewer else "")
         + "\n"
         + _ANSWER_STYLE
-        + (_RICH_FORMATTING if rich else "")
+        + _formatting(rich, ui)
         + f"\n<PART_SUMMARY>\n{tier0}\n</PART_SUMMARY>"
     )
 
 
-def _drawing_prompt(session: dict, rich: bool = False) -> str:
+def _drawing_prompt(session: dict, rich: bool = False, ui: str = "") -> str:
     """The system prompt for a drawing session: draw what the user describes."""
     recipe = session.get("recipe")
     current = (
@@ -1458,12 +1473,12 @@ def _drawing_prompt(session: dict, rich: bool = False) -> str:
         "show the recipe or any JSON unless the user asks for it.\n"
         + "\n"
         + _ANSWER_STYLE
-        + (_RICH_FORMATTING if rich else "")
+        + _formatting(rich, ui)
         + current
     )
 
 
-def _opened_drawing_prompt(tier0: str, rich: bool = False) -> str:
+def _opened_drawing_prompt(tier0: str, rich: bool = False, ui: str = "") -> str:
     """The system prompt for a DXF the user opened: answer questions about it."""
     return (
         "You are an expert at reading engineering and architectural drawings. The user has opened a "
@@ -1479,15 +1494,15 @@ def _opened_drawing_prompt(tier0: str, rich: bool = False) -> str:
         "- You can't change an opened drawing. The user can start a new drawing in the app and "
         "describe it there.\n\n"
         + _ANSWER_STYLE
-        + (_RICH_FORMATTING if rich else "")
+        + _formatting(rich, ui)
         + f"\n<DRAWING>\n{tier0}\n</DRAWING>"
     )
 
 
-def _design_prompt(session: dict, rich: bool = False, viewer: bool = False) -> str:
+def _design_prompt(session: dict, rich: bool = False, viewer: bool = False, ui: str = "") -> str:
     """The system prompt for a design session: make the part the user describes."""
     if session.get("drawing"):
-        return _drawing_prompt(session, rich)
+        return _drawing_prompt(session, rich, ui)
     recipe = session.get("recipe")
     has_part = session.get("graph") is not None
     current = (
@@ -1529,7 +1544,7 @@ def _design_prompt(session: dict, rich: bool = False, viewer: bool = False) -> s
         + (_VIEWER_RULE if viewer and has_part else "")
         + "\n"
         + _ANSWER_STYLE
-        + (_RICH_FORMATTING if rich else "")
+        + _formatting(rich, ui)
         + current
     )
 
@@ -1867,16 +1882,18 @@ async def chat(
     opened_drawing = session.get("drawing") and not session.get("design")
     use_tools  = not session.get("is_mesh", False) and not opened_drawing
     viewer     = use_tools and bool(body.get("viewer"))
+    rich       = bool(body.get("rich"))
+    ui         = str(body.get("ui") or "")
     if session.get("design"):
-        system_msg = _design_prompt(session, rich=bool(body.get("rich")), viewer=viewer)
+        system_msg = _design_prompt(session, rich=rich, viewer=viewer, ui=ui)
         # What "this sheet" and "that door" refer to in a set of drawings.
         shown, sheets = body.get("sheet"), session.get("sheets")
         if sheets and isinstance(shown, int) and 0 <= shown < len(sheets):
             system_msg += f"\n\nThe user is looking at sheet {sheets[shown]['number']}, {sheets[shown]['title']}."
     elif opened_drawing:
-        system_msg = _opened_drawing_prompt(tier0, rich=bool(body.get("rich")))
+        system_msg = _opened_drawing_prompt(tier0, rich=rich, ui=ui)
     else:
-        system_msg = _system_prompt(tier0, rich=bool(body.get("rich")), viewer=viewer)
+        system_msg = _system_prompt(tier0, rich=rich, viewer=viewer, ui=ui)
 
     if provider == "anthropic":
         gen = _stream_anthropic(api_key, model, system_msg, user_messages, session, use_tools, viewer=viewer)
